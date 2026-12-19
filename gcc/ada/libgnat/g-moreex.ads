@@ -2,11 +2,11 @@
 --                                                                          --
 --                         GNAT LIBRARY COMPONENTS                          --
 --                                                                          --
---            G N A T . M O S T _ R E C E N T _ E X C E P T I O N           --
+--           G N A T . M O S T _ R E C E N T _ E X C E P T I O N            --
 --                                                                          --
 --                                 S p e c                                  --
 --                                                                          --
---                     Copyright (C) 2000-2026, AdaCore                     --
+--         Copyright (C) 2000-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --

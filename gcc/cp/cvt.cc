@@ -1868,6 +1868,7 @@ build_expr_type_conversion (int desires, tree expr, bool complain)
     switch (TREE_CODE (basetype))
       {
       case INTEGER_TYPE:
+      case BITINT_TYPE:
 	if ((desires & WANT_NULL) && null_ptr_cst_p (expr))
 	  return expr;
 	/* fall through.  */
@@ -1897,6 +1898,7 @@ build_expr_type_conversion (int desires, tree expr, bool complain)
 	switch (TREE_CODE (TREE_TYPE (basetype)))
 	  {
 	  case INTEGER_TYPE:
+	  case BITINT_TYPE:
 	  case BOOLEAN_TYPE:
 	    return (desires & WANT_INT) ? expr : NULL_TREE;
 	  case ENUMERAL_TYPE:
@@ -1937,6 +1939,7 @@ build_expr_type_conversion (int desires, tree expr, bool complain)
 	{
 	case BOOLEAN_TYPE:
 	case INTEGER_TYPE:
+	case BITINT_TYPE:
 	  win = (desires & WANT_INT); break;
 	case ENUMERAL_TYPE:
 	  win = (desires & WANT_ENUM); break;
@@ -2022,6 +2025,8 @@ tree
 type_promotes_to (tree type)
 {
   tree promoted_type;
+  bool no_implicit_truncation = lookup_attribute ("no_implicit_truncation",
+						  TYPE_ATTRIBUTES (type));
 
   if (type == error_mark_node)
     return error_mark_node;
@@ -2097,6 +2102,14 @@ type_promotes_to (tree type)
     }
   else if (type == float_type_node)
     type = double_type_node;
+
+  if (no_implicit_truncation)
+    {
+      tree attrs = tree_cons (get_identifier ("no_implicit_truncation"),
+			      NULL_TREE,
+			      TYPE_ATTRIBUTES (type));
+      type = cp_build_type_attribute_variant (type, attrs);
+    }
 
   return type;
 }

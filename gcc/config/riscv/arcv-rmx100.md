@@ -70,7 +70,7 @@
 
 (define_insn_reservation "arcv_rmx100_xfer" 1
   (and (eq_attr "tune" "arcv_rmx100")
-       (eq_attr "type" "fmove,mtc,mfc,fcvt,fcvt_f2i,fcvt_i2f"))
+       (eq_attr "type" "fmove,fminmax,mtc,mfc,fcvt,fcvt_f2i,fcvt_i2f"))
    "arcv_rmx100_FPU")
 
 (define_insn_reservation "arcv_rmx100_fmul_insn" 2
@@ -109,7 +109,8 @@
                         vimerge,vror,rdvlenb,vfwcvtitof,vaesdf,viwmuladd,vrev8,
                         vsm4r,vsalu,vfminmax,vicalu,vslideup,vldox,vstm,
                         vfwcvtbf16,vfmovfv,vfslide1up,vimovxv,sf_vc,sf_vqmacc,
-                        sf_vc_se,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo"))
+			sf_vc_se,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo,
+			vidota,vfdota,vibdota,vfbdota"))
   "arcv_rmx100_ALU")
 
 

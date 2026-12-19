@@ -403,8 +403,8 @@ cris_postdbr_cmpelim ()
 
       /* Consider filled delay slots; there might be a comparison there.
 	 It's only the second insn in a sequence that is interesting.  */
-      if (GET_CODE (pat) == SEQUENCE)
-	insn = as_a <rtx_insn *> (XVECEXP (pat, 0, 1));
+      if (rtx_sequence *seq = dyn_cast <rtx_sequence *> (pat))
+	insn = seq->insn (1);
       /* The "else" eliminates temptations to consider an insn in a
 	 delay slot for elimination; it can only be a prev_cc_setter.  */
       else if (prev_cc_setter != 0 && GET_CODE (pat) == SET)
@@ -2311,10 +2311,10 @@ cris_asm_output_case_end (FILE *stream, int num, rtx_insn *table)
 
   asm_fprintf (stream,
 	       "\t.word %LL%d-%LL%d%s\n",
-	       CODE_LABEL_NUMBER (XEXP
+	       CODE_LABEL_NUMBER (label_ref_label
 				  (XEXP
 				   (XEXP (XVECEXP (whole_jump_pat, 0, 0), 1),
-				    2), 0)),
+				    2))),
 	       num,
 	       (TARGET_PDEBUG ? "; default" : ""));
 }
@@ -2706,6 +2706,13 @@ cris_split_constant (HOST_WIDE_INT wval, enum rtx_code code,
 {
   int32_t ival = (int32_t) wval;
   uint32_t uval = (uint32_t) wval;
+
+  /* Certain operands for certain operations can be improved here for
+     DImode (too), like dropping "and" of all-ones parts.  However,
+     trivially separable operations (and, or) are typically split when
+     this code runs, so that seems less worthwhile.  */
+  if (GET_MODE_SIZE (mode) > UNITS_PER_WORD)
+    return 0;
 
   /* Can we do with two addq or two subq, improving chances of filling a
      delay-slot?  At worst, we break even, both performance and

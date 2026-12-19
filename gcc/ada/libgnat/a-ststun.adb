@@ -2,11 +2,11 @@
 --                                                                          --
 --                         GNAT LIBRARY COMPONENTS                          --
 --                                                                          --
---         A D A . S T R E A M S . S T O R A G E . U N B O U N D E D        --
+--        A D A . S T R E A M S . S T O R A G E . U N B O U N D E D         --
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---             Copyright (C) 2020-2026, Free Software Foundation, Inc.      --
+--         Copyright (C) 2020-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --

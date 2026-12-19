@@ -95,6 +95,14 @@ extern void test_amx_movrs (void)		__attribute__((__target__("amx-movrs")));
 extern void test_avx10v2aux (void)		__attribute__((__target__("avx10v2aux")));
 extern void test_acev1 (void)			__attribute__((__target__("acev1")));
 extern void test_avx10v1aux (void)		__attribute__((__target__("avx10v1aux")));
+extern void test_avx10_3 (void)			__attribute__((__target__("avx10.3")));
+extern void test_avx10bmm (void)		__attribute__((__target__("avx10bmm")));
+extern void test_acev2 (void)			__attribute__((__target__("acev2")));
+extern void test_aceopfp16 (void)		__attribute__((__target__("aceopfp16")));
+extern void test_aceopfp32 (void)		__attribute__((__target__("aceopfp32")));
+extern void test_aceopfp64 (void)		__attribute__((__target__("aceopfp64")));
+extern void test_avx10vpmldsabflydq (void)	__attribute__((__target__("avx10vpmldsabflydq")));
+extern void test_userdoitm (void)		__attribute__((__target__("userdoitm")));
 
 extern void test_no_sgx (void)			__attribute__((__target__("no-sgx")));
 extern void test_no_avx512vpopcntdq(void)	__attribute__((__target__("no-avx512vpopcntdq")));
@@ -191,6 +199,14 @@ extern void test_no_amx_movrs (void)		__attribute__((__target__("no-amx-movrs"))
 extern void test_no_avx10v2aux (void)		__attribute__((__target__("no-avx10v2aux")));
 extern void test_no_acev1 (void)		__attribute__((__target__("no-acev1")));
 extern void test_no_avx10v1aux (void)		__attribute__((__target__("no-avx10v1aux")));
+extern void test_no_avx10_3 (void)		__attribute__((__target__("no-avx10.3")));
+extern void test_no_avx10bmm (void)		__attribute__((__target__("no-avx10bmm")));
+extern void test_no_acev2 (void)		__attribute__((__target__("no-acev2")));
+extern void test_no_aceopfp16 (void)		__attribute__((__target__("no-aceopfp16")));
+extern void test_no_aceopfp32 (void)		__attribute__((__target__("no-aceopfp32")));
+extern void test_no_aceopfp64 (void)		__attribute__((__target__("no-aceopfp64")));
+extern void test_no_avx10vpmldsabflydq (void)	__attribute__((__target__("no-avx10vpmldsabflydq")));
+extern void test_no_userdoitm (void)		__attribute__((__target__("no-userdoitm")));
 
 extern void test_arch_nocona (void)		__attribute__((__target__("arch=nocona")));
 extern void test_arch_core2 (void)		__attribute__((__target__("arch=core2")));
@@ -222,6 +238,7 @@ extern void test_arch_arrowlake_s (void)	__attribute__((__target__("arch=arrowla
 extern void test_arch_pantherlake (void)	__attribute__((__target__("arch=pantherlake")));
 extern void test_arch_diamondrapids (void)	__attribute__((__target__("arch=diamondrapids")));
 extern void test_arch_novalake (void)		__attribute__((__target__("arch=novalake")));
+extern void test_arch_coralrapids (void)	__attribute__((__target__("arch=coralrapids")));
 extern void test_arch_lujiazui (void)		__attribute__((__target__("arch=lujiazui")));
 extern void test_arch_yongfeng (void)		__attribute__((__target__("arch=yongfeng")));
 extern void test_arch_shijidadao (void)		__attribute__((__target__("arch=shijidadao")));

@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 2022-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 2022-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -475,6 +475,11 @@ package body Accessibility is
               and then Is_Inherently_Limited_Type (Etype (N))
             then
                return Type_Access_Level (Etype (Prefix (Name (N))));
+
+            --  Objects of a named access type get their level from their type
+
+            elsif Is_Named_Access_Type (Etype (N)) then
+               return Type_Access_Level (Etype (N));
 
             --  Otherwise the accessibility level of the innermost master
 

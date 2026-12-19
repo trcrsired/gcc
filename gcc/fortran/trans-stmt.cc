@@ -2064,8 +2064,7 @@ trans_associate_var (gfc_symbol *sym, gfc_wrapped_block *block)
       gfc_se init;
       gcc_assert (GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (sym->backend_decl)));
       gfc_init_se (&init, NULL);
-      gfc_conv_subref_array_arg (&init, e, false, INTENT_INOUT,
-				 sym && sym->attr.pointer);
+      gfc_conv_subref_array_arg (&init, e, false, INTENT_INOUT);
       init.expr = build_fold_indirect_ref_loc (input_location, init.expr);
       gfc_add_modify (&init.pre, sym->backend_decl, init.expr);
       gfc_add_init_cleanup (block, gfc_finish_block (&init.pre),
@@ -2258,8 +2257,14 @@ trans_associate_var (gfc_symbol *sym, gfc_wrapped_block *block)
 	  /* Needed to get/set the _len component below.  */
 	  target_expr = se.expr;
 
+	  /* Only a SELECT RANK name, whose selector is assumed rank, can be
+	     allocated or pointer-assigned (F2023:11.1.3.3, 11.1.10.3), so
+	     only its container is copied back to the selector.  */
+	  bool copyback = e->rank == -1;
+
 	  /* Obtain a temporary class container for the result.  */
-	  gfc_conv_class_to_class (&se, e, sym->ts, false, true, false, false);
+	  gfc_conv_class_to_class (&se, e, sym->ts, false, copyback, false,
+				   false);
 	  se.expr = build_fold_indirect_ref_loc (input_location, se.expr);
 
 	  desc = gfc_class_data_get (se.expr);
@@ -2290,8 +2295,9 @@ trans_associate_var (gfc_symbol *sym, gfc_wrapped_block *block)
 			      fold_convert (TREE_TYPE (charlen), tmp));
 	      /* and the opposite way at the end of the block, to hand changes
 		 on the string length back.  */
-	      gfc_add_modify (&se.post, tmp,
-			      fold_convert (TREE_TYPE (tmp), charlen));
+	      if (copyback)
+		gfc_add_modify (&se.post, tmp,
+				fold_convert (TREE_TYPE (tmp), charlen));
 	      /* Length assignment done, prevent adding it again below.  */
 	      need_len_assign = false;
 	    }
@@ -4163,7 +4169,7 @@ forall_make_variable_temp (gfc_code *c, stmtblock_t *pre, stmtblock_t *post)
   if (old_sym->attr.dimension)
     {
       gfc_init_se (&tse, NULL);
-      gfc_conv_subref_array_arg (&tse, e, 0, INTENT_IN, false);
+      gfc_conv_subref_array_arg (&tse, e, 0, INTENT_IN);
       gfc_add_block_to_block (pre, &tse.pre);
       gfc_add_block_to_block (post, &tse.post);
       tse.expr = build_fold_indirect_ref_loc (input_location, tse.expr);
@@ -5212,8 +5218,15 @@ gfc_trans_pointer_assign_need_temp (gfc_expr * expr1, gfc_expr * expr2,
 struct symbol_and_tree_t
 {
   gfc_symbol *sym;
+  gfc_symbol *result;
+  gfc_array_spec *as;
+  gfc_charlen *cl;
+  tree cl_decl;
+  tree cl_passed;
+  const char *module;
   gfc_expr *value;
   tree decl;
+  tree cleanup;
   symbol_attribute attr;
 };
 
@@ -5239,9 +5252,24 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
     {
       for (unsigned i = 0; i < saved_decls->size (); i++)
 	{
+	  if ((*saved_decls)[i].cleanup)
+	    gfc_add_expr_to_block (body, (*saved_decls)[i].cleanup);
 	  (*saved_decls)[i].sym->backend_decl = (*saved_decls)[i].decl;
 	  (*saved_decls)[i].sym->attr = (*saved_decls)[i].attr;
+	  (*saved_decls)[i].sym->result = (*saved_decls)[i].result;
+	  (*saved_decls)[i].sym->module = (*saved_decls)[i].module;
 	  (*saved_decls)[i].sym->value = (*saved_decls)[i].value;
+	  if ((*saved_decls)[i].sym->as != (*saved_decls)[i].as)
+	    {
+	      gfc_free_array_spec ((*saved_decls)[i].sym->as);
+	      (*saved_decls)[i].sym->as = (*saved_decls)[i].as;
+	    }
+	  if ((*saved_decls)[i].cl)
+	    {
+	      (*saved_decls)[i].cl->backend_decl = (*saved_decls)[i].cl_decl;
+	      (*saved_decls)[i].cl->passed_length
+		= (*saved_decls)[i].cl_passed;
+	    }
 	}
       return;
     }
@@ -5253,7 +5281,9 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
 	 el; el = el->next)
       {
 	gfc_symbol *outer_sym = el->expr->symtree->n.sym;
-	if (!outer_sym->backend_decl)
+	/* A host dummy seen first from a contained procedure is not yet
+	   finished; its string length and bounds belong to the host.  */
+	if (!outer_sym->backend_decl || outer_sym->attr.dummy)
 	  outer_sym->backend_decl = gfc_get_symbol_decl (outer_sym);
 	cnt++;
       }
@@ -5276,19 +5306,30 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
 	gfc_symbol *sym = el->expr->symtree->n.sym;
 	(*saved_decls)[cnt].sym = sym;
 	(*saved_decls)[cnt].attr = sym->attr;
+	(*saved_decls)[cnt].result = sym->result;
+	(*saved_decls)[cnt].module = sym->module;
 	(*saved_decls)[cnt].value = sym->value;
+	(*saved_decls)[cnt].as = sym->as;
 	(*saved_decls)[cnt].decl = sym->backend_decl;
-
-	if (sym->attr.dimension && sym->as->type == AS_ASSUMED_SHAPE)
-	  {
-	    gfc_error ("Sorry, %s specifier at %L for assumed-size array %qs "
-		       "is not yet supported",
-		       type == LOCALITY_LOCAL ? "LOCAL" : "LOCAL_INIT",
-		       &el->expr->where, sym->name);
-	    continue;
-	  }
+	(*saved_decls)[cnt].cleanup = NULL_TREE;
+	(*saved_decls)[cnt].cl = NULL;
 
 	gfc_symbol outer_sym = *sym;
+	bool fn_result = sym->attr.function && sym->result == sym;
+	bool result_var = fn_result || sym->attr.result;
+
+	/* The outer result decl also puts a string length decl that
+	   create_function_arglist made into function scope.  */
+	tree outer_decl = sym->backend_decl;
+	if (fn_result)
+	  {
+	    tree parent_decl = DECL_CONTEXT (current_function_decl);
+	    int parent_flag = (sym->backend_decl == parent_decl
+			       || (sym->attr.entry
+				   && sym->ns->proc_name->backend_decl
+				      == parent_decl));
+	    outer_decl = gfc_get_fake_result_decl (sym, parent_flag);
+	  }
 
 	/* Create the inner local variable.  */
 	sym->backend_decl = NULL;
@@ -5297,20 +5338,131 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
 	sym->attr.value = 0;
 	sym->attr.dummy = 0;
 	sym->attr.optional = 0;
+	sym->attr.use_assoc = 0;
+	sym->attr.used_in_submodule = 0;
+	sym->attr.is_bind_c = 0;
+	sym->attr.data = 0;
+	sym->attr.ext_attr &= ~(1 << EXT_ATTR_WEAK);
+	sym->attr.omp_declare_target = 0;
+	sym->attr.omp_declare_target_link = 0;
+	sym->attr.omp_declare_target_local = 0;
+	sym->attr.omp_groupprivate = 0;
+	sym->attr.oacc_declare_create = 0;
+	sym->attr.oacc_declare_copyin = 0;
+	sym->attr.oacc_declare_deviceptr = 0;
+	sym->attr.oacc_declare_device_resident = 0;
+	sym->attr.oacc_declare_link = 0;
+	/* F2018 11.1.7.5: the copy does not have the SAVE attribute.  */
+	sym->attr.automatic = 1;
+	sym->module = NULL;
+
+	/* The copy of an assumed-shape array is an automatic array whose
+	   bounds are set from the outer array below.  */
+	bool assumed_shape = (sym->attr.dimension
+			      && sym->as->type == AS_ASSUMED_SHAPE);
+	if (assumed_shape)
+	  {
+	    sym->as = gfc_get_array_spec ();
+	    sym->as->rank = outer_sym.as->rank;
+	    sym->as->type = AS_EXPLICIT;
+	  }
+
+	/* A deferred-length copy gets its own string length.  The
+	   expressions of the body share the charlen, so its decls are
+	   swapped; OUTER_CL keeps the outer ones for LOCAL_INIT.  */
+	bool deferred_len = sym->ts.type == BT_CHARACTER && sym->ts.deferred;
+	gfc_charlen outer_cl;
+	if (deferred_len)
+	  {
+	    gfc_charlen *cl = sym->ts.u.cl;
+	    (*saved_decls)[cnt].cl = cl;
+	    (*saved_decls)[cnt].cl_decl = cl->backend_decl;
+	    (*saved_decls)[cnt].cl_passed = cl->passed_length;
+	    outer_cl = *cl;
+	    outer_sym.ts.u.cl = &outer_cl;
+	    cl->backend_decl = NULL_TREE;
+	    cl->passed_length = NULL_TREE;
+	  }
+
+	/* The local copy of a function result is an ordinary variable.  */
+	if (result_var)
+	  {
+	    sym->attr.flavor = FL_VARIABLE;
+	    sym->attr.function = 0;
+	    sym->attr.result = 0;
+	    sym->result = NULL;
+	  }
 
 	{
 	  /* Slightly ugly hack for adding the decl via add_decl_as_local. */
-	  gfc_symbol dummy_block_sym;
+	  gfc_symbol dummy_block_sym = {};
 	  dummy_block_sym.attr.flavor = FL_LABEL;
+	  dummy_block_sym.tlink = &dummy_block_sym;
 	  gfc_symbol *saved_proc_name = sym->ns->proc_name;
+	  gfc_symbol *saved_tlink = sym->tlink;
 	  sym->ns->proc_name = &dummy_block_sym;
 
-	  gfc_get_symbol_decl (sym);
-	  DECL_SOURCE_LOCATION (sym->backend_decl)
-	    = gfc_get_location (&el->expr->where);
+	  tree decl = gfc_get_symbol_decl (sym);
+	  DECL_SOURCE_LOCATION (decl) = gfc_get_location (&el->expr->where);
 
+	  /* F2023 11.1.7.5: the copy has the bounds of the outer array.  */
+	  if (assumed_shape)
+	    {
+	      tree type = TREE_TYPE (decl);
+	      for (int n = 0; n < sym->as->rank; n++)
+		{
+		  gfc_add_modify (body, GFC_TYPE_ARRAY_LBOUND (type, n),
+				  gfc_conv_array_lbound (outer_decl, n));
+		  gfc_add_modify (body, GFC_TYPE_ARRAY_UBOUND (type, n),
+				  gfc_conv_array_ubound (outer_decl, n));
+		}
+	      gfc_wrapped_block alloc;
+	      gfc_start_wrapped_block (&alloc, NULL_TREE);
+	      gfc_trans_auto_array_allocation (decl, sym, &alloc);
+	      gfc_add_expr_to_block (body, alloc.init);
+	      (*saved_decls)[cnt].cleanup = alloc.cleanup;
+	    }
+
+	  /* The copy is set up here, not by gfc_trans_deferred_vars.  */
+	  sym->tlink = saved_tlink;
 	  sym->ns->proc_name = saved_proc_name;
 	}
+
+	/* A variable-length string is allocated by its DECL_EXPR.  */
+	tree decl = sym->backend_decl;
+	if (sym->ts.type == BT_CHARACTER
+	    && !sym->attr.pointer
+	    && !INTEGER_CST_P (sym->ts.u.cl->backend_decl)
+	    && !POINTER_TYPE_P (TREE_TYPE (decl)))
+	  {
+	    gfc_trans_vla_type_sizes (sym, body);
+	    gfc_add_expr_to_block (body,
+				   build1_loc (input_location, DECL_EXPR,
+					       TREE_TYPE (sym->backend_decl),
+					       sym->backend_decl));
+	  }
+
+	/* A heap-allocated array copy takes the type, and with it the
+	   bounds, of the outer array and gets new data each iteration.  */
+	if (!assumed_shape
+	    && POINTER_TYPE_P (TREE_TYPE (decl))
+	    && GFC_ARRAY_TYPE_P (TREE_TYPE (decl))
+	    && outer_decl
+	    && POINTER_TYPE_P (TREE_TYPE (outer_decl))
+	    && GFC_ARRAY_TYPE_P (TREE_TYPE (outer_decl)))
+	  {
+	    tree ptype = TREE_TYPE (outer_decl);
+	    tree etype = gfc_get_element_type (TREE_TYPE (ptype));
+	    tree nelem = fold_convert (gfc_array_index_type,
+				       GFC_TYPE_ARRAY_SIZE (ptype));
+	    tree size = fold_build2_loc (input_location, MULT_EXPR,
+					 gfc_array_index_type, nelem,
+					 fold_convert (gfc_array_index_type,
+						       TYPE_SIZE_UNIT (etype)));
+	    TREE_TYPE (decl) = ptype;
+	    gfc_add_modify (body, decl, gfc_call_malloc (body, ptype, size));
+	    (*saved_decls)[cnt].cleanup = gfc_call_free (decl);
+	  }
 
 	symbol_attribute attr = gfc_expr_attr (el->expr);
 	if (type == LOCALITY_LOCAL
@@ -5328,10 +5480,42 @@ gfc_trans_concurrent_locality_spec (bool after_body, stmtblock_t *body,
 	    st.n.sym = &outer_sym;
 	    gfc_expr expr = *el->expr;
 	    expr.symtree = &st;
+	    gfc_expr *lhs = el->expr, *rhs = &expr;
+	    gfc_symbol inner_sym;
+	    if (result_var)
+	      {
+		/* Read the result through SYM, which gfc_conv_variable
+		   looks up in the ENTRY list by address.  */
+		inner_sym = *sym;
+		st.n.sym = &inner_sym;
+		lhs = &expr;
+		rhs = el->expr;
+		sym->backend_decl = outer_sym.backend_decl;
+		sym->attr = outer_sym.attr;
+		sym->result = outer_sym.result;
+		sym->module = outer_sym.module;
+		sym->ts.u.cl = outer_sym.ts.u.cl;
+	      }
+	    gfc_charlen *rhs_cl = NULL;
+	    if (deferred_len)
+	      {
+		rhs_cl = rhs->ts.u.cl;
+		rhs->ts.u.cl = &outer_cl;
+	      }
 	    tree t = (attr.pointer
-		      ? gfc_trans_pointer_assignment (el->expr, &expr)
-		      : gfc_trans_assignment (el->expr, &expr, false, false,
+		      ? gfc_trans_pointer_assignment (lhs, rhs)
+		      : gfc_trans_assignment (lhs, rhs, false, false,
 					      false, false));
+	    if (rhs_cl)
+	      rhs->ts.u.cl = rhs_cl;
+	    if (result_var)
+	      {
+		sym->backend_decl = inner_sym.backend_decl;
+		sym->attr = inner_sym.attr;
+		sym->result = inner_sym.result;
+		sym->module = inner_sym.module;
+		sym->ts.u.cl = inner_sym.ts.u.cl;
+	      }
 	    gfc_add_expr_to_block (body, t);
 	  }
 	cnt++;
@@ -5396,7 +5580,6 @@ gfc_trans_forall_1 (gfc_code * code, forall_info * nested_forall_info)
   tree maskindex;
   tree mask;
   tree pmask;
-  tree cycle_label = NULL_TREE;
   int n;
   int nvar;
   int need_temp;
@@ -5477,6 +5660,16 @@ gfc_trans_forall_1 (gfc_code * code, forall_info * nested_forall_info)
       gfc_make_safe_expr (&se);
       gfc_add_block_to_block (&block, &se.pre);
       step[n] = se.expr;
+
+      /* Use the limits and step evaluated once (F2018 11.1.7.4.2), except
+	 in a nested FORALL, whose limits may use outer index-names.  */
+      if (!nested_forall_info)
+	{
+	  start[n] = gfc_evaluate_now (start[n], &block);
+	  this_forall->start = start[n];
+	  this_forall->end = end[n];
+	  this_forall->step = step[n];
+	}
 
       /* Copy loop annotations.  */
       this_forall->annot = fa->annot;
@@ -5591,29 +5784,7 @@ gfc_trans_forall_1 (gfc_code * code, forall_info * nested_forall_info)
 
   if (code->op == EXEC_DO_CONCURRENT)
     {
-      gfc_init_block (&body);
-      cycle_label = gfc_build_label_decl (NULL_TREE);
-      code->cycle_label = cycle_label;
-
-      /* Handle LOCAL and LOCAL_INIT.  */
-      std::vector<symbol_and_tree_t> saved_decls;
-      gfc_trans_concurrent_locality_spec (false, &body, &saved_decls,
-					  code->ext.concur.locality);
-
-      /* Translate the body.  */
-      tmp = gfc_trans_code (code->block->next);
-      gfc_add_expr_to_block (&body, tmp);
-
-      /* Reset locality variables. */
-      gfc_trans_concurrent_locality_spec (true, &body, &saved_decls,
-					  code->ext.concur.locality);
-      if (TREE_USED (cycle_label))
-	{
-	  tmp = build1_v (LABEL_EXPR, cycle_label);
-	  gfc_add_expr_to_block (&body, tmp);
-	}
-
-      tmp = gfc_finish_block (&body);
+      tmp = gfc_trans_do_concurrent_iteration (code);
       nested_forall_info->do_concurrent = true;
       tmp = gfc_trans_nested_forall_loop (nested_forall_info, tmp, 1);
       gfc_add_expr_to_block (&block, tmp);
@@ -5754,8 +5925,67 @@ tree gfc_trans_forall (gfc_code * code)
 
 /* Translate the DO CONCURRENT construct.  */
 
+/* Translate one iteration of the DO CONCURRENT construct CODE: its body,
+   with the variables of LOCAL and LOCAL_INIT locality local to it.  */
+
+tree
+gfc_trans_do_concurrent_iteration (gfc_code *code)
+{
+  stmtblock_t body;
+  tree tmp;
+
+  gfc_init_block (&body);
+  code->cycle_label = gfc_build_label_decl (NULL_TREE);
+
+  std::vector<symbol_and_tree_t> saved_decls;
+  gfc_trans_concurrent_locality_spec (false, &body, &saved_decls,
+				      code->ext.concur.locality);
+
+  tmp = gfc_trans_code (code->block->next);
+  gfc_add_expr_to_block (&body, tmp);
+
+  if (TREE_USED (code->cycle_label))
+    {
+      tmp = build1_v (LABEL_EXPR, code->cycle_label);
+      gfc_add_expr_to_block (&body, tmp);
+    }
+
+  gfc_trans_concurrent_locality_spec (true, &body, &saved_decls,
+				      code->ext.concur.locality);
+
+  return gfc_finish_block (&body);
+}
+
+
 tree gfc_trans_do_concurrent (gfc_code * code)
 {
+  /* A construct without concurrent-controls is one iteration of a
+     construct lowered to OpenMP by gfc_trans_omp_do_concurrent, which
+     evaluates the mask in the iteration.  */
+  if (code->ext.concur.forall_iterator == NULL)
+    {
+      tree body = gfc_trans_do_concurrent_iteration (code);
+      if (!code->expr1)
+	return body;
+
+      stmtblock_t block;
+      gfc_se se;
+      gfc_init_block (&block);
+      gfc_init_se (&se, NULL);
+      gfc_conv_expr_val (&se, code->expr1);
+      gfc_add_block_to_block (&block, &se.pre);
+      tree tmp = build3_v (COND_EXPR,
+			   fold_convert (logical_type_node, se.expr), body,
+			   build_empty_stmt (input_location));
+      gfc_add_expr_to_block (&block, tmp);
+      gfc_add_block_to_block (&block, &se.post);
+      return gfc_finish_block (&block);
+    }
+
+  enum gfc_dc_to_omp kind = gfc_dc_omp_lowering (code);
+  if (kind != GFC_DC_OMP_NONE)
+    return gfc_trans_omp_do_concurrent (code, kind);
+
   return gfc_trans_forall_1 (code, NULL);
 }
 

@@ -173,7 +173,7 @@ extern size_t GOMP_OFFLOAD_get_gprivate_limit (int, omp_access_t);
 
 extern unsigned int GOMP_OFFLOAD_get_caps (void);
 extern unsigned int GOMP_OFFLOAD_get_dev_caps (int);
-extern int GOMP_OFFLOAD_get_type (void);
+extern enum offload_target_type GOMP_OFFLOAD_get_type (void);
 extern int GOMP_OFFLOAD_get_num_devices (void);
 extern bool GOMP_OFFLOAD_init_device (int);
 extern bool GOMP_OFFLOAD_fini_device (int);
@@ -326,7 +326,7 @@ typedef struct gomp_simple_alloc_context *gomp_simple_alloc_ctx_p;
 
 gomp_simple_alloc_ctx_p gomp_simple_alloc_init_context ();
 void gomp_simple_alloc_register_memory (gomp_simple_alloc_ctx_p ctx,
-				        char *base, size_t size);
+				        void *base, size_t size);
 void *gomp_simple_alloc (gomp_simple_alloc_ctx_p ctx, size_t size);
 void gomp_simple_free (gomp_simple_alloc_ctx_p ctx, void *addr);
 void *gomp_simple_realloc (gomp_simple_alloc_ctx_p ctx, void *addr,

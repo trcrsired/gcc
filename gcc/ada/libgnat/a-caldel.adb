@@ -2,12 +2,12 @@
 --                                                                          --
 --                 GNAT RUN-TIME LIBRARY (GNARL) COMPONENTS                 --
 --                                                                          --
---                   A D A . C A L E N D A R . D E L A Y S                  --
+--                  A D A . C A L E N D A R . D E L A Y S                   --
 --                                                                          --
---                                  B o d y                                 --
+--                                 B o d y                                  --
 --                                                                          --
---             Copyright (C) 1991-2017, Florida State University            --
---                     Copyright (C) 1995-2026, AdaCore                     --
+--            Copyright (C) 1991-2017, Florida State University             --
+--         Copyright (C) 1995-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --

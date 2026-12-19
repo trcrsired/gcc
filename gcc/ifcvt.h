@@ -120,6 +120,10 @@ struct noce_if_info
      we're optimizing for size.  */
   bool speed_p;
 
+  /* The header of the innermost loop that contained TEST_BB at the start of
+     this pass, or NULL if it was outside every loop.  */
+  basic_block loop_header;
+
   /* An estimate of the cost of the original, un-converted if-region.  It
      covers COND and JUMP plus the arms: both arms when optimizing for size,
      and their branch-probability-weighted average when optimizing for speed,
@@ -134,5 +138,7 @@ struct noce_if_info
      this structure.  Used for debugging.  */
   const char *transform_name;
 };
+
+extern unsigned int noce_parallel_seq_cost (rtx_insn *, bool);
 
 #endif /* GCC_IFCVT_H */

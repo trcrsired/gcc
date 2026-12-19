@@ -146,6 +146,7 @@
 #define bit_MOVRS	(1 << 31)
 
 /* %ecx */
+#define bit_USER_DOITM	(1 << 10)
 #define bit_ACE		(1 << 11)
 
 /* %edx */
@@ -173,8 +174,16 @@
 
 /* AVX10 sub leaf (%eax == 0x24, %ecx == 1) */
 /* %ecx */
+#define bit_AVX10BMM	(1 << 1)
 #define bit_AVX10V1AUX	(1 << 2)
 #define bit_AVX10V2AUX	(1 << 3)
+#define bit_AVX10VPMLDSABFLYDQ	(1 << 7)
+
+/* ACE sub leaf (%eax == 0x1d, %ecx == 2) */
+/* %eax */
+#define bit_ACEOPFP16	(1 << 16)
+#define bit_ACEOPFP32	(1 << 17)
+#define bit_ACEOPFP64	(1 << 18)
 
 /* AMX sub leaf (%eax == 0x1e, %ecx == 1) */
 /* %eax */

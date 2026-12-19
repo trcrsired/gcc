@@ -571,7 +571,8 @@ null_ptr_cst_p (tree t)
       /* Core issue 903 says only literal 0 is a null pointer constant.  */
       if (TREE_CODE (t) == INTEGER_CST
 	  && !TREE_OVERFLOW (t)
-	  && TREE_CODE (type) == INTEGER_TYPE
+	  && (TREE_CODE (type) == INTEGER_TYPE
+	      || TREE_CODE (type) == BITINT_TYPE)
 	  && integer_zerop (t)
 	  && !char_type_p (type))
 	return true;
@@ -895,6 +896,7 @@ build_list_conv (tree type, tree ctor, int flags, tsubst_flags_t complain)
 	  if (sub->kind == ck_std
 	      && sub->type
 	      && (TREE_CODE (sub->type) == INTEGER_TYPE
+		  || TREE_CODE (sub->type) == BITINT_TYPE
 		  || is_byte_access_type (sub->type))
 	      && TYPE_PRECISION (sub->type) == CHAR_BIT
 	      && (next = next_conversion (sub))
@@ -1286,7 +1288,7 @@ strip_top_quals (tree t)
 {
   if (TREE_CODE (t) == ARRAY_TYPE)
     return t;
-  return cp_build_qualified_type (t, 0);
+  return cp_build_qualified_type (t, TYPE_UNQUALIFIED);
 }
 
 /* Returns the standard conversion path (see [conv]) from type FROM to type
@@ -1407,15 +1409,18 @@ standard_conversion (tree to, tree from, tree expr, bool c_cast_p,
       && ((expr && null_ptr_cst_p (expr))
 	  || NULLPTR_TYPE_P (from)))
     conv = build_conv (ck_std, to, conv);
-  else if ((tcode == INTEGER_TYPE && fcode == POINTER_TYPE)
-	   || (tcode == POINTER_TYPE && fcode == INTEGER_TYPE))
+  else if (((tcode == INTEGER_TYPE || tcode == BITINT_TYPE)
+	    && fcode == POINTER_TYPE)
+	   || (tcode == POINTER_TYPE
+	       && (fcode == INTEGER_TYPE || fcode == BITINT_TYPE)))
     {
       /* For backwards brain damage compatibility, allow interconversion of
 	 pointers and integers with a pedwarn.  */
       conv = build_conv (ck_std, to, conv);
       conv->bad_p = true;
     }
-  else if (UNSCOPED_ENUM_P (to) && fcode == INTEGER_TYPE)
+  else if (UNSCOPED_ENUM_P (to)
+	   && (fcode == INTEGER_TYPE || fcode == BITINT_TYPE))
     {
       /* For backwards brain damage compatibility, allow interconversion of
 	 enums and integers with a pedwarn.  */
@@ -1459,7 +1464,7 @@ standard_conversion (tree to, tree from, tree expr, bool c_cast_p,
 	{
 	  tree nfrom = TREE_TYPE (from);
 	  /* Don't try to apply restrict to void.  */
-	  int quals = cp_type_quals (nfrom) & ~TYPE_QUAL_RESTRICT;
+	  auto quals = cp_type_quals (nfrom) & ~TYPE_QUAL_RESTRICT;
 	  from_pointee = cp_build_qualified_type (void_type_node, quals);
 	  from = build_pointer_type (from_pointee);
 	  conv = build_conv (ck_ptr, from, conv);
@@ -3959,7 +3964,7 @@ splice_viable (struct z_candidate *cands,
 
   /* Be strict inside templates, since build_over_call won't actually
      do the conversions to get pedwarns.  */
-  if (processing_template_decl)
+  if (processing_template_decl || flag_diagnostics_all_candidates)
     strict_p = true;
 
   for (z_candidate *cand = cands; cand; cand = cand->next)
@@ -6104,9 +6109,11 @@ build_conditional_expr (const op_location_t &loc,
   if ((TREE_CODE (arg2) == EXCESS_PRECISION_EXPR
        || TREE_CODE (arg3) == EXCESS_PRECISION_EXPR)
       && (TREE_CODE (arg2_type) == INTEGER_TYPE
+	  || TREE_CODE (arg2_type) == BITINT_TYPE
 	  || SCALAR_FLOAT_TYPE_P (arg2_type)
 	  || TREE_CODE (arg2_type) == COMPLEX_TYPE)
       && (TREE_CODE (arg3_type) == INTEGER_TYPE
+	  || TREE_CODE (arg3_type) == BITINT_TYPE
 	  || SCALAR_FLOAT_TYPE_P (arg3_type)
 	  || TREE_CODE (arg3_type) == COMPLEX_TYPE))
     {
@@ -9116,6 +9123,7 @@ convert_like_internal (conversion *convs, tree expr, tree fn, int argnum,
 			conversion *next = next_conversion (convs->u.list[ix]);
 			gcc_assert (et
 				    && (TREE_CODE (et) == INTEGER_TYPE
+					|| TREE_CODE (et) == BITINT_TYPE
 					|| is_byte_access_type (et))
 				    && TYPE_PRECISION (et) == CHAR_BIT
 				    && next
@@ -13560,8 +13568,10 @@ joust (struct z_candidate *cand1, struct z_candidate *cand2, bool warn,
 		  == cr_std + cr_promotion)
 	      && t1->kind == ck_std
 	      && t2->kind == ck_std
-	      && TREE_CODE (t1->type) == INTEGER_TYPE
-	      && TREE_CODE (t2->type) == INTEGER_TYPE
+	      && (TREE_CODE (t1->type) == INTEGER_TYPE
+		  || TREE_CODE (t1->type) == BITINT_TYPE)
+	      && (TREE_CODE (t2->type) == INTEGER_TYPE
+		  || TREE_CODE (t2->type) == BITINT_TYPE)
 	      && (TYPE_PRECISION (t1->type)
 		  == TYPE_PRECISION (t2->type))
 	      && (TYPE_UNSIGNED (next_conversion (t1)->type)

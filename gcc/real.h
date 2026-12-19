@@ -30,6 +30,13 @@ enum real_value_class {
   rvc_nan
 };
 
+enum real_round_kind {
+  rnd_even,	/* Round towards even.  */
+  rnd_zero,	/* Round towards zero.  */
+  rnd_inf,	/* Round towards +inf.  */
+  rnd_ninf	/* Round towards -inf.  */
+};
+
 #define SIGNIFICAND_BITS	(128 + HOST_BITS_PER_LONG)
 #define EXP_BITS		(32 - 6)
 #define MAX_EXP			((1 << (EXP_BITS - 1)) - 1)
@@ -298,6 +305,9 @@ real_isdenormal (const REAL_VALUE_TYPE *r, machine_mode mode)
 /* Determine whether a floating-point value X is finite.  */
 extern bool real_isfinite (const REAL_VALUE_TYPE *);
 
+/* Determine whether a floating-point value X is normal.  */
+extern bool real_isnormal (const REAL_VALUE_TYPE *, format_helper);
+
 /* Determine whether a floating-point value X is negative.  */
 extern bool real_isneg (const REAL_VALUE_TYPE *);
 
@@ -514,6 +524,10 @@ extern bool exact_real_inverse (format_helper, REAL_VALUE_TYPE *);
    in TMODE.  */
 bool real_can_shorten_arithmetic (machine_mode, machine_mode);
 
+/* Return true if every value in mode FROM is exactly representable in
+   mode TO.  Note that TO comes first.  */
+extern bool real_exact_conversion_p (machine_mode to, machine_mode from);
+
 /* In tree.cc: wrap up a REAL_VALUE_TYPE in a tree node.  */
 extern tree build_real (tree, REAL_VALUE_TYPE);
 
@@ -559,7 +573,8 @@ extern void get_max_float (const struct real_format *, char *, size_t, bool);
 /* real related routines.  */
 extern wide_int real_to_integer (const REAL_VALUE_TYPE *, bool *, int);
 extern void real_from_integer (REAL_VALUE_TYPE *, format_helper,
-			       const wide_int_ref &, signop);
+			       const wide_int_ref &, signop,
+			       real_round_kind = rnd_even);
 #endif
 
 /* Fills r with the largest value such that 1 + r*r won't overflow.

@@ -21,6 +21,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "system.h"
 #include "coretypes.h"
 #include "backend.h"
+#include "target.h"
 #include "rtl.h"
 #include "tree.h"
 #include "gimple.h"
@@ -48,6 +49,8 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-dfa.h"
 #include "tree-inline.h"
 #include "ipa-fnsummary.h"
+#include "ipa-modref-tree.h"
+#include "ipa-modref.h"
 #include "gimple-pretty-print.h"
 #include "ipa-utils.h"
 #include "dbgcnt.h"
@@ -496,6 +499,12 @@ ipa_dump_jump_function (FILE *f, ipa_jump_func *jump_func,
       ipa_print_constant_value (f, jump_func->value.constant.value);
       fprintf (f, "\n");
     }
+  else if (type == IPA_JF_CONST_UNKNOWN_OFFSET)
+    {
+      fprintf (f, "CONST UNKNOWN OFFSET: ");
+      ipa_print_constant_value (f, jump_func->value.constant_unknown_offset);
+      fprintf (f, "\n");
+    }
   else if (type == IPA_JF_PASS_THROUGH)
     {
       fprintf (f, "PASS THROUGH: ");
@@ -507,6 +516,13 @@ ipa_dump_jump_function (FILE *f, ipa_jump_func *jump_func,
 	  fprintf (f, " ");
 	  if (jump_func->value.pass_through.operand)
 	    print_generic_expr (f, jump_func->value.pass_through.operand);
+	  else if (TREE_CODE_CLASS (jump_func->value.pass_through.operation)
+		   != tcc_unary)
+	    {
+	      gcc_checking_assert (jump_func->value.pass_through.operation
+				   == POINTER_PLUS_EXPR);
+	      fprintf (f, "unknown_offset");
+	    }
 	  fprintf (f, " (in type ");
 	  print_generic_expr (f, jump_func->value.pass_through.op_type);
 	  fprintf (f, ")");
@@ -567,8 +583,15 @@ ipa_dump_jump_function (FILE *f, ipa_jump_func *jump_func,
 		  fprintf (f, " ");
 		  if (item->value.pass_through.operand)
 		    print_generic_expr (f, item->value.pass_through.operand);
+		  else if (TREE_CODE_CLASS (item->value.pass_through.operation)
+			   != tcc_unary)
+		    {
+		      gcc_checking_assert (item->value.pass_through.operation
+					   == POINTER_PLUS_EXPR);
+		      fprintf (f, "unknown_offset");
+		    }
 		  fprintf (f, " (in type ");
-		  print_generic_expr (f, jump_func->value.pass_through.op_type);
+		  print_generic_expr (f, item->value.pass_through.op_type);
 		  fprintf (f, ")");
 		}
 	    }
@@ -576,6 +599,11 @@ ipa_dump_jump_function (FILE *f, ipa_jump_func *jump_func,
 	    {
 	      fprintf (f, "CONST: ");
 	      ipa_print_constant_value (f, item->value.constant);
+	    }
+	  else if (item->jftype == IPA_JF_CONST_UNKNOWN_OFFSET)
+	    {
+	      fprintf (f, "CONST UNKNOWN OFFSET: ");
+	      ipa_print_constant_value (f, item->value.constant_unknown_offset);
 	    }
 	  else if (item->jftype == IPA_JF_UNKNOWN)
 	    fprintf (f, "UNKNOWN: " HOST_WIDE_INT_PRINT_DEC " bits",
@@ -750,6 +778,17 @@ ipa_set_jf_constant (struct ipa_jump_func *jfunc, tree constant,
     jfunc->value.constant.rdesc = NULL;
 }
 
+/* Set JFUNC to be an unknown-offset constant jump function holding base
+   address CONSTANT.  */
+
+static void
+ipa_set_jf_constant_unknown_offset (struct ipa_jump_func *jfunc, tree constant)
+{
+  jfunc->type = IPA_JF_CONST_UNKNOWN_OFFSET;
+  jfunc->value.constant_unknown_offset
+    = unshare_expr_without_location (constant);
+}
+
 /* Set JFUNC to be a simple pass-through jump function.  */
 static void
 ipa_set_jf_simple_pass_through (struct ipa_jump_func *jfunc, int formal_id,
@@ -785,8 +824,10 @@ ipa_set_jf_arith_pass_through (struct ipa_jump_func *jfunc, int formal_id,
 			       tree operand, enum tree_code operation,
 			       tree op_type)
 {
+  gcc_checking_assert (operand || operation == POINTER_PLUS_EXPR);
   jfunc->type = IPA_JF_PASS_THROUGH;
-  jfunc->value.pass_through.operand = unshare_expr_without_location (operand);
+  jfunc->value.pass_through.operand
+    = operand ? unshare_expr_without_location (operand) : NULL_TREE;
   jfunc->value.pass_through.op_type = op_type;
   jfunc->value.pass_through.formal_id = formal_id;
   jfunc->value.pass_through.operation = operation;
@@ -876,9 +917,9 @@ stmt_may_be_vtbl_ptr_store (gimple *stmt)
     return false;
   if (gimple_clobber_p (stmt))
     return false;
-  else if (is_gimple_assign (stmt))
+  else if (gassign *a_stmt = dyn_cast<gassign *> (stmt))
     {
-      tree lhs = gimple_assign_lhs (stmt);
+      tree lhs = gimple_assign_lhs (a_stmt);
 
       if (!AGGREGATE_TYPE_P (TREE_TYPE (lhs)))
 	{
@@ -1277,6 +1318,696 @@ parm_ref_data_pass_through_p (struct ipa_func_body_info *fbi, int index,
   return !modified;
 }
 
+/* Walk backwards from pointer SSA_NAME START_PTR through POINTER_PLUS_EXPR,
+   SSA copies, pointer-to-pointer conversions, ADDR_EXPR (MEM_REF) address
+   arithmetic and PHIs, invoking LEAF_CB on each non-interior leaf reached.
+   If ALLOW_NULL is true, null pointer operands are skipped (the caller is
+   responsible for ensuring at least one valid origin is found when
+   required).  If SAW_PHI_P is non-NULL, *SAW_PHI_P is set to true whenever
+   a PHI node is traversed.  Return true if every reachable leaf is accepted
+   by LEAF_CB within param_ipa_jump_function_lookups steps.  */
+
+bool
+ipa_walk_ptr_adjustments (tree start_ptr, bool allow_null,
+			  ipa_ptr_leaf_fn leaf_cb, void *data,
+			  bool *saw_phi_p)
+{
+  if (!start_ptr || TREE_CODE (start_ptr) != SSA_NAME)
+    return false;
+
+  auto_vec<tree, 8> worklist;
+  auto_vec<tree, 4> more_ptrs;
+  hash_set<int_hash<unsigned, 0>> visited;
+  visited.add (SSA_NAME_VERSION (start_ptr));
+  worklist.quick_push (start_ptr);
+  int steps = 0;
+
+  auto push_more = [&] (gimple *stmt, tree expr)
+    {
+      more_ptrs.truncate (0);
+      if (!leaf_cb (stmt, expr, more_ptrs, data))
+	return false;
+      for (tree p : more_ptrs)
+	if (TREE_CODE (p) == SSA_NAME
+	    && !visited.add (SSA_NAME_VERSION (p)))
+	  worklist.safe_push (p);
+      return true;
+    };
+
+  while (!worklist.is_empty ())
+    {
+      tree ptr = worklist.pop ();
+      if (SSA_NAME_IS_DEFAULT_DEF (ptr))
+	{
+	  if (!push_more (NULL, ptr))
+	    return false;
+	  continue;
+	}
+
+      if (++steps > param_ipa_jump_function_lookups)
+	return false;
+
+      gimple *def = SSA_NAME_DEF_STMT (ptr);
+      tree push_expr = NULL_TREE;
+      gimple *leaf_stmt = NULL;
+
+      if (gphi *phi = dyn_cast <gphi *> (def))
+	{
+	  if (saw_phi_p)
+	    *saw_phi_p = true;
+	  unsigned int n = gimple_phi_num_args (phi);
+	  for (unsigned int i = 0; i < n; i++)
+	    {
+	      tree arg = gimple_phi_arg_def (phi, i);
+	      if (allow_null && integer_zerop (arg))
+		continue;
+	      if (TREE_CODE (arg) == SSA_NAME)
+		{
+		  if (!visited.add (SSA_NAME_VERSION (arg)))
+		    worklist.safe_push (arg);
+		}
+	      else if (!push_more (phi, arg))
+		return false;
+	    }
+	  continue;
+	}
+      else if (is_gimple_assign (def))
+	{
+	  enum tree_code rhs_code = gimple_assign_rhs_code (def);
+	  tree rhs1 = gimple_assign_rhs1 (def);
+	  if (rhs_code == POINTER_PLUS_EXPR
+	      || rhs_code == SSA_NAME
+	      || (CONVERT_EXPR_CODE_P (rhs_code)
+		  && POINTER_TYPE_P (TREE_TYPE (ptr))
+		  && POINTER_TYPE_P (TREE_TYPE (rhs1))))
+	    {
+	      if (allow_null && integer_zerop (rhs1))
+		continue;
+	      push_expr = rhs1;
+	      leaf_stmt = def;
+	    }
+	  else if (rhs_code == ADDR_EXPR)
+	    {
+	      tree inner = get_base_address (TREE_OPERAND (rhs1, 0));
+	      if (inner && TREE_CODE (inner) == MEM_REF)
+		{
+		  tree next = TREE_OPERAND (inner, 0);
+		  if (allow_null && integer_zerop (next))
+		    continue;
+		  if (TREE_CODE (next) == SSA_NAME)
+		    {
+		      if (!visited.add (SSA_NAME_VERSION (next)))
+			worklist.safe_push (next);
+		      continue;
+		    }
+		}
+	      push_expr = rhs1;
+	      leaf_stmt = def;
+	    }
+	  else
+	    {
+	      push_expr = ptr;
+	      leaf_stmt = def;
+	    }
+	}
+      else
+	{
+	  push_expr = ptr;
+	  leaf_stmt = def;
+	}
+
+      if (push_expr)
+	{
+	  if (TREE_CODE (push_expr) == SSA_NAME && push_expr != ptr)
+	    {
+	      if (!visited.add (SSA_NAME_VERSION (push_expr)))
+		worklist.safe_push (push_expr);
+	    }
+	  else if (!push_more (leaf_stmt, push_expr))
+	    return false;
+	}
+    }
+
+  return true;
+}
+
+namespace {
+
+struct ipa_unknown_off_parm_data
+{
+  struct ipa_func_body_info *fbi;
+  vec<ipa_param_descriptor, va_gc> *descriptors;
+  int found_index;
+  tree parm_ptr;
+  bool is_agg;
+  HOST_WIDE_INT agg_offset;
+  bool by_ref;
+  bool *guaranteed_unmodified_p;
+  bool agg_guaranteed_unmodified;
+  bool allow_invariant_cst;
+  bool allow_null;
+  bool crossed_mem_adjust;
+  tree found_cst;
+  auto_vec<tree, 4> visited_vars;
+
+  void init (struct ipa_func_body_info *fbi_,
+	     vec<ipa_param_descriptor, va_gc> *descriptors_,
+	     bool *guaranteed_unmodified_p_,
+	     bool allow_invariant_cst_,
+	     bool allow_null_)
+  {
+    fbi = fbi_;
+    descriptors = descriptors_;
+    found_index = -1;
+    parm_ptr = NULL_TREE;
+    is_agg = false;
+    agg_offset = -1;
+    by_ref = false;
+    guaranteed_unmodified_p = guaranteed_unmodified_p_;
+    agg_guaranteed_unmodified = true;
+    allow_invariant_cst = allow_invariant_cst_;
+    allow_null = allow_null_;
+    crossed_mem_adjust = false;
+    found_cst = NULL_TREE;
+    visited_vars.truncate (0);
+  }
+};
+
+bool ipa_unknown_off_parm_leaf (gimple *, tree, vec<tree> &, void *);
+
+/* Record invariant constant base address EXPR in D, ensuring all reached
+   paths agree on a single invariant base.  */
+
+bool
+record_invariant_cst_origin (ipa_unknown_off_parm_data *d, tree expr)
+{
+  if (!d->allow_invariant_cst
+      || TREE_CODE (expr) != ADDR_EXPR
+      || !is_gimple_ip_invariant (expr))
+    return false;
+
+  poly_int64 off;
+  tree base = get_addr_base_and_unit_offset (TREE_OPERAND (expr, 0), &off);
+  if (!base || (!CONSTANT_CLASS_P (base) && !DECL_P (base)))
+    return false;
+
+  tree cst = build_fold_addr_expr (base);
+  if (!is_gimple_ip_invariant (cst))
+    return false;
+  if (d->found_index != -1)
+    return false;
+  if (d->found_cst && !values_equal_for_ipcp_p (d->found_cst, cst))
+    return false;
+  d->found_cst = cst;
+  return true;
+}
+
+/* Record parameter origin INDEX (optionally aggregate slot) in D, ensuring
+   all reached paths agree on the same origin.  */
+
+bool
+record_parm_origin (ipa_unknown_off_parm_data *d, int index, bool is_agg,
+		    HOST_WIDE_INT agg_off, bool by_ref, bool agg_unmod,
+		    tree ptr)
+{
+  if (d->found_cst || index < 0)
+    return false;
+
+  if (d->found_index != -1
+      && (d->found_index != index
+	  || d->is_agg != is_agg
+	  || (is_agg
+	      && (d->agg_offset != agg_off || d->by_ref != by_ref))))
+    return false;
+
+  if (d->found_index == -1)
+    d->parm_ptr = ptr;
+  else if (!ptr)
+    d->parm_ptr = NULL_TREE;
+
+  d->found_index = index;
+  d->is_agg = is_agg;
+  if (is_agg)
+    {
+      d->agg_offset = agg_off;
+      d->by_ref = by_ref;
+      if (d->guaranteed_unmodified_p)
+	d->agg_guaranteed_unmodified &= agg_unmod;
+    }
+  return true;
+}
+
+/* Callback for walk_tree / walk_gimple_op to check whether tree V appears
+   anywhere inside a GIMPLE expression or statement.  */
+
+tree
+find_var_wi_cb (tree *tp, int *walk_subtrees, void *data)
+{
+  struct walk_stmt_info *wi = (struct walk_stmt_info *) data;
+  if (*tp == (tree) wi->info)
+    return *tp;
+  if (TYPE_P (*tp))
+    *walk_subtrees = 0;
+  return NULL_TREE;
+}
+
+/* Return true if EXPR mentions variable V anywhere inside it.  */
+
+bool
+expr_mentions_var_p (tree expr, tree v)
+{
+  if (!expr)
+    return false;
+  struct walk_stmt_info wi;
+  memset (&wi, 0, sizeof (wi));
+  wi.info = v;
+  return walk_tree (&expr, find_var_wi_cb, &wi, NULL) != NULL_TREE;
+}
+
+/* Return true if statement S mentions variable V anywhere in its operands.  */
+
+bool
+stmt_mentions_var_p (gimple *s, tree v)
+{
+  struct walk_stmt_info wi;
+  memset (&wi, 0, sizeof (wi));
+  wi.info = v;
+  return walk_gimple_op (s, find_var_wi_cb, &wi) != NULL_TREE;
+}
+
+/* Scan the current function for all references to addressable scalar pointer
+   local variable or parameter V.  Accept only plain SSA loads, direct stores
+   (null if d->allow_null, SSA_NAMEs into SSA_STORES, or invariant ADDR_EXPRs
+   into CST_STORES), clobbers of V, and calls taking &V whose EAF flags show
+   that V does not escape and is at most adjusted (or nullified when
+   d->allow_null holds).  Return false if any unsafe access or escape is
+   found.  */
+
+bool
+collect_local_ptr_var_stores (ipa_unknown_off_parm_data *d, tree v,
+			      auto_vec<tree, 8> &ssa_stores,
+			      auto_vec<tree, 4> &cst_stores)
+{
+  if (!v || (!VAR_P (v) && TREE_CODE (v) != PARM_DECL))
+    return false;
+  if (!d->fbi || !d->fbi->node)
+    return false;
+
+  tree fn_decl = d->fbi->node->decl;
+  function *fn = DECL_STRUCT_FUNCTION (fn_decl);
+  if (!fn || !fn->cfg)
+    return false;
+
+  if (!auto_var_in_fn_p (v, fn_decl)
+      || DECL_NONLOCAL (v)
+      || DECL_HAS_VALUE_EXPR_P (v)
+      || (TREE_CODE (v) == PARM_DECL && DECL_BY_REFERENCE (v))
+      || (VAR_P (v) && is_global_var (v))
+      || !POINTER_TYPE_P (TREE_TYPE (v))
+      || TREE_THIS_VOLATILE (v))
+    return false;
+
+  basic_block bb;
+  FOR_EACH_BB_FN (bb, fn)
+    {
+      for (gphi_iterator gpi = gsi_start_phis (bb); !gsi_end_p (gpi);
+	   gsi_next (&gpi))
+	{
+	  gphi *phi = gpi.phi ();
+	  if (virtual_operand_p (gimple_phi_result (phi)))
+	    continue;
+	  for (unsigned i = 0; i < gimple_phi_num_args (phi); i++)
+	    if (expr_mentions_var_p (gimple_phi_arg_def (phi, i), v))
+	      return false;
+	}
+
+      for (gimple_stmt_iterator gsi = gsi_start_nondebug_bb (bb);
+	   !gsi_end_p (gsi); gsi_next (&gsi))
+	{
+	  gimple *s = gsi_stmt (gsi);
+	  if (!stmt_mentions_var_p (s, v))
+	    continue;
+
+	  if (gimple_clobber_p (s))
+	    {
+	      if (gimple_assign_lhs (s) == v
+		  && !expr_mentions_var_p (gimple_assign_rhs1 (s), v))
+		continue;
+	      return false;
+	    }
+
+	  if (is_gimple_assign (s))
+	    {
+	      if (gimple_has_volatile_ops (s) || !gimple_assign_single_p (s))
+		return false;
+	      tree lhs = gimple_assign_lhs (s);
+	      tree rhs = gimple_assign_rhs1 (s);
+	      if (TREE_CODE (lhs) == SSA_NAME && rhs == v)
+		continue;
+	      if (lhs == v && !expr_mentions_var_p (rhs, v))
+		{
+		  if (integer_zerop (rhs))
+		    {
+		      if (!d->allow_null)
+			return false;
+		      continue;
+		    }
+		  if (TREE_CODE (rhs) == SSA_NAME)
+		    {
+		      ssa_stores.safe_push (rhs);
+		      continue;
+		    }
+		  if (TREE_CODE (rhs) == ADDR_EXPR
+		      && is_gimple_ip_invariant (rhs))
+		    {
+		      cst_stores.safe_push (rhs);
+		      continue;
+		    }
+		}
+	      return false;
+	    }
+
+	  if (gcall *call = dyn_cast <gcall *> (s))
+	    {
+	      if (expr_mentions_var_p (gimple_call_fn (call), v)
+		  || expr_mentions_var_p (gimple_call_chain (call), v)
+		  || expr_mentions_var_p (gimple_call_lhs (call), v))
+		return false;
+
+	      for (unsigned i = 0; i < gimple_call_num_args (call); i++)
+		{
+		  tree arg = gimple_call_arg (call, i);
+		  if (!expr_mentions_var_p (arg, v))
+		    continue;
+		  if (TREE_CODE (arg) != ADDR_EXPR
+		      || TREE_OPERAND (arg, 0) != v)
+		    return false;
+
+		  int flags = gimple_call_arg_flags (call, i);
+		  int call_flags = gimple_call_flags (call);
+		  if (call_flags & (ECF_CONST | ECF_NOVOPS))
+		    flags |= implicit_const_eaf_flags;
+		  if (call_flags & ECF_PURE)
+		    flags |= implicit_pure_eaf_flags;
+
+		  if (!(flags & EAF_UNUSED)
+		      && (!((flags & EAF_NO_DIRECT_ESCAPE)
+			    && (!gimple_call_lhs (call)
+				|| (flags & EAF_NOT_RETURNED_DIRECTLY)))
+			  || !((flags & EAF_NO_DIRECT_CLOBBER)
+			       || ((flags & EAF_POINTER_ADJUST)
+				   && d->allow_null))))
+		    return false;
+		}
+	      continue;
+	    }
+
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/* Analyze addressable pointer variable V using collect_local_ptr_var_stores
+   and recursively walk every value stored into V via
+   ipa_walk_ptr_adjustments.  */
+
+bool
+process_local_ptr_var (ipa_unknown_off_parm_data *d, tree v)
+{
+  if (d->visited_vars.contains (v))
+    return true;
+  if (d->visited_vars.length () >= 8)
+    return false;
+
+  auto_vec<tree, 8> ssa_stores;
+  auto_vec<tree, 4> cst_stores;
+  if (!collect_local_ptr_var_stores (d, v, ssa_stores, cst_stores))
+    return false;
+
+  if (VAR_P (v) && ssa_stores.is_empty () && cst_stores.is_empty ())
+    return false;
+
+  d->crossed_mem_adjust = true;
+  d->visited_vars.safe_push (v);
+
+  if (TREE_CODE (v) == PARM_DECL)
+    {
+      int p_idx = ipa_get_param_decl_index_1 (d->descriptors, v);
+      if (!record_parm_origin (d, p_idx, false, -1, false, true, NULL_TREE))
+	{
+	  d->visited_vars.pop ();
+	  return false;
+	}
+    }
+
+  for (tree cst : cst_stores)
+    if (!record_invariant_cst_origin (d, cst))
+      {
+	d->visited_vars.pop ();
+	return false;
+      }
+
+  for (tree ssa : ssa_stores)
+    {
+      bool inner_saw_phi = false;
+      if (!ipa_walk_ptr_adjustments (ssa, d->allow_null,
+				     ipa_unknown_off_parm_leaf, d,
+				     &inner_saw_phi))
+	{
+	  d->visited_vars.pop ();
+	  return false;
+	}
+    }
+
+  d->visited_vars.pop ();
+  return true;
+}
+
+/* Leaf callback for ipa_walk_ptr_adjustments.  Accepts default definitions of
+   PARM_DECLs, unmodified parameter or parameter-aggregate slot loads,
+   non-escaping local pointer variables modified only by assignments or
+   EAF_POINTER_ADJUST calls, and optionally interprocedural invariant base
+   addresses when all reached paths agree.  */
+
+bool
+ipa_unknown_off_parm_leaf (gimple *stmt, tree expr, vec<tree> &, void *data)
+{
+  ipa_unknown_off_parm_data *d = (ipa_unknown_off_parm_data *) data;
+  int index = -1;
+  bool is_agg = false;
+  HOST_WIDE_INT agg_off = -1;
+  bool by_ref = false;
+  bool agg_unmod = true;
+  tree ptr = NULL_TREE;
+
+  if (!stmt && TREE_CODE (expr) == SSA_NAME && SSA_NAME_IS_DEFAULT_DEF (expr))
+    {
+      tree parm = SSA_NAME_VAR (expr);
+      if (!parm || TREE_CODE (parm) != PARM_DECL)
+	return false;
+      index = ipa_get_param_decl_index_1 (d->descriptors, parm);
+      ptr = expr;
+    }
+  else if (TREE_CODE (expr) == ADDR_EXPR)
+    return record_invariant_cst_origin (d, expr);
+  else if (stmt && is_gimple_assign (stmt) && TREE_CODE (expr) == SSA_NAME)
+    {
+      index = load_from_unmodified_param (d->fbi, d->descriptors, stmt);
+      if (index < 0 && d->fbi && gimple_assign_load_p (stmt))
+	{
+	  tree rhs = gimple_assign_rhs1 (stmt);
+	  if (VAR_P (rhs) || TREE_CODE (rhs) == PARM_DECL)
+	    return process_local_ptr_var (d, rhs);
+	  for (tree t = rhs; handled_component_p (t); t = TREE_OPERAND (t, 0))
+	    if (TREE_CODE (t) == VIEW_CONVERT_EXPR)
+	      return false;
+	  if (ipa_load_from_parm_agg (d->fbi, d->descriptors, stmt, rhs,
+				      &index, &agg_off, NULL, &by_ref,
+				      d->guaranteed_unmodified_p
+				      ? &agg_unmod : NULL))
+	    is_agg = true;
+	  else
+	    return false;
+	}
+      ptr = expr;
+    }
+  else
+    return false;
+
+  return record_parm_origin (d, index, is_agg, agg_off, by_ref, agg_unmod,
+			     ptr);
+}
+
+} // anonymous namespace
+
+/* Walk pointer START_PTR through adjustments, copies, conversions and PHIs
+   to determine if all paths originate from a single parameter (or unmodified
+   parameter aggregate slot) or a single interprocedural invariant base
+   address.  Fill OUT and return true if such an origin is found.  */
+
+static bool
+analyze_unknown_offset_ptr_origin (struct ipa_func_body_info *fbi,
+				   class ipa_node_params *info,
+				   tree start_ptr,
+				   ipa_unknown_off_parm_data *out)
+{
+  if (!start_ptr
+      || !POINTER_TYPE_P (TREE_TYPE (start_ptr))
+      || TREE_CODE (start_ptr) != SSA_NAME)
+    return false;
+
+  tree pointee_type = TREE_TYPE (TREE_TYPE (start_ptr));
+  bool null_invalid_p
+    = ((fbi && fbi->node
+	? opt_for_fn (fbi->node->decl, flag_delete_null_pointer_checks)
+	: flag_delete_null_pointer_checks)
+       && !targetm.addr_space.zero_address_valid
+	     (TYPE_ADDR_SPACE (pointee_type)));
+
+  out->init (fbi, info->descriptors, NULL, true, null_invalid_p);
+  bool saw_phi = false;
+  if (!ipa_walk_ptr_adjustments (start_ptr, null_invalid_p,
+				 ipa_unknown_off_parm_leaf, out, &saw_phi))
+    return false;
+
+  return out->found_index >= 0 || out->found_cst != NULL_TREE;
+}
+
+/* Analyze addressable scalar pointer variable VAR using
+   process_local_ptr_var to determine if all paths through it originate from a
+   single parameter (or unmodified parameter aggregate slot) or a single
+   interprocedural invariant base address.  */
+
+static bool
+analyze_local_ptr_var_origin (struct ipa_func_body_info *fbi,
+			      class ipa_node_params *info,
+			      tree var,
+			      ipa_unknown_off_parm_data *out)
+{
+  if (!var
+      || (!VAR_P (var) && TREE_CODE (var) != PARM_DECL)
+      || !POINTER_TYPE_P (TREE_TYPE (var)))
+    return false;
+
+  tree pointee_type = TREE_TYPE (TREE_TYPE (var));
+  bool null_invalid_p
+    = ((fbi && fbi->node
+	? opt_for_fn (fbi->node->decl, flag_delete_null_pointer_checks)
+	: flag_delete_null_pointer_checks)
+       && !targetm.addr_space.zero_address_valid
+	     (TYPE_ADDR_SPACE (pointee_type)));
+
+  out->init (fbi, info->descriptors, NULL, true, null_invalid_p);
+  if (!process_local_ptr_var (out, var))
+    return false;
+
+  return out->found_index >= 0 || out->found_cst != NULL_TREE;
+}
+
+/* Fallback for ipa_load_from_parm_agg when OP is a 1-byte integral (char)
+   load whose byte offset is unknown (for example due to a variable ARRAY_REF
+   index or pointer arithmetic from a parameter).  Use get_base_address to
+   strip component references down to a MEM_REF and walk backwards through
+   pointer adjustments, copies, conversions and PHI nodes via
+   ipa_walk_ptr_adjustments, verifying that every reachable path originates from
+   the same function parameter (or unmodified parameter-aggregate slot).  If so,
+   record *OFFSET_P as -1 (or the slot offset for aggregate loads) and set
+   *UNKNOWN_OFFSET_P to true.  */
+
+static bool
+ipa_load_from_parm_agg_unknown_offset (struct ipa_func_body_info *fbi,
+				       vec<ipa_param_descriptor, va_gc>
+					 *descriptors,
+				       gimple *stmt, tree op, int *index_p,
+				       HOST_WIDE_INT *offset_p,
+				       poly_int64 *size_p, bool *by_ref_p,
+				       bool *guaranteed_unmodified,
+				       bool *unknown_offset_p)
+{
+  /* Currently we only work on STRING_CST when evaluating unknown-offset
+     conditions, so we do not record other cases (such as by-value
+     aggregates or general constructors).
+     TODO: Support general constructors.  */
+  tree type = TREE_TYPE (op);
+  if (TREE_CODE (type) != INTEGER_TYPE
+      || TYPE_PRECISION (type) != BITS_PER_UNIT)
+    return false;
+
+  tree base = get_base_address (op);
+  if (!base || TREE_CODE (base) != MEM_REF)
+    return false;
+
+  tree start_ptr = TREE_OPERAND (base, 0);
+  if (TREE_CODE (start_ptr) != SSA_NAME)
+    return false;
+
+  bool null_invalid_p
+    = ((fbi && fbi->node
+	? opt_for_fn (fbi->node->decl, flag_delete_null_pointer_checks)
+	: flag_delete_null_pointer_checks)
+       && !targetm.addr_space.zero_address_valid
+	     (TYPE_ADDR_SPACE (TREE_TYPE (base))));
+
+  /* Since BASE is dereferenced at STMT and POINTER_PLUS_EXPR,
+     same-address-space conversions and PHIs preserve null provenance,
+     integer_zerop operands cannot reach a valid dereference when
+     NULL_INVALID_P holds and can be skipped (FOUND_INDEX < 0 still ensures
+     at least one parameter path exists).  */
+  ipa_unknown_off_parm_data d;
+  d.init (fbi, descriptors, guaranteed_unmodified, false, null_invalid_p);
+  bool saw_phi = false;
+  if (!ipa_walk_ptr_adjustments (start_ptr, null_invalid_p,
+				 ipa_unknown_off_parm_leaf, &d, &saw_phi))
+    return false;
+
+  if (d.found_index < 0)
+    return false;
+
+  if (d.is_agg)
+    {
+      if (!d.agg_guaranteed_unmodified && !guaranteed_unmodified)
+	return false;
+
+      *index_p = d.found_index;
+      *offset_p = d.agg_offset;
+      *by_ref_p = d.by_ref;
+      if (size_p)
+	*size_p = BITS_PER_UNIT;
+      if (guaranteed_unmodified)
+	*guaranteed_unmodified = d.agg_guaranteed_unmodified;
+      *unknown_offset_p = true;
+      return true;
+    }
+
+  /* When a PHI was crossed (for instance a pointer induction variable in a
+     loop), a store to ptr + 1 in a previous iteration aliases *ptr in the
+     next iteration even though both share the same SSA_NAME base, so check
+     preservation of the whole pointed-to object via
+     parm_ref_data_pass_through_p.  */
+  bool data_preserved
+    = (gimple_vuse (stmt)
+       ? ((saw_phi || d.crossed_mem_adjust)
+	  ? (d.parm_ptr
+	     && parm_ref_data_pass_through_p (fbi, d.found_index, stmt,
+					      d.parm_ptr))
+	  : parm_ref_data_preserved_p (fbi, d.found_index, stmt, op))
+       : false);
+  if (!data_preserved && !guaranteed_unmodified)
+    return false;
+
+  *index_p = d.found_index;
+  *offset_p = -1;
+  *by_ref_p = true;
+  if (size_p)
+    *size_p = BITS_PER_UNIT;
+  if (guaranteed_unmodified)
+    *guaranteed_unmodified = data_preserved;
+  *unknown_offset_p = true;
+  return true;
+}
+
 /* Return true if we can prove that OP is a memory reference loading
    data from an aggregate passed as a parameter.
 
@@ -1285,6 +2016,10 @@ parm_ref_data_pass_through_p (struct ipa_func_body_info *fbi, int index,
    load in STMT.  If GUARANTEED_UNMODIFIED is not NULL, it will return true even
    if it cannot prove the value has not been modified, in that case it will
    store false to *GUARANTEED_UNMODIFIED, otherwise it will store true there.
+
+   If UNKNOWN_OFFSET_P is non-NULL, also accept 1-byte integral (char) loads at
+   unknown (variable) offsets through a parameter pointer; in that case store
+   true to *UNKNOWN_OFFSET_P and -1 to *OFFSET_P.
 
    INFO and PARMS_AINFO describe parameters of the current function (but the
    latter can be NULL), STMT is the load statement.  If function returns true,
@@ -1300,84 +2035,96 @@ ipa_load_from_parm_agg (struct ipa_func_body_info *fbi,
 			vec<ipa_param_descriptor, va_gc> *descriptors,
 			gimple *stmt, tree op, int *index_p,
 			HOST_WIDE_INT *offset_p, poly_int64 *size_p,
-			bool *by_ref_p, bool *guaranteed_unmodified)
+			bool *by_ref_p, bool *guaranteed_unmodified,
+			bool *unknown_offset_p)
 {
   int index;
   HOST_WIDE_INT size;
   bool reverse;
-  tree base = get_ref_base_and_extent_hwi (op, offset_p, &size, &reverse);
 
-  if (!base
-      || (*offset_p / BITS_PER_UNIT) > UINT_MAX)
-    return false;
+  if (unknown_offset_p)
+    *unknown_offset_p = false;
 
   /* We can not propagate across volatile loads.  */
   if (TREE_THIS_VOLATILE (op))
     return false;
 
-  if (DECL_P (base))
+  tree base = get_ref_base_and_extent_hwi (op, offset_p, &size, &reverse);
+
+  if (base && (*offset_p / BITS_PER_UNIT) <= UINT_MAX)
     {
-      int index = ipa_get_param_decl_index_1 (descriptors, base);
-      if (index >= 0
-	  && parm_preserved_before_stmt_p (fbi, index, stmt, op))
+      if (DECL_P (base))
 	{
-	  *index_p = index;
-	  *by_ref_p = false;
-	  if (size_p)
-	    *size_p = size;
-	  if (guaranteed_unmodified)
-	    *guaranteed_unmodified = true;
-	  return true;
+	  int index = ipa_get_param_decl_index_1 (descriptors, base);
+	  if (index >= 0
+	      && parm_preserved_before_stmt_p (fbi, index, stmt, op))
+	    {
+	      *index_p = index;
+	      *by_ref_p = false;
+	      if (size_p)
+		*size_p = size;
+	      if (guaranteed_unmodified)
+		*guaranteed_unmodified = true;
+	      return true;
+	    }
+	  return false;
 	}
-      return false;
+
+      if (TREE_CODE (base) == MEM_REF
+	  && TREE_CODE (TREE_OPERAND (base, 0)) == SSA_NAME
+	  && integer_zerop (TREE_OPERAND (base, 1)))
+	{
+	  if (SSA_NAME_IS_DEFAULT_DEF (TREE_OPERAND (base, 0)))
+	    {
+	      tree parm = SSA_NAME_VAR (TREE_OPERAND (base, 0));
+	      index = ipa_get_param_decl_index_1 (descriptors, parm);
+	    }
+	  else
+	    {
+	      /* This branch catches situations where a pointer parameter is
+		 not a gimple register, for example:
+
+		 void hip7(S*) (struct S * p)
+		 {
+		 void (*<T2e4>) (struct S *) D.1867;
+		 struct S * p.1;
+
+		 <bb 2>:
+		 p.1_1 = p;
+		 D.1867_2 = p.1_1->f;
+		 D.1867_2 ();
+		 gdp = &p;
+	      */
+
+	      gimple *def = SSA_NAME_DEF_STMT (TREE_OPERAND (base, 0));
+	      index = load_from_unmodified_param (fbi, descriptors, def);
+	    }
+
+	  if (index >= 0)
+	    {
+	      bool data_preserved = parm_ref_data_preserved_p (fbi, index, stmt,
+							       op);
+	      if (!data_preserved && !guaranteed_unmodified)
+		return false;
+
+	      *index_p = index;
+	      *by_ref_p = true;
+	      if (size_p)
+		*size_p = size;
+	      if (guaranteed_unmodified)
+		*guaranteed_unmodified = data_preserved;
+	      return true;
+	    }
+	}
     }
 
-  if (TREE_CODE (base) != MEM_REF
-	   || TREE_CODE (TREE_OPERAND (base, 0)) != SSA_NAME
-	   || !integer_zerop (TREE_OPERAND (base, 1)))
+  if (!unknown_offset_p)
     return false;
 
-  if (SSA_NAME_IS_DEFAULT_DEF (TREE_OPERAND (base, 0)))
-    {
-      tree parm = SSA_NAME_VAR (TREE_OPERAND (base, 0));
-      index = ipa_get_param_decl_index_1 (descriptors, parm);
-    }
-  else
-    {
-      /* This branch catches situations where a pointer parameter is not a
-	 gimple register, for example:
-
-	 void hip7(S*) (struct S * p)
-	 {
-	 void (*<T2e4>) (struct S *) D.1867;
-	 struct S * p.1;
-
-	 <bb 2>:
-	 p.1_1 = p;
-	 D.1867_2 = p.1_1->f;
-	 D.1867_2 ();
-	 gdp = &p;
-      */
-
-      gimple *def = SSA_NAME_DEF_STMT (TREE_OPERAND (base, 0));
-      index = load_from_unmodified_param (fbi, descriptors, def);
-    }
-
-  if (index >= 0)
-    {
-      bool data_preserved = parm_ref_data_preserved_p (fbi, index, stmt, op);
-      if (!data_preserved && !guaranteed_unmodified)
-	return false;
-
-      *index_p = index;
-      *by_ref_p = true;
-      if (size_p)
-	*size_p = size;
-      if (guaranteed_unmodified)
-	*guaranteed_unmodified = data_preserved;
-      return true;
-    }
-  return false;
+  return ipa_load_from_parm_agg_unknown_offset (fbi, descriptors, stmt, op,
+						index_p, offset_p, size_p,
+						by_ref_p, guaranteed_unmodified,
+						unknown_offset_p);
 }
 
 /* If STMT is an assignment that loads a value from a parameter declaration,
@@ -1482,11 +2229,11 @@ unadjusted_ptr_and_unit_offset (tree op, tree *ret, poly_int64 *offset_ret)
       else if (TREE_CODE (op) == SSA_NAME
 	       && !SSA_NAME_IS_DEFAULT_DEF (op))
 	{
-	  gimple *pstmt = SSA_NAME_DEF_STMT (op);
+	  auto *pstmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (op));
 
-	  if (gimple_assign_single_p (pstmt))
+	  if (pstmt && gimple_assign_single_p (pstmt))
 	    op = gimple_assign_rhs1 (pstmt);
-	  else if (is_gimple_assign (pstmt)
+	  else if (pstmt
 		   && gimple_assign_rhs_code (pstmt) == POINTER_PLUS_EXPR)
 	    {
 	      poly_int64 extra_offset = 0;
@@ -1847,6 +2594,10 @@ struct ipa_known_agg_contents_list
   /* Known constant value or jump function data describing contents.  */
   struct ipa_load_agg_data value;
 
+  /* True if value.pass_through.operand represents an invariant base address
+     with an unknown byte offset (IPA_JF_CONST_UNKNOWN_OFFSET).  */
+  bool constant_unknown_offset;
+
   /* Pointer to the next structure in the list.  */
   struct ipa_known_agg_contents_list *next;
 };
@@ -1919,6 +2670,21 @@ build_agg_jump_func_from_list (struct ipa_known_agg_contents_list *list,
 	  if (operand)
 	    item.value.pass_through.operand
 	      = unshare_expr_without_location (operand);
+	  else
+	    {
+	      enum tree_code op = list->value.pass_through.operation;
+	      gcc_checking_assert (op == NOP_EXPR
+				   || TREE_CODE_CLASS (op) == tcc_unary
+				   || op == POINTER_PLUS_EXPR);
+	    }
+	}
+      else if (list->constant_unknown_offset)
+	{
+	  /* Content value is an invariant base address with unknown offset.  */
+	  gcc_checking_assert (operand);
+	  item.jftype = IPA_JF_CONST_UNKNOWN_OFFSET;
+	  item.value.constant_unknown_offset
+	    = unshare_expr_without_location (operand);
 	}
       else if (operand)
 	{
@@ -1967,10 +2733,15 @@ build_agg_jump_func_from_list (struct ipa_known_agg_contents_list *list,
 static void
 analyze_agg_content_value (struct ipa_func_body_info *fbi,
 			   struct ipa_load_agg_data *agg_value,
-			   gimple *stmt)
+			   gimple *stmt,
+			   bool *constant_unknown_offset_p)
 {
+  gcc_checking_assert (constant_unknown_offset_p);
+  gimple *orig_stmt = stmt;
   tree lhs = gimple_assign_lhs (stmt);
   tree rhs1 = gimple_assign_rhs1 (stmt);
+  tree orig_lhs = lhs;
+  tree orig_rhs1 = rhs1;
   enum tree_code code;
   int index = -1;
 
@@ -1979,6 +2750,7 @@ analyze_agg_content_value (struct ipa_func_body_info *fbi,
   agg_value->pass_through.operation = NOP_EXPR;
   agg_value->pass_through.formal_id = -1;
   agg_value->offset = -1;
+  *constant_unknown_offset_p = false;
 
   if (AGGREGATE_TYPE_P (TREE_TYPE (lhs))  /* TODO: Support aggregate type.  */
       || TREE_THIS_VOLATILE (lhs)
@@ -2018,7 +2790,7 @@ analyze_agg_content_value (struct ipa_func_body_info *fbi,
 
       if (gimple_phi_num_args (phi) != 2
 	  || lto_variably_modified_type_p (TREE_TYPE (lhs)))
-	return;
+	goto try_unknown_offset;
       tree arg0 = gimple_phi_arg_def (phi, 0);
       tree arg1 = gimple_phi_arg_def (phi, 1);
       tree operand;
@@ -2034,11 +2806,11 @@ analyze_agg_content_value (struct ipa_func_body_info *fbi,
 	  rhs1 = arg1;
 	}
       else
-	return;
+	goto try_unknown_offset;
 
       rhs1 = get_ssa_def_if_simple_copy (rhs1, &stmt);
       if (!is_gimple_assign (stmt))
-	return;
+	goto try_unknown_offset;
 
       code = ASSERT_EXPR;
       agg_value->pass_through.operand = operand;
@@ -2069,7 +2841,7 @@ analyze_agg_content_value (struct ipa_func_body_info *fbi,
 	     distinguish unary and binary.  */
 	  if (TREE_CODE_CLASS (code) != tcc_unary || CONVERT_EXPR_CODE_P (code)
 	      || lto_variably_modified_type_p (TREE_TYPE (lhs)))
-	    return;
+	    goto try_unknown_offset;
 
 	  rhs1 = get_ssa_def_if_simple_copy (rhs1, &stmt);
 	  agg_value->pass_through.op_type = TREE_TYPE (lhs);
@@ -2082,7 +2854,7 @@ analyze_agg_content_value (struct ipa_func_body_info *fbi,
 	    tree rhs2 = gimple_assign_rhs2 (stmt);
 
 	    if (lto_variably_modified_type_p (TREE_TYPE (lhs)))
-	      return;
+	      goto try_unknown_offset;
 
 	    rhs1 = get_ssa_def_if_simple_copy (rhs1, &rhs1_stmt);
 	    rhs2 = get_ssa_def_if_simple_copy (rhs2, &rhs2_stmt);
@@ -2098,7 +2870,7 @@ analyze_agg_content_value (struct ipa_func_body_info *fbi,
 		if (TREE_CODE_CLASS (code) == tcc_comparison)
 		  code = swap_tree_comparison (code);
 		else if (!commutative_tree_code (code))
-		  return;
+		  goto try_unknown_offset;
 
 		agg_value->pass_through.operand = rhs1;
 		agg_value->pass_through.op_type = TREE_TYPE (lhs);
@@ -2106,21 +2878,21 @@ analyze_agg_content_value (struct ipa_func_body_info *fbi,
 		rhs1 = rhs2;
 	      }
 	    else
-	      return;
+	      goto try_unknown_offset;
 
 	    if (TREE_CODE_CLASS (code) != tcc_comparison
 		&& !useless_type_conversion_p (TREE_TYPE (lhs),
 					       TREE_TYPE (rhs1)))
-	      return;
+	      goto try_unknown_offset;
 	  }
 	  break;
 
 	default:
-	  return;
+	  goto try_unknown_offset;
 	}
     }
   else
-    return;
+    goto try_unknown_offset;
 
   if (TREE_CODE (rhs1) != SSA_NAME)
     index = load_from_unmodified_param_or_agg (fbi, fbi->info, stmt,
@@ -2135,9 +2907,43 @@ analyze_agg_content_value (struct ipa_func_body_info *fbi,
 	agg_value->type = TREE_TYPE (rhs1);
       agg_value->pass_through.formal_id = index;
       agg_value->pass_through.operation = code;
+      return;
     }
-  else
-    agg_value->pass_through.operand = NULL_TREE;
+
+try_unknown_offset:
+  memset (agg_value, 0, sizeof (*agg_value));
+  agg_value->pass_through.operation = NOP_EXPR;
+  agg_value->pass_through.formal_id = -1;
+  agg_value->offset = -1;
+
+  if (gimple_assign_single_p (orig_stmt)
+      && POINTER_TYPE_P (TREE_TYPE (orig_lhs))
+      && !lto_variably_modified_type_p (TREE_TYPE (orig_lhs))
+      && TREE_CODE (orig_rhs1) == SSA_NAME)
+    {
+      ipa_unknown_off_parm_data d;
+      if (analyze_unknown_offset_ptr_origin (fbi, fbi->info, orig_rhs1, &d))
+	{
+	  if (d.found_index >= 0)
+	    {
+	      agg_value->pass_through.formal_id = d.found_index;
+	      agg_value->pass_through.operation = POINTER_PLUS_EXPR;
+	      agg_value->pass_through.operand = NULL_TREE;
+	      agg_value->pass_through.op_type = TREE_TYPE (orig_lhs);
+	      if (d.is_agg)
+		{
+		  agg_value->offset = d.agg_offset;
+		  agg_value->by_ref = d.by_ref;
+		  agg_value->type = TREE_TYPE (d.parm_ptr);
+		}
+	    }
+	  else if (d.found_cst)
+	    {
+	      agg_value->pass_through.operand = d.found_cst;
+	      *constant_unknown_offset_p = true;
+	    }
+	}
+    }
 }
 
 /* If STMT is a memory store to the object whose address is BASE, extract
@@ -2154,10 +2960,11 @@ extract_mem_content (struct ipa_func_body_info *fbi,
   HOST_WIDE_INT lhs_offset, lhs_size;
   bool reverse;
 
-  if (!is_gimple_assign (stmt))
+  gassign *a_stmt = dyn_cast<gassign *> (stmt);
+  if (!a_stmt)
     return false;
 
-  tree lhs = gimple_assign_lhs (stmt);
+  tree lhs = gimple_assign_lhs (a_stmt);
   tree lhs_base = get_ref_base_and_extent_hwi (lhs, &lhs_offset, &lhs_size,
 					       &reverse);
   if (!lhs_base)
@@ -2176,9 +2983,11 @@ extract_mem_content (struct ipa_func_body_info *fbi,
   content->offset = lhs_offset;
   content->size = lhs_size;
   content->type = TREE_TYPE (lhs);
+  content->constant_unknown_offset = false;
   content->next = NULL;
 
-  analyze_agg_content_value (fbi, &content->value, stmt);
+  analyze_agg_content_value (fbi, &content->value, a_stmt,
+			     &content->constant_unknown_offset);
   return true;
 }
 
@@ -2325,6 +3134,54 @@ determine_known_aggregate_parts (struct ipa_func_body_info *fbi,
   if (visited)
     BITMAP_FREE (visited);
 
+  /* If no concrete aggregate slot content was found when passing the address
+     of an addressable scalar pointer local variable or parameter, check
+     whether all stores and EAF_POINTER_ADJUST calls on it preserve a single
+     base pointer with an unknown offset.  */
+  if (!value_count
+      && by_ref
+      && !check_ref
+      && arg_offset == 0
+      && POINTER_TYPE_P (TREE_TYPE (arg_base))
+      && !lto_variably_modified_type_p (TREE_TYPE (arg_base))
+      && tree_fits_shwi_p (TYPE_SIZE (TREE_TYPE (arg_base)))
+      && tree_to_shwi (TYPE_SIZE (TREE_TYPE (arg_base))) == arg_size)
+    {
+      ipa_unknown_off_parm_data d;
+      if (analyze_local_ptr_var_origin (fbi, fbi->info, arg_base, &d))
+	{
+	  struct ipa_known_agg_contents_list *content
+	    = XALLOCA (struct ipa_known_agg_contents_list);
+	  memset (content, 0, sizeof (*content));
+	  content->offset = 0;
+	  content->size = arg_size;
+	  content->type = TREE_TYPE (arg_base);
+	  content->value.offset = -1;
+	  content->value.pass_through.formal_id = -1;
+	  content->value.pass_through.operation = NOP_EXPR;
+	  if (d.found_index >= 0)
+	    {
+	      content->value.pass_through.formal_id = d.found_index;
+	      content->value.pass_through.operation = POINTER_PLUS_EXPR;
+	      content->value.pass_through.operand = NULL_TREE;
+	      content->value.pass_through.op_type = TREE_TYPE (arg_base);
+	      if (d.is_agg)
+		{
+		  content->value.offset = d.agg_offset;
+		  content->value.by_ref = d.by_ref;
+		  content->value.type = TREE_TYPE (d.parm_ptr);
+		}
+	    }
+	  else if (d.found_cst)
+	    {
+	      content->value.pass_through.operand = d.found_cst;
+	      content->constant_unknown_offset = true;
+	    }
+	  list = content;
+	  value_count = 1;
+	}
+    }
+
   /* Third stage just goes over the list and creates an appropriate vector of
      ipa_agg_jf_item structures out of it, of course only if there are
      any meaningful items to begin with.  */
@@ -2344,6 +3201,10 @@ tree
 ipa_get_callee_param_type (struct cgraph_edge *e, int i)
 {
   int n;
+  /* An indirect edge has no call statement when the body of its caller isn't
+     loaded, e.g. at WPA, which leaves nothing to take the type from.  */
+  if (!e->callee && !e->call_stmt)
+    return NULL;
   tree type = (e->callee
 	       ? TREE_TYPE (e->callee->decl)
 	       : gimple_call_fntype (e->call_stmt));
@@ -2375,7 +3236,7 @@ ipa_get_callee_param_type (struct cgraph_edge *e, int i)
    ipa_vr_hash_table or allocate it in GC memory.  */
 
 static ipa_vr *
-ipa_get_value_range (const vrange &tmp)
+ipa_get_value_range_1 (const vrange &tmp)
 {
   inchash::hash hstate;
   inchash::add_vrange (tmp, hstate);
@@ -2389,11 +3250,11 @@ ipa_get_value_range (const vrange &tmp)
   return vr;
 }
 
-/* Assign to JF a pointer to a range just like TMP but either fetch a
-   copy from ipa_vr_hash_table or allocate a new on in GC memory.  */
+/* Wrapper around ipa_get_value_range_1 which will remove any local pointer
+   information from prange.  */
 
-static void
-ipa_set_jfunc_vr (ipa_jump_func *jf, const vrange &tmp)
+static ipa_vr *
+ipa_get_value_range (const vrange &tmp)
 {
   /* A points-to that names something only invariant within the caller --
      the address of one of its locals, say -- must not travel to the callee.
@@ -2402,24 +3263,27 @@ ipa_set_jfunc_vr (ipa_jump_func *jf, const vrange &tmp)
      the bitmask remain valid.  */
   if (is_a <prange> (tmp))
     {
-      const prange &pr = as_a <prange> (tmp);
-      tree t = pr.addr_known ();
-      if (!t)
-	t = pr.addr_excluded ();
-      if (t && !is_gimple_ip_invariant (t))
+      prange pr = as_a <prange> (tmp);
+      if (pr.clear_function_local_addr ())
 	{
 	  if (dump_file && (dump_flags & TDF_DETAILS))
 	    {
-	      fprintf (dump_file, "Dropping non ipa invariant points-to from ");
+	      fprintf (dump_file, "Dropping function-local address from ");
 	      tmp.dump (dump_file);
 	      fprintf (dump_file, "\n");
 	    }
-	  prange stripped = pr;
-	  stripped.set_addr_unknown ();
-	  jf->m_vr = ipa_get_value_range (stripped);
-	  return;
 	}
+      return ipa_get_value_range_1 (pr);
     }
+  return ipa_get_value_range_1 (tmp);
+}
+
+/* Assign to JF a pointer to a range just like TMP but either fetch a
+   copy from ipa_vr_hash_table or allocate a new on in GC memory.  */
+
+static void
+ipa_set_jfunc_vr (ipa_jump_func *jf, const vrange &tmp)
+{
   jf->m_vr = ipa_get_value_range (tmp);
 }
 
@@ -2481,8 +3345,8 @@ skip_a_safe_conversion_op (tree t)
       || SSA_NAME_IS_DEFAULT_DEF (t))
     return t;
 
-  gimple *def = SSA_NAME_DEF_STMT (t);
-  if (!is_gimple_assign (def)
+  auto *def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (t));
+  if (!def
       || !CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (def))
       || !INTEGRAL_TYPE_P (TREE_TYPE (t))
       || !INTEGRAL_TYPE_P (TREE_TYPE (gimple_assign_rhs1 (def))))
@@ -2704,6 +3568,25 @@ ipa_compute_jump_functions_for_edge (struct ipa_func_body_info *fbi,
 		compute_complex_ancestor_jump_func (fbi, info, jfunc,
 						    call,
 						    as_a <gphi *> (stmt));
+
+	      if (jfunc->type == IPA_JF_UNKNOWN
+		  && POINTER_TYPE_P (TREE_TYPE (arg))
+		  && (!param_type || POINTER_TYPE_P (param_type)))
+		{
+		  ipa_unknown_off_parm_data d;
+		  if (analyze_unknown_offset_ptr_origin (fbi, info, arg, &d))
+		    {
+		      tree op_type = param_type ? param_type : TREE_TYPE (arg);
+		      if (d.found_index >= 0 && !d.is_agg
+			  && !lto_variably_modified_type_p (op_type))
+			ipa_set_jf_arith_pass_through (jfunc, d.found_index,
+						       NULL_TREE,
+						       POINTER_PLUS_EXPR,
+						       op_type);
+		      else if (d.found_cst)
+			ipa_set_jf_constant_unknown_offset (jfunc, d.found_cst);
+		    }
+		}
 	    }
 	}
 
@@ -3225,7 +4108,7 @@ ipa_analyze_virtual_call_uses (struct ipa_func_body_info *fbi,
   pii->param_index = index;
   pii->offset = anc_offset;
   gcc_assert (pii->otr_token == tree_to_shwi (OBJ_TYPE_REF_TOKEN (target)));
-  gcc_assert (pii->otr_type = obj_type_ref_class (target));
+  gcc_assert (pii->otr_type == obj_type_ref_class (target));
   ipa_set_param_used_by_indirect_call (info, index, true);
   ipa_set_param_used_by_polymorphic_call (info, index, true);
 }
@@ -3715,6 +4598,20 @@ ipa_analyze_var_static_initializer (varpool_node *node)
     }
 }
 
+/* Return true if jump function SRC (for formal parameter DST_FID of
+   OLD_ROOT_INFO) is known in NEW_ROOT_INFO to evaluate to an address of
+   readonly memory.  */
+
+static bool
+jfunc_points_to_readonly_memory_p (ipa_node_params *new_root_info,
+				   ipa_node_params *old_root_info,
+				   ipa_jump_func *src, int dst_fid)
+{
+  tree type = ipa_get_type (old_root_info, dst_fid);
+  tree val = ipa_value_from_jfunc (new_root_info, src, type);
+  return val && ipa_points_to_readonly_memory_p (val);
+}
+
 /* Update the jump functions associated with call graph edge E when the call
    graph edge CS is being inlined, assuming that E->caller is already (possibly
    indirectly) inlined into CS->callee and that E has not been inlined.  */
@@ -3765,32 +4662,167 @@ update_jump_functions_after_inlining (struct cgraph_edge *cs,
 	      src = ipa_get_ith_jump_func (top, dst_fid);
 	      if (src->type == IPA_JF_CONST)
 		{
-		  if (item->jftype == IPA_JF_PASS_THROUGH
-		      && item->value.pass_through.operation == NOP_EXPR)
+		  if (item->jftype == IPA_JF_PASS_THROUGH)
 		    {
-		      item->jftype = IPA_JF_CONST;
-		      item->value.constant = src->value.constant.value;
-		      continue;
+		      if (item->value.pass_through.operation == NOP_EXPR)
+			{
+			  item->jftype = IPA_JF_CONST;
+			  item->value.constant = src->value.constant.value;
+			  continue;
+			}
+		      if (item->value.pass_through.operation
+			    == POINTER_PLUS_EXPR
+			  && !item->value.pass_through.operand)
+			{
+			  tree cst = ipa_base_value_from_jfunc
+				       (new_inline_root_info, src, item->type);
+			  if (cst)
+			    {
+			      item->jftype = IPA_JF_CONST_UNKNOWN_OFFSET;
+			      item->value.constant_unknown_offset
+				= unshare_expr_without_location (cst);
+			      continue;
+			    }
+			}
+		      tree cst = ipa_get_jf_arith_result
+				   (item->value.pass_through.operation,
+				    src->value.constant.value,
+				    item->value.pass_through.operand,
+				    item->value.pass_through.op_type);
+		      cst = ipacp_value_safe_for_type (item->type, cst);
+		      if (cst)
+			{
+			  item->jftype = IPA_JF_CONST;
+			  item->value.constant
+			    = unshare_expr_without_location (cst);
+			  continue;
+			}
+		    }
+		  else if (item->jftype == IPA_JF_LOAD_AGG)
+		    {
+		      tree val = ipa_find_agg_cst_from_init
+				   (src->value.constant.value,
+				    item->value.load_agg.offset,
+				    item->value.load_agg.by_ref,
+				    item->value.load_agg.type);
+		      if (val
+			  && useless_type_conversion_p
+			       (item->value.load_agg.type, TREE_TYPE (val)))
+			{
+			  if (item->value.load_agg.pass_through.operation
+			      == POINTER_PLUS_EXPR
+			      && !item->value.load_agg.pass_through.operand)
+			    {
+			      tree stripped = val;
+			      STRIP_NOPS (stripped);
+			      if (TREE_CODE (stripped) == ADDR_EXPR)
+				{
+				  poly_int64 off;
+				  tree base = get_addr_base_and_unit_offset
+				    (TREE_OPERAND (stripped, 0), &off);
+				  if (base
+				      && (CONSTANT_CLASS_P (base)
+					  || DECL_P (base)))
+				    {
+				      tree base_addr
+					= build_fold_addr_expr (base);
+				      tree cst = ipacp_value_safe_for_type
+					(item->type, base_addr);
+				      if (cst)
+					{
+					  item->jftype
+					    = IPA_JF_CONST_UNKNOWN_OFFSET;
+					  item->value.constant_unknown_offset
+					    = unshare_expr_without_location
+						(cst);
+					  continue;
+					}
+				    }
+				}
+			    }
+			  tree cst
+			    = ipa_get_jf_arith_result
+				(item->value.load_agg.pass_through.operation,
+				 val,
+				 item->value.load_agg.pass_through.operand,
+				 item->value.load_agg.pass_through.op_type);
+			  cst = ipacp_value_safe_for_type (item->type, cst);
+			  if (cst)
+			    {
+			      item->jftype = IPA_JF_CONST;
+			      item->value.constant
+				= unshare_expr_without_location (cst);
+			      continue;
+			    }
+			}
+		    }
+		}
+	      else if (src->type == IPA_JF_CONST_UNKNOWN_OFFSET)
+		{
+		  if (item->jftype == IPA_JF_PASS_THROUGH
+		      && (item->value.pass_through.operation == NOP_EXPR
+			  || item->value.pass_through.operation
+			     == POINTER_PLUS_EXPR))
+		    {
+		      tree cst = ipa_base_value_from_jfunc
+				   (new_inline_root_info, src, item->type);
+		      if (cst)
+			{
+			  item->jftype = IPA_JF_CONST_UNKNOWN_OFFSET;
+			  item->value.constant_unknown_offset
+			    = unshare_expr_without_location (cst);
+			  continue;
+			}
 		    }
 		}
 	      else if (src->type == IPA_JF_PASS_THROUGH
-		       && src->value.pass_through.operation == NOP_EXPR)
+		       && (src->value.pass_through.operation == NOP_EXPR
+			   || (item->jftype == IPA_JF_PASS_THROUGH
+			       && item->value.pass_through.operation
+				  == POINTER_PLUS_EXPR
+			       && !item->value.pass_through.operand
+			       && src->value.pass_through.operation
+				  == POINTER_PLUS_EXPR)
+			   || (item->jftype == IPA_JF_PASS_THROUGH
+			       && item->value.pass_through.operation == NOP_EXPR
+			       && ipa_jf_pass_through_unknown_offset_p (src))))
 		{
 		  if (item->jftype == IPA_JF_PASS_THROUGH
 		      || !item->value.load_agg.by_ref
-		      || src->value.pass_through.agg_preserved)
-		    item->value.pass_through.formal_id
-				= src->value.pass_through.formal_id;
+		      || src->value.pass_through.agg_preserved
+		      || jfunc_points_to_readonly_memory_p
+			   (new_inline_root_info, old_inline_root_info,
+			    src, dst_fid))
+		    {
+		      item->value.pass_through.formal_id
+			= src->value.pass_through.formal_id;
+		      if (item->jftype == IPA_JF_PASS_THROUGH
+			  && item->value.pass_through.operation == NOP_EXPR
+			  && ipa_jf_pass_through_unknown_offset_p (src))
+			{
+			  item->value.pass_through.operation
+			    = POINTER_PLUS_EXPR;
+			  item->value.pass_through.operand = NULL_TREE;
+			  item->value.pass_through.op_type
+			    = src->value.pass_through.op_type;
+			}
+		    }
 		}
 	      else if (src->type == IPA_JF_ANCESTOR)
 		{
 		  if (item->jftype == IPA_JF_PASS_THROUGH)
 		    {
-		      if (!src->value.ancestor.offset)
+		      if (!src->value.ancestor.offset
+			  || (item->value.pass_through.operation
+			      == POINTER_PLUS_EXPR
+			      && !item->value.pass_through.operand))
 			item->value.pass_through.formal_id
 				= src->value.ancestor.formal_id;
 		    }
-		  else if (src->value.ancestor.agg_preserved)
+		  else if (src->value.ancestor.agg_preserved
+			   || jfunc_points_to_readonly_memory_p
+				(new_inline_root_info, old_inline_root_info,
+				 src, dst_fid))
 		    {
 		      gcc_checking_assert (item->value.load_agg.by_ref);
 
@@ -3870,12 +4902,47 @@ update_jump_functions_after_inlining (struct cgraph_edge *cs,
 		item->offset -= dst->value.ancestor.offset;
 	    }
 
-	  if (src->type == IPA_JF_PASS_THROUGH
-	      && src->value.pass_through.operation == NOP_EXPR)
+	  if (src->type == IPA_JF_CONST)
+	    {
+	      tree parm_type = ipa_get_callee_param_type (e, i);
+	      tree cst = ipa_get_jf_ancestor_result (dst,
+						     ipa_get_jf_constant (src));
+	      if (cst && parm_type)
+		cst = ipacp_value_safe_for_type (parm_type, cst);
+	      if (cst)
+		{
+		  dst->type = IPA_JF_CONST;
+		  dst->value.constant.value
+		    = unshare_expr_without_location (cst);
+		  ipa_zap_jf_refdesc (dst);
+		}
+	      else
+		ipa_set_jf_unknown (dst);
+	    }
+	  else if (src->type == IPA_JF_PASS_THROUGH
+		   && src->value.pass_through.operation == NOP_EXPR)
 	    {
 	      dst->value.ancestor.formal_id = src->value.pass_through.formal_id;
 	      dst->value.ancestor.agg_preserved &=
 		src->value.pass_through.agg_preserved;
+	    }
+	  else if (src->type == IPA_JF_CONST_UNKNOWN_OFFSET)
+	    {
+	      tree parm_type = ipa_get_callee_param_type (e, i);
+	      tree cst = ipa_get_jf_constant_unknown_offset (src);
+	      if (cst && parm_type)
+		cst = ipacp_value_safe_for_type (parm_type, cst);
+	      if (cst)
+		ipa_set_jf_constant_unknown_offset (dst, cst);
+	      else
+		ipa_set_jf_unknown (dst);
+	    }
+	  else if (ipa_jf_pass_through_unknown_offset_p (src))
+	    {
+	      tree op_type = ipa_get_jf_pass_through_op_type (src);
+	      int fid = ipa_get_jf_pass_through_formal_id (src);
+	      ipa_set_jf_arith_pass_through (dst, fid, NULL_TREE,
+					     POINTER_PLUS_EXPR, op_type);
 	    }
 	  else if (src->type == IPA_JF_ANCESTOR)
 	    {
@@ -3931,6 +4998,18 @@ update_jump_functions_after_inlining (struct cgraph_edge *cs,
 					   ipa_get_type (old_inline_root_info,
 							 dst_fid));
 		  break;
+		case IPA_JF_CONST_UNKNOWN_OFFSET:
+		  {
+		    tree parm_type
+		      = ipa_get_type (old_inline_root_info, dst_fid);
+		    tree new_val = ipacp_value_safe_for_type
+		      (parm_type, ipa_get_jf_constant_unknown_offset (src));
+		    if (new_val)
+		      ipa_set_jf_constant_unknown_offset (dst, new_val);
+		    else
+		      ipa_set_jf_unknown (dst);
+		    break;
+		  }
 
 		case IPA_JF_PASS_THROUGH:
 		  {
@@ -4027,6 +5106,47 @@ update_jump_functions_after_inlining (struct cgraph_edge *cs,
 
 		  dst->agg.by_ref = src->agg.by_ref;
 		  dst->agg.items = vec_safe_copy (src->agg.items);
+		}
+	    }
+	  else if (ipa_jf_pass_through_unknown_offset_p (dst)
+		   && top
+		   && (dst->value.pass_through.formal_id
+		       < ipa_get_cs_argument_count (top)))
+	    {
+	      int dst_fid = dst->value.pass_through.formal_id;
+	      src = ipa_get_ith_jump_func (top, dst_fid);
+	      tree op_type = ipa_get_jf_pass_through_op_type (dst);
+
+	      switch (src->type)
+		{
+		case IPA_JF_CONST:
+		case IPA_JF_CONST_UNKNOWN_OFFSET:
+		  {
+		    tree cst = ipa_base_value_from_jfunc (new_inline_root_info,
+							  src, op_type);
+		    if (cst)
+		      ipa_set_jf_constant_unknown_offset (dst, cst);
+		    else
+		      ipa_set_jf_unknown (dst);
+		    break;
+		  }
+		case IPA_JF_PASS_THROUGH:
+		  if (src->value.pass_through.operation == NOP_EXPR
+		      || src->value.pass_through.operation == POINTER_PLUS_EXPR)
+		    ipa_set_jf_arith_pass_through
+		      (dst, ipa_get_jf_pass_through_formal_id (src),
+		       NULL_TREE, POINTER_PLUS_EXPR, op_type);
+		  else
+		    ipa_set_jf_unknown (dst);
+		  break;
+		case IPA_JF_ANCESTOR:
+		  ipa_set_jf_arith_pass_through
+		    (dst, ipa_get_jf_ancestor_formal_id (src),
+		     NULL_TREE, POINTER_PLUS_EXPR, op_type);
+		  break;
+		default:
+		  ipa_set_jf_unknown (dst);
+		  break;
 		}
 	    }
 	  else
@@ -4282,23 +5402,77 @@ find_constructor_constant_at_offset (tree constructor, HOST_WIDE_INT req_offset)
    NULL. */
 
 tree
-ipa_find_agg_cst_from_init (tree scalar, HOST_WIDE_INT offset, bool by_ref)
+ipa_find_agg_cst_from_init (tree scalar, HOST_WIDE_INT offset, bool by_ref, tree type)
 {
+  if (!scalar || scalar == error_mark_node)
+    return NULL_TREE;
+
   if (by_ref)
     {
       if (TREE_CODE (scalar) != ADDR_EXPR)
-	return NULL;
+	return NULL_TREE;
       scalar = TREE_OPERAND (scalar, 0);
     }
 
-  if (!VAR_P (scalar)
-      || !is_global_var (scalar)
-      || !TREE_READONLY (scalar)
-      || !DECL_INITIAL (scalar)
-      || TREE_CODE (DECL_INITIAL (scalar)) != CONSTRUCTOR)
-    return NULL;
+  poly_int64 byte_offset = 0;
+  scalar = get_addr_base_and_unit_offset (scalar, &byte_offset);
+  if (!scalar)
+    return NULL_TREE;
 
-  return find_constructor_constant_at_offset (DECL_INITIAL (scalar), offset);
+  if (!CONSTANT_CLASS_P (scalar)
+      && TREE_CODE (scalar) != CONST_DECL
+      && !(VAR_P (scalar) && TREE_READONLY (scalar)))
+    return NULL_TREE;
+
+  poly_offset_int bit_off
+    = poly_offset_int (byte_offset) * BITS_PER_UNIT + offset;
+  poly_int64 const_bit_off;
+  if (!bit_off.to_shwi (&const_bit_off)
+      || !const_bit_off.is_constant (&offset)
+      || offset < 0)
+    return NULL_TREE;
+
+  if (type && is_gimple_reg_type (type))
+    {
+      if (!TYPE_SIZE (type) || !tree_fits_uhwi_p (TYPE_SIZE (type)))
+	return NULL_TREE;
+      unsigned HOST_WIDE_INT size = tree_to_uhwi (TYPE_SIZE (type));
+      if (size == 0)
+	return NULL_TREE;
+
+      tree ctor = NULL_TREE;
+      tree from_decl = NULL_TREE;
+      if (VAR_P (scalar) || TREE_CODE (scalar) == CONST_DECL)
+	{
+	  ctor = ctor_for_folding (scalar);
+	  if (ctor == error_mark_node)
+	    return NULL_TREE;
+	  from_decl = scalar;
+	}
+      else
+	ctor = scalar;
+
+      tree res = (ctor
+		  ? fold_ctor_reference (type, ctor, offset, size, from_decl)
+		  : build_zero_cst (type));
+      if (res && is_gimple_ip_invariant (res))
+	return res;
+      return NULL_TREE;
+    }
+
+  if (VAR_P (scalar) || TREE_CODE (scalar) == CONST_DECL)
+    {
+      tree ctor = ctor_for_folding (scalar);
+      if (!ctor || ctor == error_mark_node)
+	return NULL_TREE;
+      if (TREE_CODE (ctor) == CONSTRUCTOR)
+	return find_constructor_constant_at_offset (ctor, offset);
+      if (offset == 0
+	  && is_gimple_reg_type (TREE_TYPE (ctor))
+	  && is_gimple_ip_invariant (ctor))
+	return ctor;
+    }
+  return NULL_TREE;
 }
 
 /* Retrieve value from AGG_JFUNC for the given OFFSET or return NULL if there
@@ -4423,7 +5597,9 @@ try_make_edge_direct_simple_call (struct cgraph_edge *ie,
     {
       if (scalar)
 	target = ipa_find_agg_cst_from_init (scalar, sii->offset, sii->by_ref);
-      if (!target && sii->guaranteed_unmodified)
+      if (!target
+	  && (sii->guaranteed_unmodified
+	      || (sii->by_ref && ipa_points_to_readonly_memory_p (scalar))))
 	target = ipa_find_agg_cst_from_jfunc_items (&jfunc->agg, new_root_info,
 						    new_root, sii->offset,
 						    sii->by_ref);
@@ -4547,8 +5723,12 @@ try_make_edge_direct_virtual_call (struct cgraph_edge *ie,
     ctx.possible_dynamic_type_change (ie->in_polymorphic_cdtor,
 				      pii->otr_type);
   ctx.combine_with (ie_context, pii->otr_type);
+  bool complete_hierarchy_p
+    = ((flag_wpa || flag_whole_program)
+       && opt_for_fn (ie->caller->decl, flag_complete_class_hierarchy));
   targets = possible_polymorphic_call_targets (pii->otr_type, pii->otr_token,
-					       ctx, &final);
+					       ctx, complete_hierarchy_p,
+					       &final);
   if (final && targets.length () <= 1)
     {
       speculative = false;
@@ -4563,7 +5743,7 @@ try_make_edge_direct_virtual_call (struct cgraph_edge *ie,
     {
       cgraph_node *n;
       n = try_speculative_devirtualization (pii->otr_type, pii->otr_token,
-					    pii->context);
+					    pii->context, complete_hierarchy_p);
       if (n)
 	{
 	  target = n->decl;
@@ -4683,6 +5863,7 @@ update_indirect_edges_after_inlining (struct cgraph_edge *cs,
 	{
 	  if (!pii
 	      && sii->agg_contents
+	      && !sii->by_ref
 	      && !ipa_get_jf_pass_through_agg_preserved (jfunc))
 	    ie->indirect_info->param_index = -1;
 	  else
@@ -4698,12 +5879,16 @@ update_indirect_edges_after_inlining (struct cgraph_edge *cs,
 		  ipa_set_param_used_by_polymorphic_call (new_root_info,
 							  param_index, true);
 		}
+	      else if (sii->agg_contents
+		       && !ipa_get_jf_pass_through_agg_preserved (jfunc))
+		sii->guaranteed_unmodified = false;
 	    }
 	}
       else if (jfunc->type == IPA_JF_ANCESTOR)
 	{
 	  if (!pii
 	      && sii->agg_contents
+	      && !sii->by_ref
 	      && !ipa_get_jf_ancestor_agg_preserved (jfunc))
 	    ie->indirect_info->param_index = -1;
 	  else
@@ -4721,7 +5906,12 @@ update_indirect_edges_after_inlining (struct cgraph_edge *cs,
 							  param_index, true);
 		}
 	      else
-		sii->offset += ipa_get_jf_ancestor_offset (jfunc);
+		{
+		  sii->offset += ipa_get_jf_ancestor_offset (jfunc);
+		  if (sii->agg_contents
+		      && !ipa_get_jf_ancestor_agg_preserved (jfunc))
+		    sii->guaranteed_unmodified = false;
+		}
 	    }
 	}
       else
@@ -5140,6 +6330,9 @@ ipa_duplicate_jump_function (cgraph_edge *src, cgraph_edge *dst,
 	  dst_jf->value.constant.rdesc = dst_rdesc;
 	}
     }
+  else if (src_jf->type == IPA_JF_CONST_UNKNOWN_OFFSET)
+    ipa_set_jf_constant_unknown_offset (dst_jf,
+					src_jf->value.constant_unknown_offset);
   else if (src_jf->type == IPA_JF_PASS_THROUGH)
     {
       dst_jf->type = IPA_JF_PASS_THROUGH;
@@ -5379,8 +6572,10 @@ ipa_write_jump_function (struct output_block *ob,
 
   /* ADDR_EXPRs are very common IP invariants; save some streamer data
      as well as WPA memory by handling them specially.  */
-  if (jump_func->type == IPA_JF_CONST
-      && TREE_CODE (jump_func->value.constant.value) == ADDR_EXPR)
+  if ((jump_func->type == IPA_JF_CONST
+       && TREE_CODE (jump_func->value.constant.value) == ADDR_EXPR)
+      || (jump_func->type == IPA_JF_CONST_UNKNOWN_OFFSET
+	  && TREE_CODE (jump_func->value.constant_unknown_offset) == ADDR_EXPR))
     flag = 1;
 
   streamer_write_uhwi (ob, jump_func->type * 2 + flag);
@@ -5396,6 +6591,13 @@ ipa_write_jump_function (struct output_block *ob,
 			 ? TREE_OPERAND (jump_func->value.constant.value, 0)
 			 : jump_func->value.constant.value, true);
       break;
+    case IPA_JF_CONST_UNKNOWN_OFFSET:
+      {
+	tree cst = jump_func->value.constant_unknown_offset;
+	gcc_assert (EXPR_LOCATION (cst) == UNKNOWN_LOCATION);
+	stream_write_tree (ob, flag ? TREE_OPERAND (cst, 0) : cst, true);
+	break;
+      }
     case IPA_JF_PASS_THROUGH:
       streamer_write_uhwi (ob, jump_func->value.pass_through.operation);
       if (jump_func->value.pass_through.operation == NOP_EXPR)
@@ -5414,6 +6616,9 @@ ipa_write_jump_function (struct output_block *ob,
 	}
       else
 	{
+	  gcc_checking_assert (jump_func->value.pass_through.operand
+			       || jump_func->value.pass_through.operation
+				  == POINTER_PLUS_EXPR);
 	  stream_write_tree (ob, jump_func->value.pass_through.op_type, true);
 	  stream_write_tree (ob, jump_func->value.pass_through.operand, true);
 	  streamer_write_uhwi (ob, jump_func->value.pass_through.formal_id);
@@ -5452,6 +6657,9 @@ ipa_write_jump_function (struct output_block *ob,
 	case IPA_JF_CONST:
 	  stream_write_tree (ob, item->value.constant, true);
 	  break;
+	case IPA_JF_CONST_UNKNOWN_OFFSET:
+	  stream_write_tree (ob, item->value.constant_unknown_offset, true);
+	  break;
 	case IPA_JF_PASS_THROUGH:
 	case IPA_JF_LOAD_AGG:
 	  streamer_write_uhwi (ob, item->value.pass_through.operation);
@@ -5460,7 +6668,12 @@ ipa_write_jump_function (struct output_block *ob,
 	    stream_write_tree (ob, item->value.pass_through.op_type, true);
 	  if (TREE_CODE_CLASS (item->value.pass_through.operation)
 							!= tcc_unary)
-	    stream_write_tree (ob, item->value.pass_through.operand, true);
+	    {
+	      gcc_checking_assert (item->value.pass_through.operand
+				   || item->value.pass_through.operation
+				      == POINTER_PLUS_EXPR);
+	      stream_write_tree (ob, item->value.pass_through.operand, true);
+	    }
 	  if (item->jftype == IPA_JF_LOAD_AGG)
 	    {
 	      stream_write_tree (ob, item->value.load_agg.type, true);
@@ -5515,6 +6728,14 @@ ipa_read_jump_function (class lto_input_block *ib,
 	ipa_set_jf_constant (jump_func, t, cs);
       }
       break;
+    case IPA_JF_CONST_UNKNOWN_OFFSET:
+      {
+	tree t = stream_read_tree (ib, data_in);
+	if (flag && prevails)
+	  t = build1 (ADDR_EXPR, build_pointer_type (TREE_TYPE (t)), t);
+	ipa_set_jf_constant_unknown_offset (jump_func, t);
+      }
+      break;
     case IPA_JF_PASS_THROUGH:
       operation = (enum tree_code) streamer_read_uhwi (ib);
       if (operation == NOP_EXPR)
@@ -5536,6 +6757,7 @@ ipa_read_jump_function (class lto_input_block *ib,
 	  tree op_type = stream_read_tree (ib, data_in);
 	  tree operand = stream_read_tree (ib, data_in);
 	  int formal_id =  streamer_read_uhwi (ib);
+	  gcc_checking_assert (operand || operation == POINTER_PLUS_EXPR);
 	  ipa_set_jf_arith_pass_through (jump_func, formal_id, operand,
 					 operation, op_type);
 	}
@@ -5580,6 +6802,9 @@ ipa_read_jump_function (class lto_input_block *ib,
 	case IPA_JF_CONST:
 	  item.value.constant = stream_read_tree (ib, data_in);
 	  break;
+	case IPA_JF_CONST_UNKNOWN_OFFSET:
+	  item.value.constant_unknown_offset = stream_read_tree (ib, data_in);
+	  break;
 	case IPA_JF_PASS_THROUGH:
 	case IPA_JF_LOAD_AGG:
 	  operation = (enum tree_code) streamer_read_uhwi (ib);
@@ -5592,7 +6817,11 @@ ipa_read_jump_function (class lto_input_block *ib,
 	  if (TREE_CODE_CLASS (operation) == tcc_unary)
 	    item.value.pass_through.operand = NULL_TREE;
 	  else
-	    item.value.pass_through.operand = stream_read_tree (ib, data_in);
+	    {
+	      item.value.pass_through.operand = stream_read_tree (ib, data_in);
+	      gcc_checking_assert (item.value.pass_through.operand
+				   || operation == POINTER_PLUS_EXPR);
+	    }
 	  if (item.jftype == IPA_JF_LOAD_AGG)
 	    {
 	      struct bitpack_d bp;
@@ -6034,25 +7263,6 @@ ipa_prop_write_jump_functions (void)
 static void
 ipa_record_return_value_range_1 (cgraph_node *n, value_range val)
 {
-  // Remove local invariant from return values.
-  if (is_a<prange> (val))
-    {
-      const prange &pr = as_a <prange> (val);
-      tree t = pr.addr_known ();
-      if (!t)
-	t = pr.addr_excluded ();
-      if (t && !is_gimple_ip_invariant (t))
-        {
-	  if (dump_file && (dump_flags & TDF_DETAILS))
-	    {
-	      fprintf (dump_file, "Could not record return range of %s:", n->dump_name ());
-	      val.dump (dump_file);
-	      fprintf (dump_file, "\n");
-	      fprintf (dump_file, "Because uses non ipa invariant\n");
-	    }
-	  return;
-        }
-    }
   if (!ipa_return_value_sum)
     {
       if (!ipa_vr_hash_table)
@@ -6206,6 +7416,7 @@ write_ipcp_transformation_info (output_block *ob, cgraph_node *node,
       bp = bitpack_create (ob->main_stream);
       bp_pack_value (&bp, av.by_ref, 1);
       bp_pack_value (&bp, av.killed, 1);
+      bp_pack_value (&bp, av.unknown_offset, 1);
       streamer_write_bitpack (&bp);
     }
 
@@ -6245,6 +7456,7 @@ read_ipcp_transformation_info (lto_input_block *ib, cgraph_node *node,
 	  bitpack_d bp = streamer_read_bitpack (ib);
 	  av->by_ref = bp_unpack_value (&bp, 1);
 	  av->killed = bp_unpack_value (&bp, 1);
+	  av->unknown_offset = bp_unpack_value (&bp, 1);
 	}
     }
 
@@ -6558,7 +7770,7 @@ ipcp_get_aggregate_const (struct function *func, tree parm, bool by_ref,
   ipa_argagg_value_list avl (ts);
   unsigned unit_offset = bit_offset / BITS_PER_UNIT;
   const ipa_argagg_value *av = avl.get_elt (index, unit_offset);
-  if (!av || av->by_ref != by_ref)
+  if (!av || av->by_ref != by_ref || av->unknown_offset)
     return NULL_TREE;
   gcc_assert (!av->killed);
   tree v = av->value;
@@ -6863,6 +8075,11 @@ ipa_agg_jump_functions_equivalent_p (ipa_agg_jf_item *ajf1,
 				    ajf2->value.constant))
 	return false;
       break;
+    case IPA_JF_CONST_UNKNOWN_OFFSET:
+      if (!values_equal_for_ipcp_p (ajf1->value.constant_unknown_offset,
+				    ajf2->value.constant_unknown_offset))
+	return false;
+      break;
     case IPA_JF_PASS_THROUGH:
       {
 	ipa_pass_through_data *ipt1 = &ajf1->value.pass_through;
@@ -6924,6 +8141,11 @@ ipa_jump_functions_equivalent_p (ipa_jump_func *jf1, ipa_jump_func *jf2)
 	else if (rd2)
 	  return false;
       }
+      break;
+    case IPA_JF_CONST_UNKNOWN_OFFSET:
+      if (!values_equal_for_ipcp_p (jf1->value.constant_unknown_offset,
+				    jf2->value.constant_unknown_offset))
+	return false;
       break;
     case IPA_JF_PASS_THROUGH:
       {

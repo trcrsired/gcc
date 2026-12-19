@@ -612,15 +612,16 @@ find_bswap_or_nop_1 (gimple *stmt, struct symbolic_number *n, int limit)
   gimple *rhs1_stmt, *rhs2_stmt, *source_stmt1;
   enum gimple_rhs_class rhs_class;
 
+  gassign *assign_stmt = dyn_cast<gassign *> (stmt);
   if (!limit
-      || !is_gimple_assign (stmt)
-      || stmt_can_throw_internal (cfun, stmt))
+      || !assign_stmt
+      || stmt_can_throw_internal (cfun, assign_stmt))
     return NULL;
 
-  rhs1 = gimple_assign_rhs1 (stmt);
+  rhs1 = gimple_assign_rhs1 (assign_stmt);
 
-  if (find_bswap_or_nop_load (stmt, rhs1, n))
-    return stmt;
+  if (find_bswap_or_nop_load (assign_stmt, rhs1, n))
+    return assign_stmt;
 
   /* Handle BIT_FIELD_REF.  */
   if (TREE_CODE (rhs1) == BIT_FIELD_REF
@@ -652,13 +653,13 @@ find_bswap_or_nop_1 (gimple *stmt, struct symbolic_number *n, int limit)
 
 	  /* Convert.  */
 	  n->type = TREE_TYPE (rhs1);
-	  if (!verify_symbolic_number_p (n, stmt))
+	  if (!verify_symbolic_number_p (n, assign_stmt))
 	    return NULL;
 
 	  if (!n->base_addr)
 	    n->range = TYPE_PRECISION (n->type) / BITS_PER_UNIT;
 
-	  return stmt;
+	  return assign_stmt;
 	}
 
       return NULL;
@@ -667,12 +668,12 @@ find_bswap_or_nop_1 (gimple *stmt, struct symbolic_number *n, int limit)
   if (TREE_CODE (rhs1) != SSA_NAME)
     return NULL;
 
-  code = gimple_assign_rhs_code (stmt);
-  rhs_class = gimple_assign_rhs_class (stmt);
+  code = gimple_assign_rhs_code (assign_stmt);
+  rhs_class = gimple_assign_rhs_class (assign_stmt);
   rhs1_stmt = SSA_NAME_DEF_STMT (rhs1);
 
   if (rhs_class == GIMPLE_BINARY_RHS)
-    rhs2 = gimple_assign_rhs2 (stmt);
+    rhs2 = gimple_assign_rhs2 (assign_stmt);
 
   /* Handle unary rhs and binary rhs with integer constants as second
      operand.  */
@@ -695,10 +696,10 @@ find_bswap_or_nop_1 (gimple *stmt, struct symbolic_number *n, int limit)
 	 we have to initialize the symbolic number.  */
       if (!source_stmt1)
 	{
-	  if (gimple_assign_load_p (stmt)
+	  if (gimple_assign_load_p (assign_stmt)
 	      || !init_symbolic_number (n, rhs1))
 	    return NULL;
-	  source_stmt1 = stmt;
+	  source_stmt1 = assign_stmt;
 	}
 
       switch (code)
@@ -731,7 +732,7 @@ find_bswap_or_nop_1 (gimple *stmt, struct symbolic_number *n, int limit)
 	    int i, type_size, old_type_size;
 	    tree type;
 
-	    type = TREE_TYPE (gimple_assign_lhs (stmt));
+	    type = TREE_TYPE (gimple_assign_lhs (assign_stmt));
 	    type_size = TYPE_PRECISION (type);
 	    if (type_size % BITS_PER_UNIT != 0)
 	      return NULL;
@@ -825,20 +826,21 @@ find_bswap_or_nop_2 (gimple *stmt, struct symbolic_number *n, int limit)
   if (gimple *ret = find_bswap_or_nop_1 (stmt, n, limit))
     return ret;
 
+  gassign *assign_stmt = dyn_cast<gassign *> (stmt);
   if (!limit
-      || !is_gimple_assign (stmt)
+      || !assign_stmt
       || BYTES_BIG_ENDIAN != WORDS_BIG_ENDIAN
       || stmt_can_throw_internal (cfun, stmt))
     return NULL;
 
-  tree rhs1 = gimple_assign_rhs1 (stmt);
-  if (gimple_assign_rhs_code (stmt) == VEC_PACK_TRUNC_EXPR
+  tree rhs1 = gimple_assign_rhs1 (assign_stmt);
+  if (gimple_assign_rhs_code (assign_stmt) == VEC_PACK_TRUNC_EXPR
       && TREE_CODE (rhs1) == SSA_NAME)
     {
       if (BYTES_BIG_ENDIAN)
 	return NULL; /* For now... */
       gimple *rhs1_stmt = SSA_NAME_DEF_STMT (rhs1);
-      tree rhs2 = gimple_assign_rhs2 (stmt);
+      tree rhs2 = gimple_assign_rhs2 (assign_stmt);
       if (TREE_CODE (rhs2) != SSA_NAME)
 	return NULL;
       gimple *rhs2_stmt = SSA_NAME_DEF_STMT (rhs2);
@@ -874,7 +876,7 @@ find_bswap_or_nop_2 (gimple *stmt, struct symbolic_number *n, int limit)
 				  BIT_IOR_EXPR);
       gcc_assert (source_stmt == source_stmt3);
       nn2 = n->n;
-      tree lhs = gimple_assign_lhs (stmt);
+      tree lhs = gimple_assign_lhs (assign_stmt);
       int eltsize
 	= TYPE_PRECISION (TREE_TYPE (TREE_TYPE (lhs))) / BITS_PER_UNIT;
       int nelts = TYPE_VECTOR_SUBPARTS (TREE_TYPE (lhs)).to_constant ();
@@ -892,10 +894,10 @@ find_bswap_or_nop_2 (gimple *stmt, struct symbolic_number *n, int limit)
       return source_stmt;
     }
 
-  if (gimple_assign_rhs_code (stmt) != CONSTRUCTOR)
+  if (gimple_assign_rhs_code (assign_stmt) != CONSTRUCTOR)
     return NULL;
 
-  tree type_size = TYPE_SIZE_UNIT (TREE_TYPE (gimple_get_lhs (stmt)));
+  tree type_size = TYPE_SIZE_UNIT (TREE_TYPE (gimple_get_lhs (assign_stmt)));
   unsigned HOST_WIDE_INT sz = tree_to_uhwi (type_size) * BITS_PER_UNIT;
   if (sz != 16 && sz != 32 && sz != 64)
     return NULL;
@@ -1206,7 +1208,7 @@ bswap_view_convert (gimple_stmt_iterator *gsi, tree type, tree val,
       HOST_WIDE_INT prec = TREE_INT_CST_LOW (TYPE_SIZE (type));
       if (POINTER_TYPE_P (TREE_TYPE (val)))
 	{
-	  gimple *g
+	  gassign *g
 	    = gimple_build_assign (make_ssa_name (pointer_sized_int_node),
 				   NOP_EXPR, val);
 	  if (before)
@@ -1216,7 +1218,7 @@ bswap_view_convert (gimple_stmt_iterator *gsi, tree type, tree val,
 	  val = gimple_assign_lhs (g);
 	}
       tree itype = build_nonstandard_integer_type (prec, 1);
-      gimple *g = gimple_build_assign (make_ssa_name (itype), NOP_EXPR, val);
+      gassign *g = gimple_build_assign (make_ssa_name (itype), NOP_EXPR, val);
       if (before)
 	gsi_insert_before (gsi, g, GSI_SAME_STMT);
       else
@@ -1312,7 +1314,7 @@ bswap_replace (gimple_stmt_iterator gsi, gimple *ins_stmt, tree fndecl,
 		= force_gimple_operand_gsi (&gsi, unshare_expr (n->offset),
 					    true, NULL_TREE, true,
 					    GSI_SAME_STMT);
-	      gimple *stmt
+	      gassign *stmt
 		= gimple_build_assign (make_ssa_name (TREE_TYPE (addr_tmp)),
 				       POINTER_PLUS_EXPR, addr_tmp, off);
 	      gsi_insert_before (&gsi, stmt, GSI_SAME_STMT);
@@ -1542,7 +1544,7 @@ bswap_replace (gimple_stmt_iterator gsi, gimple *ins_stmt, tree fndecl,
    TODO_update_ssa is needed.  */
 
 static bool
-maybe_optimize_vector_constructor (gimple *cur_stmt)
+maybe_optimize_vector_constructor (gassign *cur_stmt)
 {
   tree fndecl = NULL_TREE, bswap_type = NULL_TREE, load_type;
   struct symbolic_number n;
@@ -1662,7 +1664,8 @@ pass_optimize_bswap::execute (function *fun)
 	 variant wouldn't be detected.  */
       for (gsi = gsi_last_bb (bb); !gsi_end_p (gsi);)
 	{
-	  gimple *ins_stmt, *cur_stmt = gsi_stmt (gsi);
+	  gimple *ins_stmt;
+	  gassign *cur_stmt = dyn_cast<gassign *> (gsi_stmt (gsi));
 	  tree fndecl = NULL_TREE, bswap_type = NULL_TREE, load_type;
 	  enum tree_code code;
 	  struct symbolic_number n;
@@ -1677,7 +1680,7 @@ pass_optimize_bswap::execute (function *fun)
 	     considered in this basic block.  */
 	  gsi_prev (&gsi);
 
-	  if (!is_gimple_assign (cur_stmt))
+	  if (!cur_stmt)
 	    continue;
 
 	  code = gimple_assign_rhs_code (cur_stmt);
@@ -1815,7 +1818,7 @@ public:
   unsigned HOST_WIDE_INT bitregion_start;
   /* This is one past the last bit of the bit region.  */
   unsigned HOST_WIDE_INT bitregion_end;
-  gimple *stmt;
+  gassign *stmt;
   unsigned int order;
   /* INTEGER_CST for constant store, STRING_CST for string store,
      MEM_REF for memory copy, BIT_*_EXPR for logical bitwise operation,
@@ -1840,7 +1843,7 @@ public:
   store_operand_info ops[2];
   store_immediate_info (unsigned HOST_WIDE_INT, unsigned HOST_WIDE_INT,
 			unsigned HOST_WIDE_INT, unsigned HOST_WIDE_INT,
-			gimple *, unsigned int, enum tree_code,
+			gassign *, unsigned int, enum tree_code,
 			struct symbolic_number &, gimple *, bool, int,
 			const store_operand_info &,
 			const store_operand_info &);
@@ -1850,7 +1853,7 @@ store_immediate_info::store_immediate_info (unsigned HOST_WIDE_INT bs,
 					    unsigned HOST_WIDE_INT bp,
 					    unsigned HOST_WIDE_INT brs,
 					    unsigned HOST_WIDE_INT bre,
-					    gimple *st,
+					    gassign *st,
 					    unsigned int ord,
 					    enum tree_code rhscode,
 					    struct symbolic_number &nr,
@@ -2635,7 +2638,7 @@ private:
   /* The number of stores currently tracked.  */
   unsigned m_n_stores;
 
-  bool process_store (gimple *);
+  bool process_store (gassign *);
   bool terminate_and_process_chain (imm_store_chain_info *);
   bool terminate_all_aliasing_chains (imm_store_chain_info **, gimple *);
   bool terminate_and_process_all_chains ();
@@ -2855,8 +2858,8 @@ gather_bswap_load_refs (vec<tree> *refs, tree val)
   if (TREE_CODE (val) != SSA_NAME)
     return;
 
-  gimple *stmt = SSA_NAME_DEF_STMT (val);
-  if (!is_gimple_assign (stmt))
+  gassign *stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (val));
+  if (!stmt)
     return;
 
   if (gimple_assign_load_p (stmt))
@@ -4534,7 +4537,7 @@ imm_store_chain_info::output_merged_store (merged_store_group *group)
 	{
 	  /* If there is just a single non-clobber constituent store
 	     which covers the whole area, just reuse the lhs and rhs.  */
-	  gimple *orig_stmt = NULL;
+	  gassign *orig_stmt = NULL;
 	  store_immediate_info *store;
 	  unsigned int j;
 	  FOR_EACH_VEC_ELT (split_store->orig_stores, j, store)
@@ -4660,8 +4663,9 @@ imm_store_chain_info::output_merged_store (merged_store_group *group)
 		    = invert_op (split_store, j, dest_type, xor_mask);
 		  if (inv_op != NOP_EXPR)
 		    {
-		      stmt = gimple_build_assign (make_ssa_name (dest_type),
-						  inv_op, ops[j], xor_mask);
+		      gassign *stmt
+			= gimple_build_assign (make_ssa_name (dest_type),
+					       inv_op, ops[j], xor_mask);
 		      gimple_set_location (stmt, load_loc);
 		      ops[j] = gimple_assign_lhs (stmt);
 
@@ -4692,6 +4696,7 @@ imm_store_chain_info::output_merged_store (merged_store_group *group)
 	      bit_loc = get_location_for_stmts (orig_stmts);
 	      orig_stmts.truncate (0);
 
+	      gassign *stmt;
 	      stmt
 		= gimple_build_assign (make_ssa_name (dest_type),
 				       split_store->orig_stores[0]->rhs_code,
@@ -4730,23 +4735,26 @@ imm_store_chain_info::output_merged_store (merged_store_group *group)
 	      src = ops[0];
 	      if (!is_gimple_val (src))
 		{
-		  stmt = gimple_build_assign (make_ssa_name (TREE_TYPE (src)),
-					      src);
+		  gassign *stmt
+		    = gimple_build_assign (make_ssa_name (TREE_TYPE (src)),
+					   src);
 		  gimple_seq_add_stmt_without_update (&seq, stmt);
 		  src = gimple_assign_lhs (stmt);
 		}
 	      if (!useless_type_conversion_p (dest_type, TREE_TYPE (src)))
 		{
-		  stmt = gimple_build_assign (make_ssa_name (dest_type),
-					      NOP_EXPR, src);
+		  gassign *stmt
+		    = gimple_build_assign (make_ssa_name (dest_type),
+					   NOP_EXPR, src);
 		  gimple_seq_add_stmt_without_update (&seq, stmt);
 		  src = gimple_assign_lhs (stmt);
 		}
 	      inv_op = invert_op (split_store, 2, dest_type, xor_mask);
 	      if (inv_op != NOP_EXPR)
 		{
-		  stmt = gimple_build_assign (make_ssa_name (dest_type),
-					      inv_op, src, xor_mask);
+		  gassign *stmt
+		    = gimple_build_assign (make_ssa_name (dest_type),
+					   inv_op, src, xor_mask);
 		  gimple_set_location (stmt, loc);
 		  gimple_seq_add_stmt_without_update (&seq, stmt);
 		  src = gimple_assign_lhs (stmt);
@@ -4824,7 +4832,7 @@ imm_store_chain_info::output_merged_store (merged_store_group *group)
 		 store a CLOBBER) we'd optimize away the load and replace
 		 it e.g. with 0.  */
 	      suppress_warning (load_src, OPT_Wuninitialized);
-	      stmt = gimple_build_assign (tem, load_src);
+	      gassign *stmt = gimple_build_assign (tem, load_src);
 	      gimple_set_location (stmt, loc);
 	      gimple_set_vuse (stmt, new_vuse);
 	      gimple_seq_add_stmt_without_update (&seq, stmt);
@@ -5208,11 +5216,12 @@ mem_valid_for_store_merging (tree mem, poly_uint64 *pbitsize,
    BITREGION_END are properties of the corresponding store.  */
 
 static bool
-handled_load (gimple *stmt, store_operand_info *op,
+handled_load (gimple *gs, store_operand_info *op,
 	      poly_uint64 bitsize, poly_uint64 bitpos,
 	      poly_uint64 bitregion_start, poly_uint64 bitregion_end)
 {
-  if (!is_gimple_assign (stmt))
+  auto stmt = dyn_cast<gassign *> (gs);
+  if (!stmt)
     return false;
   if (gimple_assign_rhs_code (stmt) == BIT_NOT_EXPR)
     {
@@ -5276,7 +5285,7 @@ lp_nr_for_store (gimple *stmt)
    optimized.  Return true if any changes were made.  */
 
 bool
-pass_store_merging::process_store (gimple *stmt)
+pass_store_merging::process_store (gassign *stmt)
 {
   tree lhs = gimple_assign_lhs (stmt);
   tree rhs = gimple_assign_rhs1 (stmt);
@@ -5406,11 +5415,12 @@ pass_store_merging::process_store (gimple *stmt)
 	  && const_bitsize <= MAX_FIXED_MODE_SIZE)
 	{
 	  /* Bypass a conversion to the bit-field type.  */
+	  auto assign = dyn_cast<gassign *> (def_stmt);
 	  if (!bit_not_p
-	      && is_gimple_assign (def_stmt)
+	      && assign
 	      && CONVERT_EXPR_CODE_P (rhs_code))
 	    {
-	      tree rhs1 = gimple_assign_rhs1 (def_stmt);
+	      tree rhs1 = gimple_assign_rhs1 (assign);
 	      if (TREE_CODE (rhs1) == SSA_NAME
 		  && INTEGRAL_TYPE_P (TREE_TYPE (rhs1)))
 		rhs = rhs1;
@@ -5570,14 +5580,15 @@ get_status_for_store_merging (basic_block bb)
       if (store_valid_for_store_merging_p (stmt) && ++num_statements >= 2)
 	break;
 
-      if (is_gimple_assign (stmt)
-	  && (gimple_assign_rhs_code (stmt) == CONSTRUCTOR
-	      || gimple_assign_rhs_code (stmt) == VEC_PACK_TRUNC_EXPR))
+      gassign *assign_stmt = dyn_cast<gassign *> (stmt);
+      if (assign_stmt
+	  && (gimple_assign_rhs_code (assign_stmt) == CONSTRUCTOR
+	      || gimple_assign_rhs_code (assign_stmt) == VEC_PACK_TRUNC_EXPR))
 	{
-	  tree rhs = gimple_assign_rhs1 (stmt);
+	  tree rhs = gimple_assign_rhs1 (assign_stmt);
 	  if (VECTOR_TYPE_P (TREE_TYPE (rhs))
 	      && INTEGRAL_TYPE_P (TREE_TYPE (TREE_TYPE (rhs)))
-	      && gimple_assign_lhs (stmt) != NULL_TREE)
+	      && gimple_assign_lhs (assign_stmt) != NULL_TREE)
 	    {
 	      HOST_WIDE_INT sz
 		= int_size_in_bytes (TREE_TYPE (rhs)) * BITS_PER_UNIT;
@@ -5593,11 +5604,15 @@ get_status_for_store_merging (basic_block bb)
   if (num_statements == 0 && num_constructors == 0)
     return BB_INVALID;
 
-  if (cfun->can_throw_non_call_exceptions && cfun->eh
-      && store_valid_for_store_merging_p (last_stmt)
-      && (e = find_fallthru_edge (bb->succs))
-      && e->dest == bb->next_bb)
-    return BB_EXTENDED_VALID;
+  if (cfun->can_throw_non_call_exceptions && cfun->eh)
+    {
+      if (num_statements >= 2 || num_constructors)
+	last_stmt = last_nondebug_stmt (bb);
+      if (store_valid_for_store_merging_p (last_stmt)
+	  && (e = find_fallthru_edge (bb->succs))
+	  && e->dest == bb->next_bb)
+	return BB_EXTENDED_VALID;
+    }
 
   return (num_statements >= 2 || num_constructors) ? BB_VALID : BB_INVALID;
 }
@@ -5961,14 +5976,15 @@ pass_store_merging::execute (function *fun)
 	      continue;
 	    }
 
-	  if (is_gimple_assign (stmt)
-	      && (gimple_assign_rhs_code (stmt) == CONSTRUCTOR
-		  || gimple_assign_rhs_code (stmt) == VEC_PACK_TRUNC_EXPR)
-	      && maybe_optimize_vector_constructor (stmt))
+	  gassign *assign = dyn_cast<gassign *> (stmt);
+	  if (assign
+	      && (gimple_assign_rhs_code (assign) == CONSTRUCTOR
+		  || gimple_assign_rhs_code (assign) == VEC_PACK_TRUNC_EXPR)
+	      && maybe_optimize_vector_constructor (assign))
 	    continue;
 
 	  if (store_valid_for_store_merging_p (stmt))
-	    changed |= process_store (stmt);
+	    changed |= process_store (assign);
 	  else
 	    changed |= terminate_all_aliasing_chains (NULL, stmt);
 	}

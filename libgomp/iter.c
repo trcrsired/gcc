@@ -43,7 +43,7 @@ gomp_iter_static_next (long *pstart, long *pend)
   struct gomp_work_share *ws = thr->ts.work_share;
   unsigned long nthreads = team ? team->nthreads : 1;
 
-  if (thr->ts.static_trip == -1)
+  if (thr->ts.static_trip == (unsigned long) -1)
     return -1;
 
   /* Quick test for degenerate teams and orphaned constructs.  */
@@ -274,7 +274,7 @@ gomp_iter_guided_next_locked (long *pstart, long *pend)
   n = (ws->end - start) / ws->incr;
   q = (n + nthreads - 1) / nthreads;
 
-  if (q < ws->chunk_size)
+  if (q < (unsigned long) ws->chunk_size)
     q = ws->chunk_size;
   if (q <= n)
     end = start + q * ws->incr;

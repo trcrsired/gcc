@@ -276,6 +276,16 @@ struct vect_simd_clone_data : vect_data {
   auto_vec<tree> simd_clone_info;
 };
 
+/* Describes permutes used for costing.  */
+struct perm_cost_info {
+  /* The actual permute constant.  */
+  tree mask;
+  /* The multiplicity.  */
+  unsigned int n;
+  /* The number of inputs, 1 or 2.  */
+  unsigned ninputs;
+};
+
 /* Analysis data from vectorizable_load and vectorizable_store for
    load_vec_info_type and store_vec_info_type.  */
 struct vect_load_store_data : vect_data {
@@ -310,10 +320,31 @@ struct vect_load_store_data : vect_data {
   auto_vec<int> elsvals;
   /* True if the load requires a load permutation.  */
   bool slp_perm;    // SLP_TREE_LOAD_PERMUTATION
+  auto_vec<perm_cost_info> perms;  // SLP_TREE_LOAD_PERMUTATION
   unsigned n_perms; // SLP_TREE_LOAD_PERMUTATION
   unsigned n_loads; // SLP_TREE_LOAD_PERMUTATION
   /* Whether the load permutation is consecutive and simple.  */
   bool subchain_p; // VMAT_STRIDED_SLP and VMAT_GATHER_SCATTER
+  /* Whether the gather offset is the same for all lanes of each vector,
+     so a scalar load plus broadcast can replace the gather.  */
+  bool gs_offset_uniform_p; // VMAT_GATHER_SCATTER_EMULATED
+};
+
+/* Analysis data from vectorizable_slp_permutation.  */
+struct vect_permute_data : vect_data {
+  auto_vec<perm_cost_info> perms;
+};
+
+/* Analysis data from vectorizable_call.  */
+struct vect_call_data : vect_data {
+  auto_vec<perm_cost_info> perms;
+};
+
+/* Analysis data from vectorizable_conversion for
+   type_conversion_vec_info_type.  */
+struct vect_conversion_data : vect_data {
+  /* The steps found by supportable_indirect_convert_operation.  */
+  auto_vec<std::pair<tree, tree_code> > converts;
 };
 
 struct match_elt_t {
@@ -379,6 +410,9 @@ struct _slp_tree {
   /* Insertion place for verification purposes.  Only set for
      BB vectorization.  NULL denotes region entry.  */
   gimple *si;
+
+  /* The cost vector for this node.  */
+  stmt_vector_for_cost cost_vec;
 
   /* Reference count in the SLP graph.  */
   unsigned int refcnt;
@@ -518,7 +552,7 @@ enum vect_partial_vector_style {
 
 /* Key for map that records association between
    scalar conditions and corresponding loop mask, and
-   is populated by vect_record_loop_mask.  */
+   is populated by vect_record_mask.  */
 
 struct scalar_cond_masked_key
 {
@@ -619,6 +653,8 @@ public:
    of the same CFG region.  */
 class vec_info_shared {
 public:
+  typedef hash_set<int_hash<machine_mode, E_VOIDmode, E_BLKmode>> mode_set;
+
   vec_info_shared();
   ~vec_info_shared();
 
@@ -635,105 +671,11 @@ public:
   /* All data dependences.  Freed by free_dependence_relations, so not
      an auto_vec.  */
   vec<ddr_p> ddrs;
-};
 
-/* Vectorizer state common between loop and basic-block vectorization.  */
-class vec_info {
-public:
-  typedef hash_set<int_hash<machine_mode, E_VOIDmode, E_BLKmode> > mode_set;
-  enum vec_kind { bb, loop };
-
-  vec_info (vec_kind, vec_info_shared *);
-  ~vec_info ();
-
-  stmt_vec_info add_stmt (gimple *);
-  stmt_vec_info add_pattern_stmt (gimple *, stmt_vec_info);
-  stmt_vec_info resync_stmt_addr (gimple *);
-  stmt_vec_info lookup_stmt (gimple *);
-  stmt_vec_info lookup_def (tree);
-  stmt_vec_info lookup_single_use (tree);
-  class dr_vec_info *lookup_dr (data_reference *);
-  void move_dr (stmt_vec_info, stmt_vec_info);
-  void remove_stmt (stmt_vec_info);
-  void replace_stmt (gimple_stmt_iterator *, stmt_vec_info, gimple *);
-  void insert_on_entry (stmt_vec_info, gimple *);
-  void insert_seq_on_entry (stmt_vec_info, gimple_seq);
-
-  /* The type of vectorization.  */
-  vec_kind kind;
-
-  /* Shared vectorizer state.  */
-  vec_info_shared *shared;
-
-  /* The mapping of GIMPLE UID to stmt_vec_info.  */
-  vec<stmt_vec_info> stmt_vec_infos;
-  /* Whether the above mapping is complete.  */
-  bool stmt_vec_info_ro;
-
-  /* Whether we've done a transform we think OK to not update virtual
-     SSA form.  */
-  bool any_known_not_updated_vssa;
-
-  /* The SLP graph.  */
-  auto_vec<slp_instance> slp_instances;
-
-  /* Maps base addresses to an innermost_loop_behavior that gives the maximum
-     known alignment for that base.  */
-  vec_base_alignments base_alignments;
-
-  /* All interleaving chains of stores, represented by the first
-     stmt in the chain.  */
-  auto_vec<stmt_vec_info> grouped_stores;
-
-  /* The set of vector modes used in the vectorized region.  */
+  /* The set of natural vector modes considered during analysis with the
+     prevailing vector mode, including any retries.  */
   mode_set used_vector_modes;
-
-  /* The argument we should pass to related_vector_mode when looking up
-     the vector mode for a scalar mode, or VOIDmode if we haven't yet
-     made any decisions about which vector modes to use.  */
-  machine_mode vector_mode;
-
-  /* The basic blocks in the vectorization region.  For _loop_vec_info,
-     the memory is internally managed, while for _bb_vec_info, it points
-     to element space of an external auto_vec<>.  This inconsistency is
-     not a good class design pattern.  TODO: improve it with an unified
-     auto_vec<> whose lifetime is confined to vec_info object.  */
-  basic_block *bbs;
-
-  /* The count of the basic blocks in the vectorization region.  */
-  unsigned int nbbs;
-
-  /* Used to keep a sequence of def stmts of a pattern stmt that are loop
-    invariant if they exists.
-    The sequence is emitted in the loop preheader should the loop be vectorized
-    and are reset when undoing patterns.  */
-  gimple_seq inv_pattern_def_seq;
-
-private:
-  stmt_vec_info new_stmt_vec_info (gimple *stmt);
-  void set_vinfo_for_stmt (gimple *, stmt_vec_info, bool = true);
-  void free_stmt_vec_infos ();
-  void free_stmt_vec_info (stmt_vec_info);
 };
-
-class _loop_vec_info;
-class _bb_vec_info;
-
-template<>
-template<>
-inline bool
-is_a_helper <_loop_vec_info *>::test (vec_info *i)
-{
-  return i->kind == vec_info::loop;
-}
-
-template<>
-template<>
-inline bool
-is_a_helper <_bb_vec_info *>::test (vec_info *i)
-{
-  return i->kind == vec_info::bb;
-}
 
 /* In general, we can divide the vector statements in a vectorized loop
    into related groups ("rgroups") and say that for each rgroup there is
@@ -823,13 +765,18 @@ is_a_helper <_bb_vec_info *>::test (vec_info *i)
 struct rgroup_controls {
   /* The largest nS for all rgroups that use these controls.
      For vect_partial_vectors_avx512 this is the constant nscalars_per_iter
-     for all members of the group.  */
+     for all members of the group, or 1 for BB SLP vectorization.
+     For BB SLP vectorization with vect_partial_vectors_while_ult, this is the
+     largest partial tail size of all the mask requirements that share this
+     rgroup.  For BB SLP vectorization with vect_partial_vectors_len, this is
+     the partial tail vector size used to index the rgroup.  */
   unsigned int max_nscalars_per_iter;
 
   /* For the largest nS recorded above, the loop controls divide each scalar
      into FACTOR equal-sized pieces.  This is useful if we need to split
      element-based accesses into byte-based accesses.
-     For vect_partial_vectors_avx512 this records nV instead.  */
+     For vect_partial_vectors_avx512 this records nV instead, or 1 for BB SLP
+     vectorization.  */
   unsigned int factor;
 
   /* This is a vector type with MAX_NSCALARS_PER_ITER * VF / nV elements.
@@ -850,7 +797,7 @@ struct rgroup_controls {
   tree bias_adjusted_ctrl;
 };
 
-struct vec_loop_masks
+struct vec_masks
 {
   bool is_empty () const { return mask_set.is_empty (); }
 
@@ -860,9 +807,150 @@ struct vec_loop_masks
 
   /* rgroup_controls used for the partial vector scheme.  */
   auto_vec<rgroup_controls> rgc_vec;
+
+  /* For BB SLP vectorization, the maximum number of subparts of all of the
+     vector types recorded in mask_set.  Used to scale the number of active
+     lanes in a partial tail vector to allow a compatible mask to be located in
+     rgc_vec.  */
+  poly_uint64 max_nunits = 0;
 };
 
-typedef auto_vec<rgroup_controls> vec_loop_lens;
+typedef auto_vec<rgroup_controls> vec_lens;
+
+/* Vectorizer state common between loop and basic-block vectorization.  */
+class vec_info {
+public:
+  enum vec_kind { bb, loop };
+
+  vec_info (vec_kind, vec_info_shared *);
+  ~vec_info ();
+
+  stmt_vec_info add_stmt (gimple *);
+  stmt_vec_info add_pattern_stmt (gimple *, stmt_vec_info);
+  stmt_vec_info resync_stmt_addr (gimple *);
+  stmt_vec_info lookup_stmt (gimple *);
+  stmt_vec_info lookup_def (tree);
+  stmt_vec_info lookup_single_use (tree);
+  class dr_vec_info *lookup_dr (data_reference *);
+  void move_dr (stmt_vec_info, stmt_vec_info);
+  void remove_stmt (stmt_vec_info);
+  void replace_stmt (gimple_stmt_iterator *, stmt_vec_info, gimple *);
+  void insert_on_entry (stmt_vec_info, gimple *);
+  void insert_seq_on_entry (stmt_vec_info, gimple_seq);
+
+  /* The type of vectorization.  */
+  vec_kind kind;
+
+  /* Shared vectorizer state.  */
+  vec_info_shared *shared;
+
+  /* The mapping of GIMPLE UID to stmt_vec_info.  */
+  vec<stmt_vec_info> stmt_vec_infos;
+  /* Whether the above mapping is complete.  */
+  bool stmt_vec_info_ro;
+
+  /* Whether we've done a transform we think OK to not update virtual
+     SSA form.  */
+  bool any_known_not_updated_vssa;
+
+  /* The SLP graph.  */
+  auto_vec<slp_instance> slp_instances;
+
+  /* Maps base addresses to an innermost_loop_behavior that gives the maximum
+     known alignment for that base.  */
+  vec_base_alignments base_alignments;
+
+  /* All interleaving chains of stores, represented by the first
+     stmt in the chain.  */
+  auto_vec<stmt_vec_info> grouped_stores;
+
+  /* The argument we should pass to related_vector_mode when looking up
+     the vector mode for a scalar mode, or VOIDmode if we haven't yet
+     made any decisions about which vector modes to use.  */
+  machine_mode vector_mode;
+
+  /* The basic blocks in the vectorization region.  For _loop_vec_info,
+     the memory is internally managed, while for _bb_vec_info, it points
+     to element space of an external auto_vec<>.  This inconsistency is
+     not a good class design pattern.  TODO: improve it with an unified
+     auto_vec<> whose lifetime is confined to vec_info object.  */
+  basic_block *bbs;
+
+  /* The count of the basic blocks in the vectorization region.  */
+  unsigned int nbbs;
+
+  /* Used to keep a sequence of def stmts of a pattern stmt that are loop
+    invariant if they exists.
+    The sequence is emitted in the loop preheader should the loop be vectorized
+    and are reset when undoing patterns.  */
+  gimple_seq inv_pattern_def_seq;
+
+  /* Set of vector conditions that have loop mask applied.  */
+  vec_cond_masked_set_type vec_cond_masked_set;
+
+  /* The masks that a vectorization region should use to avoid operating
+     on inactive scalars.  */
+  vec_masks masks;
+
+  /* The lengths that a vectorization region should use to avoid operating
+     on inactive scalars.  */
+  vec_lens lens;
+
+  /* Unrolling factor.  In case of suitable super-word parallelism
+     it can be that no unrolling is needed, and thus this is 1.  */
+  poly_uint64 vectorization_factor;
+
+  /* The type that the loop control IV should be converted to before
+     testing which of the VF scalars are active and inactive.
+     For _loop_vec_info, this is only meaningful if
+     LOOP_VINFO_USING_PARTIAL_VECTORS_P is true.
+     For _bb_vec_info, this is the type of the active lane count.
+   */
+  tree rgroup_compare_type;
+
+  /* The type that the vector loop control IV should have.
+     For _loop_vec_info, this is only meaningful if
+     LOOP_VINFO_USING_PARTIAL_VECTORS_P is true.
+     For _bb_vec_info, this is not actually the type of a
+     vector loop control IV but facilitates code reuse.
+     */
+  tree rgroup_iv_type;
+
+  /* The style used for implementing partial vectors.
+     For _loop_vec_info, this is only meaningful if
+     LOOP_VINFO_USING_PARTIAL_VECTORS_P is true.  */
+  vect_partial_vector_style partial_vector_style;
+
+  /* The bias for len_load and len_store.  For now, only 0 and -1 are
+     supported.  -1 must be used when a backend does not support
+     len_load/len_store with a length of zero.  */
+  signed char partial_load_store_bias;
+
+private:
+  stmt_vec_info new_stmt_vec_info (gimple *stmt);
+  void set_vinfo_for_stmt (gimple *, stmt_vec_info, bool = true);
+  void free_stmt_vec_infos ();
+  void free_stmt_vec_info (stmt_vec_info);
+};
+
+class _loop_vec_info;
+class _bb_vec_info;
+
+template<>
+template<>
+inline bool
+is_a_helper <_loop_vec_info *>::test (vec_info *i)
+{
+  return i->kind == vec_info::loop;
+}
+
+template<>
+template<>
+inline bool
+is_a_helper <_bb_vec_info *>::test (vec_info *i)
+{
+  return i->kind == vec_info::bb;
+}
 
 typedef auto_vec<std::pair<data_reference*, tree> > drs_init_vec;
 
@@ -994,10 +1082,6 @@ public:
      used.  */
   poly_uint64 versioning_threshold;
 
-  /* Unrolling factor.  In case of suitable super-word parallelism
-     it can be that no unrolling is needed, and thus this is 1.  */
-  poly_uint64 vectorization_factor;
-
   /* Gimple operand for the number of scalar iteration handed per loop
      iteration, and therefore how much to increment each IV by.  */
   tree iv_increment;
@@ -1037,19 +1121,8 @@ public:
      if there is no particular limit.  */
   unsigned HOST_WIDE_INT max_vectorization_factor;
 
-  /* The masks that a fully-masked loop should use to avoid operating
-     on inactive scalars.  */
-  vec_loop_masks masks;
-
-  /* The lengths that a loop with length should use to avoid operating
-     on inactive scalars.  */
-  vec_loop_lens lens;
-
   /* Set of scalar conditions that have loop mask applied.  */
   scalar_cond_masked_set_type scalar_cond_masked_set;
-
-  /* Set of vector conditions that have loop mask applied.  */
-  vec_cond_masked_set_type vec_cond_masked_set;
 
   /* If we are using a loop mask to align memory addresses, this variable
      contains the number of vector elements that we should skip in the
@@ -1062,25 +1135,12 @@ public:
      were skipped during the initial iteration of the loop. */
   tree mask_skip_niters_pfa_offset;
 
-  /* The type that the loop control IV should be converted to before
-     testing which of the VF scalars are active and inactive.
-     Only meaningful if LOOP_VINFO_USING_PARTIAL_VECTORS_P.  */
-  tree rgroup_compare_type;
-
   /* For #pragma omp simd if (x) loops the x expression.  If constant 0,
      the loop should not be vectorized, if constant non-zero, simd_if_cond
      shouldn't be set and loop vectorized normally, if SSA_NAME, the loop
      should be versioned on that condition, using scalar loop if the condition
      is false and vectorized loop otherwise.  */
   tree simd_if_cond;
-
-  /* The type that the vector loop control IV should have when
-     LOOP_VINFO_USING_PARTIAL_VECTORS_P is true.  */
-  tree rgroup_iv_type;
-
-  /* The style used for implementing partial vectors when
-     LOOP_VINFO_USING_PARTIAL_VECTORS_P is true.  */
-  vect_partial_vector_style partial_vector_style;
 
   /* Unknown DRs according to which loop was peeled.  */
   class dr_vec_info *unaligned_dr;
@@ -1183,11 +1243,6 @@ public:
      without peeling.  */
   bool allow_mutual_alignment;
 
-  /* The bias for len_load and len_store.  For now, only 0 and -1 are
-     supported.  -1 must be used when a backend does not support
-     len_load/len_store with a length of zero.  */
-  signed char partial_load_store_bias;
-
   /* When we have grouped data accesses with gaps, we may introduce invalid
      memory accesses.  We peel the last iteration of the loop to prevent
      this.  */
@@ -1196,6 +1251,14 @@ public:
   /* When the number of iterations is not a multiple of the vector size
      we need to peel off iterations at the end to form an epilogue loop.  */
   bool peeling_for_niter;
+
+  /* True if the loop has any live statements that are used outside of the
+     loop.  */
+  bool has_live_stmts;
+
+  /* True if we need to version the loop solely to enforce a runtime
+     profitability check.  */
+  bool versioning_for_profitability;
 
   /* When the loop has early breaks that we can vectorize we need to peel
      the loop for the break finding loop.  */
@@ -1286,6 +1349,11 @@ public:
      happen.  */
   auto_vec<gimple*> early_break_vuses;
 
+  /* Mapping from an early-exit BB to the vectorized condition associated with
+     that block.  During analysis the value is the required vector type; during
+     transformation it is the SSA name that holds the condition.  */
+  hash_map <basic_block, tree> *early_break_dependencies;
+
   /* The IV adjustment value for inductions that needs to be materialized
      inside the relevant exit blocks in order to adjust for early break.  */
   tree early_break_niters_var;
@@ -1358,6 +1426,7 @@ public:
 #define LOOP_VINFO_REDUCTIONS(L)           (L)->reductions
 #define LOOP_VINFO_PEELING_FOR_GAPS(L)     (L)->peeling_for_gaps
 #define LOOP_VINFO_PEELING_FOR_NITER(L)    (L)->peeling_for_niter
+#define LOOP_VINFO_HAS_LIVE_STMT_P(L)      (L)->has_live_stmts
 #define LOOP_VINFO_EARLY_BREAKS(L)         (L)->early_breaks
 #define LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG(L) (L)->early_break_needs_epilogue
 #define LOOP_VINFO_EARLY_BRK_STORES(L)     (L)->early_break_stores
@@ -1366,8 +1435,12 @@ public:
    || LOOP_VINFO_NITERS_UNCOUNTED_P (L))
 #define LOOP_VINFO_EARLY_BREAKS_LIVE_IVS(L)  \
   (L)->early_break_live_ivs
+#define LOOP_VINFO_EARLY_BREAKS_IV_P(L, S) \
+  ((L) && LOOP_VINFO_EARLY_BREAKS (L) \
+   && LOOP_VINFO_EARLY_BREAKS_LIVE_IVS (L).contains (S))
 #define LOOP_VINFO_EARLY_BRK_DEST_BB(L)    (L)->early_break_dest_bb
 #define LOOP_VINFO_EARLY_BRK_VUSES(L)      (L)->early_break_vuses
+#define LOOP_VINFO_EARLY_BRK_DEPS(L)       (L)->early_break_dependencies
 #define LOOP_VINFO_EARLY_BRK_NITERS_VAR(L) (L)->early_break_niters_var
 #define LOOP_VINFO_EARLY_BRK_IV_TYPE(L)    (L)->early_break_iv_type
 #define LOOP_VINFO_LOOP_CONDS(L)           (L)->conds
@@ -1384,6 +1457,26 @@ public:
 #define LOOP_VINFO_INV_PATTERN_DEF_SEQ(L)  (L)->inv_pattern_def_seq
 #define LOOP_VINFO_DRS_ADVANCED_BY(L)      (L)->drs_advanced_by
 #define LOOP_VINFO_ALTERNATE_DEFS(L)       (L)->alternate_defs
+
+inline bool
+vect_has_early_break_live_outs (loop_vec_info loop_vinfo)
+{
+  return (LOOP_VINFO_HAS_LIVE_STMT_P (loop_vinfo)
+	  || !LOOP_VINFO_EARLY_BREAKS_LIVE_IVS (loop_vinfo).is_empty ());
+}
+
+/* True if no-epilogue early-break transform needs exact vector predicates for
+   each early exit in order to materialize live-out values.  The dependency map
+   is populated by analysis and later rewritten to hold the corresponding SSA
+   names before statement transform.  */
+
+inline bool
+vect_need_early_break_cond_p (loop_vec_info loop_vinfo)
+{
+  return (LOOP_VINFO_EARLY_BREAKS (loop_vinfo)
+	  && !LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo)
+	  && vect_has_early_break_live_outs (loop_vinfo));
+}
 
 #define LOOP_VINFO_FULLY_MASKED_P(L)		\
   (LOOP_VINFO_USING_PARTIAL_VECTORS_P (L)	\
@@ -1405,12 +1498,15 @@ public:
   (LOOP_VINFO_NITERS_ASSUMPTIONS (L))
 #define LOOP_REQUIRES_VERSIONING_FOR_SIMD_IF_COND(L)	\
   (LOOP_VINFO_SIMD_IF_COND (L))
+#define LOOP_REQUIRES_VERSIONING_FOR_PROFITABILITY(L)	\
+  ((L)->versioning_for_profitability)
 #define LOOP_REQUIRES_VERSIONING(L)			\
   (LOOP_REQUIRES_VERSIONING_FOR_ALIGNMENT (L)		\
    || LOOP_REQUIRES_VERSIONING_FOR_SPEC_READ (L)	\
    || LOOP_REQUIRES_VERSIONING_FOR_ALIAS (L)		\
    || LOOP_REQUIRES_VERSIONING_FOR_NITERS (L)		\
-   || LOOP_REQUIRES_VERSIONING_FOR_SIMD_IF_COND (L))
+   || LOOP_REQUIRES_VERSIONING_FOR_SIMD_IF_COND (L)	\
+   || LOOP_REQUIRES_VERSIONING_FOR_PROFITABILITY (L))
 
 #define LOOP_VINFO_USE_VERSIONING_WITHOUT_PEELING(L)	\
   ((L)->may_misalign_stmts.length () > 0		\
@@ -1451,10 +1547,13 @@ struct slp_root
 typedef class _bb_vec_info : public vec_info
 {
 public:
-  _bb_vec_info (vec<basic_block> bbs, vec_info_shared *);
+  _bb_vec_info (vec<basic_block> bbs, vec_info_shared *,
+		bool prefer_partial_vectors_p);
   ~_bb_vec_info ();
 
   vec<slp_root> roots;
+  const bool prefer_partial_vectors_p;
+  bool maybe_chose_partial_vector_p;
 } *bb_vec_info;
 
 #define BB_VINFO_BBS(B)              (B)->bbs
@@ -2362,28 +2461,26 @@ vect_get_num_vectors (poly_uint64 nunits, tree vectype)
 inline unsigned int
 vect_get_num_copies (vec_info *vinfo, slp_tree node)
 {
-  poly_uint64 vf;
+  tree vectype = SLP_TREE_VECTYPE (node);
+  unsigned int group_size = SLP_TREE_LANES (node);
 
   if (loop_vec_info loop_vinfo = dyn_cast <loop_vec_info> (vinfo))
-    vf = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
+    {
+      poly_uint64 vf = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
+      return vect_get_num_vectors (vf * group_size, vectype);
+    }
   else
-    vf = 1;
-
-  vf *= SLP_TREE_LANES (node);
-  tree vectype = SLP_TREE_VECTYPE (node);
-
-  return vect_get_num_vectors (vf, vectype);
-}
-
-/* Return the vectorization factor that should be used for costing
-   purposes while vectorizing the loop described by LOOP_VINFO.
-   Pick a reasonable estimate if the vectorization factor isn't
-   known at compile time.  */
-
-inline unsigned int
-vect_vf_for_cost (loop_vec_info loop_vinfo)
-{
-  return estimated_poly_value (LOOP_VINFO_VECT_FACTOR (loop_vinfo));
+    {
+      /* The group size is not necessarily an integral multiple of the number
+	 of subparts in the vector type if doing BB SLP vectorization with
+	 predicated tails.  */
+      poly_uint64 nunits = TYPE_VECTOR_SUBPARTS (vectype);
+      unsigned int nvectors;
+      if (can_div_away_from_zero_p (poly_uint64 (group_size), nunits,
+				    &nvectors))
+	return nvectors;
+      gcc_unreachable ();
+    }
 }
 
 /* Estimate the number of elements in VEC_TYPE for costing purposes.
@@ -2405,6 +2502,100 @@ vect_max_vf (loop_vec_info loop_vinfo)
   if (LOOP_VINFO_VECT_FACTOR (loop_vinfo).is_constant (&vf))
     return vf;
   return MAX_VECTORIZATION_FACTOR;
+}
+
+/* Return the maximum possible vectorization factor for LOOP_VINFO.  */
+
+inline unsigned HOST_WIDE_INT
+vect_max_iv_increment (loop_vec_info loop_vinfo)
+{
+  return vect_max_vf (loop_vinfo);
+}
+
+/* Return the minimum possible vectorization factor for LOOP_VINFO.  */
+
+inline unsigned HOST_WIDE_INT
+vect_min_iv_increment (loop_vec_info loop_vinfo)
+{
+  /* Invariant iv increments are still required to always process 1 scalar
+     iteration.  */
+  if (!LOOP_VINFO_IV_INCREMENT_INVARIANT_P (loop_vinfo))
+    return 1;
+
+  else
+    return constant_lower_bound (LOOP_VINFO_VECT_FACTOR (loop_vinfo));
+}
+
+/* Return the the constant iv increment for LOOP_VINFO if statically known.  */
+
+inline bool
+vect_known_const_iv_increment (loop_vec_info loop_vinfo,
+			       unsigned int *iv_increment = NULL)
+{
+  if (vect_max_iv_increment (loop_vinfo) != vect_min_iv_increment (loop_vinfo))
+    return false;
+
+  if (iv_increment != NULL)
+    *iv_increment = vect_min_iv_increment (loop_vinfo);
+  return true;
+}
+
+/* Return the the polyint iv increment for LOOP_VINFO if statically known.  */
+
+inline bool
+vect_known_iv_increment (loop_vec_info loop_vinfo,
+			 poly_uint64 *iv_increment = NULL)
+{
+  unsigned int const_iv_increment;
+  if (vect_known_const_iv_increment (loop_vinfo, &const_iv_increment))
+    {
+      if (iv_increment != NULL)
+	*iv_increment = const_iv_increment;
+      return true;
+    }
+
+  /* If IV increment is loop variant or we have capped vf and don't know it
+     to be a constant then it is not statically known.  */
+  if (!LOOP_VINFO_IV_INCREMENT_INVARIANT_P (loop_vinfo))
+    return false;
+
+  if (iv_increment != NULL)
+    *iv_increment = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
+  return true;
+}
+
+/* Return the iv increment that should be used for costing
+   purposes while vectorizing the loop described by LOOP_VINFO.
+   Pick a reasonable estimate if the vectorization factor isn't
+   known at compile time.  */
+
+inline unsigned int
+vect_vf_for_cost (loop_vec_info loop_vinfo)
+{
+  unsigned int known_iv_increment;
+  if (vect_known_const_iv_increment (loop_vinfo, &known_iv_increment))
+    return known_iv_increment;
+
+  /* We assume even with variant iv increment the loop will normally
+     process VF iterations.  */
+  unsigned int estimate
+    = estimated_poly_value (LOOP_VINFO_VECT_FACTOR (loop_vinfo));
+
+  return estimate;
+}
+
+
+/* Return the likely samllest normal iv increment value.  */
+inline unsigned HOST_WIDE_INT
+vect_likely_min_iv_increment (loop_vec_info loop_vinfo)
+{
+  unsigned int known_const_iv_increment;
+  if (vect_known_const_iv_increment (loop_vinfo, &known_const_iv_increment))
+    return known_const_iv_increment;
+
+  /* We assume the IV increment for loops with loop variant IV is still
+     normally VF, so use it for the lower bound of IV increment regardless.  */
+  return constant_lower_bound (LOOP_VINFO_VECT_FACTOR (loop_vinfo));
 }
 
 /* Return the size of the value accessed by unvectorized data reference
@@ -2429,6 +2620,29 @@ vect_apply_runtime_profitability_check_p (loop_vec_info loop_vinfo)
   unsigned int th = LOOP_VINFO_COST_MODEL_THRESHOLD (loop_vinfo);
   return (!LOOP_VINFO_NITERS_KNOWN_P (loop_vinfo)
 	  && th >= vect_vf_for_cost (loop_vinfo));
+}
+
+/* Return an upper bound on the number of iterations to peel from the end of
+   LOOP_VINFO, or zero if no epilogue peeling is needed.  */
+
+inline poly_uint64
+vect_epilog_peeling_bound (loop_vec_info loop_vinfo)
+{
+  poly_uint64 vf = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
+  poly_uint64 bound_epilog = 0;
+  if (!LOOP_VINFO_USING_PARTIAL_VECTORS_P (loop_vinfo)
+      && LOOP_VINFO_PEELING_FOR_NITER (loop_vinfo))
+    bound_epilog += vf - 1;
+  if (LOOP_VINFO_PEELING_FOR_GAPS (loop_vinfo))
+    bound_epilog += 1;
+
+  /* For early breaks the scalar loop needs to execute at most VF times
+     to find the element that caused the break.  */
+  if (LOOP_VINFO_EARLY_BREAKS (loop_vinfo)
+      && (LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo)
+	  || LOOP_VINFO_EARLY_BREAKS_VECT_PEELED (loop_vinfo)))
+    bound_epilog = vf;
+  return bound_epilog;
 }
 
 /* Return true if CODE is a lane-reducing opcode.  */
@@ -2500,7 +2714,8 @@ class loop *slpeel_tree_duplicate_loop_to_edge_cfg (class loop *, edge,
 						    edge, edge *, bool = true,
 						    vec<basic_block> * = NULL,
 						    bool = false, bool = false,
-						    bool = true);
+						    bool = true,
+						    hash_map<tree, tree> * = nullptr);
 class loop *vect_loop_versioning (loop_vec_info, gimple *);
 extern class loop *vect_do_peeling (loop_vec_info, tree, tree,
 				    tree *, tree *, tree *, int, bool, bool,
@@ -2512,6 +2727,8 @@ extern bool vect_can_advance_ivs_p (loop_vec_info);
 extern void vect_update_inits_of_drs (loop_vec_info, tree, tree_code);
 extern edge vec_init_loop_exit_info (class loop *);
 extern void vect_iv_increment_position (edge, gimple_stmt_iterator *, bool *);
+extern void adjust_phi_and_debug_stmts (gimple *, edge, tree);
+extern bool iv_phi_p (stmt_vec_info);
 
 /* In tree-vect-stmts.cc.  */
 extern tree get_related_vectype_for_scalar_type (machine_mode, tree,
@@ -2601,8 +2818,7 @@ extern void vect_transform_stmt (vec_info *, stmt_vec_info,
 				 slp_tree, slp_instance);
 extern void vect_remove_stores (vec_info *, stmt_vec_info);
 extern bool vect_nop_conversion_p (stmt_vec_info);
-extern opt_result vect_analyze_stmt (vec_info *, slp_tree,
-				     slp_instance, stmt_vector_for_cost *);
+extern opt_result vect_analyze_stmt (vec_info *, slp_tree, slp_instance);
 extern void vect_get_load_cost (vec_info *, stmt_vec_info, slp_tree, int,
 				dr_alignment_support, int, bool,
 				unsigned int *, unsigned int *,
@@ -2627,6 +2843,8 @@ extern opt_tree vect_get_mask_type_for_stmt (stmt_vec_info, unsigned int = 0);
 extern bool ref_within_array_bound (gimple *, tree);
 
 /* In tree-vect-data-refs.cc.  */
+extern poly_int64 vect_get_misalign_offset (bool, tree, stmt_vec_info,
+					    loop_vec_info);
 extern bool vect_can_force_dr_alignment_p (const_tree, poly_uint64);
 extern enum dr_alignment_support vect_supportable_dr_alignment
 				   (vec_info *, dr_vec_info *, tree, int,
@@ -2646,9 +2864,11 @@ extern bool vect_check_gather_scatter (stmt_vec_info, tree,
 				       vec<int> * = nullptr);
 extern void vect_describe_gather_scatter_call (stmt_vec_info,
 					       gather_scatter_info *);
+extern bool vect_check_gather_load_offset_uniform (class loop *,
+						   HOST_WIDE_INT, tree);
 extern opt_result vect_find_stmt_data_reference (loop_p, gimple *,
 						 vec<data_reference_p> *,
-						 vec<int> *, int);
+						 vec<int> *, int, bool = false);
 extern opt_result vect_analyze_data_refs (vec_info *, bool *);
 extern void vect_record_base_alignments (vec_info *);
 extern tree vect_create_data_ref_ptr (vec_info *,
@@ -2658,7 +2878,7 @@ extern tree vect_create_data_ref_ptr (vec_info *,
 				      tree = NULL_TREE);
 extern tree bump_vector_ptr (vec_info *, tree, gimple_stmt_iterator *,
 			     stmt_vec_info, tree);
-extern void vect_copy_ref_info (tree, tree);
+extern void vect_copy_ref_info (tree, stmt_vec_info);
 extern tree vect_create_destination_var (tree, tree);
 extern bool vect_grouped_store_supported (tree, unsigned HOST_WIDE_INT);
 extern internal_fn vect_store_lanes_supported (tree, unsigned HOST_WIDE_INT, bool);
@@ -2691,22 +2911,22 @@ extern tree vect_build_loop_niters (loop_vec_info, bool * = NULL);
 extern void vect_gen_vector_loop_niters (loop_vec_info, tree, tree *,
 					 tree *, bool);
 extern tree vect_get_loop_iv_increment (loop_vec_info);
+extern void vect_force_iv_increment_to_gimple (loop_vec_info, tree&);
 extern tree vect_halve_mask_nunits (tree, machine_mode);
 extern tree vect_double_mask_nunits (tree, machine_mode);
-extern void vect_record_loop_mask (loop_vec_info, vec_loop_masks *,
-				   unsigned int, tree, tree);
-extern tree vect_get_loop_mask (loop_vec_info, gimple_stmt_iterator *,
-				vec_loop_masks *,
-				unsigned int, tree, unsigned int);
-extern void vect_record_loop_len (loop_vec_info, vec_loop_lens *, unsigned int,
-				  tree, unsigned int);
-extern tree vect_get_loop_len (loop_vec_info, gimple_stmt_iterator *,
-			       vec_loop_lens *, unsigned int, tree,
-			       unsigned int, unsigned int, bool);
+extern void vect_record_mask (vec_info *, unsigned int, tree, tree,
+			      unsigned int = 0);
+extern tree vect_get_mask (vec_info *, gimple_stmt_iterator *, unsigned int,
+			   tree, unsigned int, unsigned int = 0);
+extern void vect_record_len (vec_info *, unsigned int, tree, unsigned int,
+			     unsigned int = 0);
+extern tree vect_get_len (vec_info *, gimple_stmt_iterator *, unsigned int,
+			  tree, unsigned int, unsigned int, bool,
+			  unsigned int = 0);
 extern tree vect_gen_loop_len_mask (loop_vec_info, gimple_stmt_iterator *,
-				    gimple_stmt_iterator *, vec_loop_lens *,
-				    unsigned int, tree, tree, unsigned int,
-				    unsigned int);
+				    gimple_stmt_iterator *, unsigned int, tree,
+				    tree, unsigned int, unsigned int);
+extern void release_vec_loop_controls (vec<rgroup_controls> *controls);
 extern gimple_seq vect_gen_len (tree, tree, tree, tree);
 extern vect_reduc_info info_for_reduction (loop_vec_info, slp_tree);
 extern bool reduction_fn_for_scalar_code (code_helper, internal_fn *);
@@ -2758,6 +2978,9 @@ extern bool vect_can_vectorize_without_simd_p (tree_code);
 extern bool vect_can_vectorize_without_simd_p (code_helper);
 extern int vect_get_known_peeling_cost (loop_vec_info, int);
 extern tree cse_and_gimplify_to_preheader (loop_vec_info, tree);
+extern bool vect_verify_full_masking (vec_info *);
+extern bool vect_verify_full_masking_avx512 (vec_info *);
+extern bool vect_verify_loop_lens (vec_info *);
 
 /* Nonlinear induction.  */
 extern tree vect_peel_nonlinear_iv_init (gimple_seq*, tree, tree,
@@ -2770,7 +2993,7 @@ extern void vect_slp_fini (void);
 extern void vect_free_slp_instance (slp_instance);
 extern bool vect_transform_slp_perm_load (vec_info *, slp_tree, const vec<tree> &,
 					  gimple_stmt_iterator *, poly_uint64,
-					  bool, unsigned *,
+					  bool, vect_load_store_data *, unsigned *,
 					  unsigned * = nullptr, bool = false);
 extern bool vectorizable_slp_permutation (vec_info *, gimple_stmt_iterator *,
 					  slp_tree, stmt_vector_for_cost *);
@@ -2800,7 +3023,7 @@ extern void vect_free_slp_tree (slp_tree);
 extern bool compatible_calls_p (gcall *, gcall *, bool);
 extern int vect_slp_child_index_for_operand (const stmt_vec_info, int op);
 
-extern tree prepare_vec_mask (loop_vec_info, tree, tree, tree,
+extern tree prepare_vec_mask (vec_info *, tree, tree, tree,
 			      gimple_stmt_iterator *);
 extern tree vect_get_mask_load_else (int, tree);
 extern bool vect_load_perm_consecutive_p (slp_tree, unsigned = UINT_MAX);
@@ -2845,10 +3068,11 @@ typedef enum _complex_perm_kinds {
 typedef hash_map <slp_tree, complex_perm_kinds_t>
   slp_tree_to_load_perm_map_t;
 
-/* Cache from nodes pair to being compatible or not.  */
+/* Cache from nodes pair and kind of comparison to being compatible or not.  */
 typedef pair_hash <nofree_ptr_hash <_slp_tree>,
 		   nofree_ptr_hash <_slp_tree>> slp_node_hash;
-typedef hash_map <slp_node_hash, bool> slp_compat_nodes_map_t;
+typedef hash_map <pair_hash <slp_node_hash, int_hash <int, -1, -2>>, bool>
+  slp_compat_nodes_map_t;
 
 
 /* Vector pattern matcher base class.  All SLP pattern matchers must inherit

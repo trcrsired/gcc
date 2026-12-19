@@ -87,7 +87,7 @@
 ;; (soft) floating points
 (define_insn_reservation "arcv_rhx100_xfer" 3
   (and (eq_attr "tune" "arcv_rhx100,arcv_rpx100")
-       (eq_attr "type" "mfc,mtc,fcvt,fcvt_i2f,fcvt_f2i,fmove,fcmp"))
+       (eq_attr "type" "mfc,mtc,fcvt,fcvt_i2f,fcvt_f2i,fmove,fminmax,fcmp"))
   "(arcv_rhx100_ALU_A_fuse0_early | arcv_rhx100_ALU_B_fuse0_early)")
 
 (define_insn_reservation "arcv_rhx100_fmul" 5
@@ -121,7 +121,8 @@
                         vimerge,vror,rdvlenb,vfwcvtitof,vaesdf,viwmuladd,vrev8,
                         vsm4r,vsalu,vfminmax,vicalu,vslideup,vldox,vstm,
                         vfwcvtbf16,vfmovfv,vfslide1up,vimovxv,sf_vc,sf_vqmacc,
-                        sf_vc_se,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo"))
+			sf_vc_se,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo,
+			vidota,vfdota,vibdota,vfbdota"))
   "(arcv_rhx100_issueA_fuse0 + arcv_rhx100_issueA_fuse1) | (arcv_rhx100_issueB_fuse0 + arcv_rhx100_issueB_fuse1)")
 
 ;; Bypasses

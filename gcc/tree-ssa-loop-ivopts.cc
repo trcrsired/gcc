@@ -620,7 +620,7 @@ struct ivopts_data
   bitmap important_candidates;
 
   /* Cache used by tree_to_aff_combination_expand.  */
-  hash_map<tree, name_expansion *> *name_expansion_cache;
+  name_expansion_cache_t name_expansion_cache;
 
   /* The hashtable of common candidates derived from iv uses.  */
   hash_table<iv_common_cand_hasher> *iv_common_cand_tab;
@@ -1396,10 +1396,11 @@ find_givs_in_stmt_scev (struct ivopts_data *data, gimple *stmt, affine_iv *iv)
   iv->base = NULL_TREE;
   iv->step = NULL_TREE;
 
-  if (gimple_code (stmt) != GIMPLE_ASSIGN)
+  auto assign = dyn_cast<gassign *> (stmt);
+  if (!assign)
     return false;
 
-  lhs = gimple_assign_lhs (stmt);
+  lhs = gimple_assign_lhs (assign);
   if (TREE_CODE (lhs) != SSA_NAME)
     return false;
 
@@ -1928,11 +1929,12 @@ find_deriving_biv_for_expr (struct ivopts_data *data, tree expr)
 	}
       return NULL;
     }
-  if (gimple_code (stmt) != GIMPLE_ASSIGN)
+  auto assign = dyn_cast<gassign *> (stmt);
+  if (!assign)
     return NULL;
 
-  e1 = gimple_assign_rhs1 (stmt);
-  code = gimple_assign_rhs_code (stmt);
+  e1 = gimple_assign_rhs1 (assign);
+  code = gimple_assign_rhs_code (assign);
   if (get_gimple_rhs_class (code) == GIMPLE_SINGLE_RHS)
     return find_deriving_biv_for_expr (data, e1);
 
@@ -2226,6 +2228,10 @@ may_be_nonaddressable_p (tree expr)
 	return true;
       return may_be_nonaddressable_p (TREE_OPERAND (expr, 0));
 
+    case REALPART_EXPR:
+    case IMAGPART_EXPR:
+      return may_be_nonaddressable_p (TREE_OPERAND (expr, 0));
+
     CASE_CONVERT:
       return true;
 
@@ -2456,10 +2462,10 @@ find_interesting_uses_stmt (struct ivopts_data *data, gimple *stmt)
       return;
     }
 
-  if (is_gimple_assign (stmt))
+  if (auto assign = dyn_cast<gassign *> (stmt))
     {
-      lhs = gimple_assign_lhs_ptr (stmt);
-      rhs = gimple_assign_rhs1_ptr (stmt);
+      lhs = gimple_assign_lhs_ptr (assign);
+      rhs = gimple_assign_rhs1_ptr (assign);
 
       if (TREE_CODE (*lhs) == SSA_NAME)
 	{
@@ -2472,23 +2478,23 @@ find_interesting_uses_stmt (struct ivopts_data *data, gimple *stmt)
 	    return;
 	}
 
-      code = gimple_assign_rhs_code (stmt);
+      code = gimple_assign_rhs_code (assign);
       if (get_gimple_rhs_class (code) == GIMPLE_SINGLE_RHS
 	  && (REFERENCE_CLASS_P (*rhs)
 	      || is_gimple_val (*rhs)))
 	{
 	  if (REFERENCE_CLASS_P (*rhs))
-	    find_interesting_uses_address (data, stmt, rhs);
+	    find_interesting_uses_address (data, assign, rhs);
 	  else
 	    find_interesting_uses_op (data, *rhs);
 
 	  if (REFERENCE_CLASS_P (*lhs))
-	    find_interesting_uses_address (data, stmt, lhs);
+	    find_interesting_uses_address (data, assign, lhs);
 	  return;
 	}
       else if (TREE_CODE_CLASS (code) == tcc_comparison)
 	{
-	  find_interesting_uses_cond (data, stmt);
+	  find_interesting_uses_cond (data, assign);
 	  return;
 	}
 
@@ -4659,6 +4665,27 @@ get_address_cost_ainc (poly_int64 ainc_step, poly_int64 ainc_offset,
   return infinite_cost;
 }
 
+/* Return true if the loop-invariant part AFF of a use's computation is
+   simple, meaning that its value is already available and its cost can be
+   charged to each use: a constant, or a single SSA name, possibly converted.
+   Any other single term, such as the address of a declaration, is no
+   simpler than the same term plus a constant.  A zero offset is not special
+   for an object addressed relative to the stack or frame pointer, or for a
+   symbol, so &a has to be computed before the loop just like &a[1].  Treat
+   it as an invariant expression as well.  */
+
+static bool
+simple_inv_p (aff_tree *aff)
+{
+  if (aff_combination_const_p (aff))
+    return true;
+  if (!aff_combination_singleton_var_p (aff))
+    return false;
+  tree val = aff->elts[0].val;
+  STRIP_NOPS (val);
+  return TREE_CODE (val) == SSA_NAME;
+}
+
 /* Return cost of computing USE's address expression by using CAND.
    AFF_INV and AFF_VAR represent invariant and variant parts of the
    address expression, respectively.  If AFF_INV is simple, store
@@ -4774,9 +4801,7 @@ get_address_cost (struct ivopts_data *data, struct iv_use *use,
     }
 
   if (simple_inv)
-    simple_inv = (aff_inv == NULL
-		  || aff_combination_const_p (aff_inv)
-		  || aff_combination_singleton_var_p (aff_inv));
+    simple_inv = simple_inv_p (aff_inv);
   if (!aff_combination_zero_p (aff_inv))
     comp_inv = aff_combination_to_tree (aff_inv);
   if (comp_inv != NULL_TREE)
@@ -4918,8 +4943,7 @@ get_computation_cost (struct ivopts_data *data, struct iv_use *use,
       return cost;
     }
 
-  bool simple_inv = (aff_combination_const_p (&aff_inv)
-		     || aff_combination_singleton_var_p (&aff_inv));
+  bool simple_inv = simple_inv_p (&aff_inv);
   tree signed_type = signed_type_for (aff_combination_type (&aff_inv));
   aff_combination_convert (&aff_inv, signed_type);
   if (!aff_combination_zero_p (&aff_inv))
@@ -4952,7 +4976,7 @@ get_computation_cost (struct ivopts_data *data, struct iv_use *use,
 
   /* Turn a + i * (-c) into a - i * c.  */
   if (ratio < 0 && comp_inv && !integer_zerop (comp_inv))
-    aratio = -ratio;
+    aratio = -(unsigned HOST_WIDE_INT) ratio;
   else
     aratio = ratio;
 
@@ -5200,9 +5224,8 @@ difference_cannot_overflow_p (struct ivopts_data *data, tree base, tree offset)
 
   if (TREE_CODE (base) == SSA_NAME)
     {
-      gimple *stmt = SSA_NAME_DEF_STMT (base);
-
-      if (gimple_code (stmt) != GIMPLE_ASSIGN)
+      auto *stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (base));
+      if (!stmt)
 	return false;
 
       code = gimple_assign_rhs_code (stmt);
@@ -7698,14 +7721,14 @@ adjust_iv_update_pos (struct iv_cand *cand, struct iv_use *use)
   if (gsi_end_p (gsi))
     return;
 
-  stmt = gsi_stmt (gsi);
-  if (gimple_code (stmt) != GIMPLE_ASSIGN)
+  auto a_stmt = dyn_cast<gassign *> (gsi_stmt (gsi));
+  if (!a_stmt)
     return;
 
-  if (stmt != use->stmt)
+  if (a_stmt != use->stmt)
     return;
 
-  if (TREE_CODE (gimple_assign_lhs (stmt)) != SSA_NAME)
+  if (TREE_CODE (gimple_assign_lhs (a_stmt)) != SSA_NAME)
     return;
 
   if (dump_file && (dump_flags & TDF_DETAILS))

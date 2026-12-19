@@ -2,11 +2,11 @@
 --                                                                          --
 --                         GNAT RUN-TIME COMPONENTS                         --
 --                                                                          --
---              S Y S T E M . A T O M I C _ O P E R A T I O N S             --
+--             S Y S T E M . A T O M I C _ O P E R A T I O N S              --
 --                                                                          --
 --                                 S p e c                                  --
 --                                                                          --
---                 Copyright (C) 2019-2026, Free Software Foundation, Inc.  --
+--         Copyright (C) 2019-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- This specification is derived from the Ada Reference Manual for use with --
 -- GNAT. The copyright notice above, and the license provisions that follow --

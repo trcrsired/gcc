@@ -489,13 +489,17 @@ extern unsigned char ix86_tune_features[X86_TUNE_LAST];
 #define TARGET_SPLIT_MEM_OPND_FOR_FP_CONVERTS \
 	ix86_tune_features[X86_TUNE_SPLIT_MEM_OPND_FOR_FP_CONVERTS]
 #define TARGET_ADJUST_UNROLL \
-    ix86_tune_features[X86_TUNE_ADJUST_UNROLL]
+	ix86_tune_features[X86_TUNE_ADJUST_UNROLL]
+#define TARGET_AVOID_FALSE_DEP_FOR_BSR \
+	ix86_tune_features[X86_TUNE_AVOID_FALSE_DEP_FOR_BSR]
 #define TARGET_AVOID_FALSE_DEP_FOR_BMI \
 	ix86_tune_features[X86_TUNE_AVOID_FALSE_DEP_FOR_BMI]
 #define TARGET_AVOID_FALSE_DEP_FOR_TZCNT \
 	ix86_tune_features[X86_TUNE_AVOID_FALSE_DEP_FOR_TZCNT]
 #define TARGET_AVOID_FALSE_DEP_FOR_BLS \
 	ix86_tune_features[X86_TUNE_AVOID_FALSE_DEP_FOR_BLS]
+#define TARGET_AVOID_FALSE_DEP_FOR_XCHG \
+	ix86_tune_features[X86_TUNE_AVOID_FALSE_DEP_FOR_XCHG]
 #define TARGET_ONE_IF_CONV_INSN \
 	ix86_tune_features[X86_TUNE_ONE_IF_CONV_INSN]
 #define TARGET_AVOID_MFENCE ix86_tune_features[X86_TUNE_AVOID_MFENCE]
@@ -963,9 +967,7 @@ extern const char *host_detect_local_cpu (int argc, const char **argv);
 
 /* Standard register usage.  */
 
-/* This processor has special stack-like registers.  See reg-stack.cc
-   for details.  */
-
+/* This processor has special stack-like registers.  */
 #define STACK_REGS
 
 #define IS_STACK_MODE(MODE)				\
@@ -1599,6 +1601,14 @@ enum reg_class
 #define CC_REG_P(X) (REG_P (X) && CC_REGNO_P (REGNO (X)))
 #define CC_REGNO_P(X) ((X) == FLAGS_REG)
 
+#define MOD2_SSE_REGNO_P(N) ((N) == XMM0_REG || (N) == XMM2_REG  \
+			     || (N) == XMM4_REG  || (N) == XMM6_REG  \
+			     || (N) == XMM8_REG  || (N) == XMM10_REG \
+			     || (N) == XMM12_REG || (N) == XMM14_REG \
+			     || (N) == XMM16_REG || (N) == XMM18_REG \
+			     || (N) == XMM20_REG || (N) == XMM22_REG \
+			     || (N) == XMM24_REG || (N) == XMM26_REG \
+			     || (N) == XMM28_REG || (N) == XMM30_REG)
 #define MOD4_SSE_REG_P(X) (REG_P (X) && MOD4_SSE_REGNO_P (REGNO (X)))
 #define MOD4_SSE_REGNO_P(N) ((N) == XMM0_REG  \
 			     || (N) == XMM4_REG  \
@@ -1883,8 +1893,6 @@ typedef struct ix86_args {
    that X satisfies CONSTANT_P or is a CONST_DOUBLE.  */
 
 #define LEGITIMATE_PIC_OPERAND_P(X) legitimate_pic_operand_p (X)
-
-#define STRIP_UNARY(X) (UNARY_P (X) ? XEXP (X, 0) : X)
 
 #define SYMBOLIC_CONST(X)	\
   (SYMBOL_REF_P (X)							\
@@ -2391,6 +2399,7 @@ enum processor_type
   PROCESSOR_PANTHERLAKE,
   PROCESSOR_DIAMONDRAPIDS,
   PROCESSOR_NOVALAKE,
+  PROCESSOR_CORALRAPIDS,
   PROCESSOR_INTEL,
   PROCESSOR_LUJIAZUI,
   PROCESSOR_YONGFENG,
@@ -2532,6 +2541,8 @@ constexpr wide_int_bitmask PTA_NOVALAKE = PTA_PANTHERLAKE | PTA_PREFETCHI
   | PTA_AVX512VBMI | PTA_AVX512IFMA | PTA_AVX512VNNI | PTA_AVX512VBMI2
   | PTA_AVX512BITALG | PTA_AVX512VPOPCNTDQ | PTA_AVX512FP16 | PTA_AVX512BF16
   | PTA_AVX10_1 | PTA_AVX10_2 | PTA_APX_F | PTA_MOVRS | PTA_AVX10V1AUX;
+constexpr wide_int_bitmask PTA_CORALRAPIDS = PTA_DIAMONDRAPIDS
+  | PTA_AVX10VPMLDSABFLYDQ;
 
 constexpr wide_int_bitmask PTA_BDVER1 = PTA_64BIT | PTA_MMX | PTA_SSE
   | PTA_SSE2 | PTA_SSE3 | PTA_SSE4A | PTA_CX16 | PTA_POPCNT | PTA_LZCNT

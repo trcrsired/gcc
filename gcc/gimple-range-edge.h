@@ -22,6 +22,14 @@ along with GCC; see the file COPYING3.  If not see
 #ifndef GIMPLE_RANGE_EDGE_H
 #define GIMPLE_RANGE_EDGE_H
 
+// Switches cache edge ranges and their type as vrange_storage has no type
+// and it necessary to comfirm types match before using them.
+struct switch_edge_range_entry
+{
+  tree type;			// Type the range was computed in.
+  vrange_storage *range;	// swithc range on this edge.
+};
+
 // This class is used to query ranges on constant edges in GIMPLE.
 //
 // For a COND_EXPR, the TRUE edge will return [1,1] and the false edge a [0,0].
@@ -59,14 +67,14 @@ public:
   virtual void dump (FILE *) { }
   virtual bool compute_operand_range (vrange &, gimple *, const vrange &, tree,
 				      class fur_source &,
-				      class value_relation * = NULL)
+				      class value_relation * = NULL, int = 0)
     { return false; }
 private:
   void calc_switch_ranges (gswitch *sw);
   bool switch_edge_range (irange &r, gswitch *sw, edge e);
 
   int m_max_edges;
-  hash_map<edge, vrange_storage *> *m_edge_table;
+  hash_map<edge, switch_edge_range_entry> *m_edge_table;
   class vrange_allocator *m_range_allocator;
 };
 

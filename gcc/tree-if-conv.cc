@@ -431,10 +431,10 @@ is_predicated (basic_block bb)
 static enum tree_code
 parse_predicate (tree cond, tree *op0, tree *op1)
 {
-  gimple *s;
+  gassign *s;
 
   if (TREE_CODE (cond) == SSA_NAME
-      && is_gimple_assign (s = SSA_NAME_DEF_STMT (cond)))
+      && (s = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (cond))))
     {
       if (TREE_CODE_CLASS (gimple_assign_rhs_code (s)) == tcc_comparison)
 	{
@@ -1017,12 +1017,13 @@ ifcvt_can_predicate (gimple *stmt)
 		&& vectorized_internal_fn_supported_p (cond_ifn, type));
       }
 
-  if (!is_gimple_assign (stmt))
+  auto assign = dyn_cast<gassign *> (stmt);
+  if (!assign)
     return false;
 
-  tree_code code = gimple_assign_rhs_code (stmt);
-  tree lhs_type = TREE_TYPE (gimple_assign_lhs (stmt));
-  tree rhs_type = TREE_TYPE (gimple_assign_rhs1 (stmt));
+  tree_code code = gimple_assign_rhs_code (assign);
+  tree lhs_type = TREE_TYPE (gimple_assign_lhs (assign));
+  tree rhs_type = TREE_TYPE (gimple_assign_rhs1 (assign));
   if (!types_compatible_p (lhs_type, rhs_type))
     return false;
   internal_fn cond_fn = get_conditional_internal_fn (code);
@@ -1207,6 +1208,11 @@ if_convertible_stmt_p (gimple *stmt, vec<data_reference_p> refs)
 	   them.  Mark them as supported.  */
 	if (gimple_call_builtin_p (stmt, BUILT_IN_PREFETCH))
 	  return true;
+
+	/* A CLZ or CTZ call is made defined for a zero argument when it is
+	   executed unconditionally.  */
+	if (gimple_needing_rewrite_undefined (stmt))
+	  need_to_rewrite_undefined = true;
 
 	/* There are some IFN_s that are used to replace builtins but have the
 	   same semantics.  Even if MASK_CALL cannot handle them vectorable_call
@@ -1858,18 +1864,18 @@ is_cond_scalar_reduction (gimple *phi, gimple **reduc, tree arg_0, tree arg_1,
   tree latch_value = PHI_ARG_DEF_FROM_EDGE (header_phi, latch_e);
   *intermediate = latch_value != PHI_RESULT (phi);
 
-  if (gimple_code (stmt) != GIMPLE_ASSIGN
-      || gimple_has_volatile_ops (stmt))
+  gassign *assign = dyn_cast<gassign *> (stmt);
+  if (!assign || gimple_has_volatile_ops (assign))
     return false;
 
   if (!flow_bb_inside_loop_p (loop, gimple_bb (stmt)))
     return false;
 
-  if (!is_predicated (gimple_bb (stmt)))
+  if (!is_predicated (gimple_bb (assign)))
     return false;
 
-  /* Check that stmt-block is predecessor of phi-block.  */
-  FOR_EACH_EDGE (e, ei, gimple_bb (stmt)->succs)
+  /* Check that assign-block is predecessor of phi-block.  */
+  FOR_EACH_EDGE (e, ei, gimple_bb (assign)->succs)
     if (e->dest == bb)
       {
 	result = true;
@@ -1882,6 +1888,7 @@ is_cond_scalar_reduction (gimple *phi, gimple **reduc, tree arg_0, tree arg_1,
     return false;
 
   reduction_op = gimple_assign_rhs_code (stmt);
+  gassign *a_stmt = dyn_cast<gassign *> (stmt);
 
     /* Catch something like below
 
@@ -1911,13 +1918,12 @@ is_cond_scalar_reduction (gimple *phi, gimple **reduc, tree arg_0, tree arg_1,
 	return false;
 
       *nop_reduc = stmt;
-      stmt = SSA_NAME_DEF_STMT (lhs);
-      if (gimple_bb (stmt) != gimple_bb (*nop_reduc)
-	  || !is_gimple_assign (stmt))
+      a_stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (lhs));
+      if (!a_stmt || gimple_bb (a_stmt) != gimple_bb (*nop_reduc))
 	return false;
 
       *has_nop = true;
-      reduction_op = gimple_assign_rhs_code (stmt);
+      reduction_op = gimple_assign_rhs_code (a_stmt);
     }
 
   /* A reduction with a further latch update must keep the PLUS outside
@@ -1933,8 +1939,8 @@ is_cond_scalar_reduction (gimple *phi, gimple **reduc, tree arg_0, tree arg_1,
       && reduction_op != BIT_XOR_EXPR
       && reduction_op != BIT_AND_EXPR)
     return false;
-  r_op1 = gimple_assign_rhs1 (stmt);
-  r_op2 = gimple_assign_rhs2 (stmt);
+  r_op1 = gimple_assign_rhs1 (a_stmt);
+  r_op2 = gimple_assign_rhs2 (a_stmt);
 
   r_nop1 = strip_nop_cond_scalar_reduction (*has_nop, r_op1);
   r_nop2 = strip_nop_cond_scalar_reduction (*has_nop, r_op2);
@@ -1951,7 +1957,7 @@ is_cond_scalar_reduction (gimple *phi, gimple **reduc, tree arg_0, tree arg_1,
 
   if (*intermediate)
     {
-      tree type = TREE_TYPE (gimple_assign_lhs (stmt));
+      tree type = TREE_TYPE (gimple_assign_lhs (a_stmt));
       if (!SCALAR_FLOAT_TYPE_P (type)
 	  && (!INTEGRAL_TYPE_P (type) || TYPE_OVERFLOW_TRAPS (type)))
 	return false;
@@ -1985,14 +1991,14 @@ is_cond_scalar_reduction (gimple *phi, gimple **reduc, tree arg_0, tree arg_1,
       gimple *use_stmt = USE_STMT (use_p);
       if (is_gimple_debug (use_stmt))
 	continue;
-      if (use_stmt == stmt)
+      if (use_stmt == a_stmt)
 	continue;
       if (gimple_code (use_stmt) != GIMPLE_PHI)
 	return false;
     }
 
   *op0 = r_op1; *op1 = r_op2;
-  *reduc = stmt;
+  *reduc = a_stmt;
   return true;
 }
 
@@ -2213,7 +2219,6 @@ factor_out_operators (tree *res, gimple_stmt_iterator *gsi,
 		      tree *arg0, tree *arg1, gphi *phi)
 {
   gimple_match_op arg0_op, arg1_op;
-  bool repeated = false;
 
 again:
   if (TREE_CODE (*arg0) != SSA_NAME || TREE_CODE (*arg1) != SSA_NAME)
@@ -2224,9 +2229,7 @@ again:
 
   /* If either args have > 1 use, then this transformation actually
      increases the number of expressions evaluated at runtime.  */
-  if (repeated
-      ? (!has_zero_uses (*arg0) || !has_zero_uses (*arg1))
-      : (!has_single_use (*arg0) || !has_single_use (*arg1)))
+  if (!has_single_use (*arg0) || !has_single_use (*arg1))
     return;
 
   gimple *arg0_def_stmt = SSA_NAME_DEF_STMT (*arg0);
@@ -2314,7 +2317,6 @@ again:
   SET_PHI_ARG_DEF (phi, 1, new_arg1);
   update_stmt (phi);
 
-  repeated = true;
   goto again;
 }
 
@@ -3054,7 +3056,8 @@ predicate_statements (loop_p loop)
 	{
 	  gimple *stmt = gsi_stmt (gsi);
 	  if (!is_gimple_assign (stmt)
-	      && !gimple_call_builtin_p (stmt))
+	      && !gimple_call_builtin_p (stmt)
+	      && !gimple_needing_rewrite_undefined (stmt))
 	    ;
 	  else if (is_false_predicate (cond)
 		   && gimple_vdef (stmt))
@@ -4039,11 +4042,13 @@ bitfields_to_lower_p (class loop *loop,
 	      if (dump_file && (dump_flags & TDF_DETAILS))
 		print_gimple_stmt (dump_file, stmt, 0, TDF_SLIM);
 
-	      if (TREE_THIS_VOLATILE (op))
+	      if (TREE_THIS_VOLATILE (op)
+		  || reverse_storage_order_for_component_p (op))
 		{
 		  if (dump_file && (dump_flags & TDF_DETAILS))
 		    fprintf (dump_file, "\t Bitfield NO OK to lower,"
-					" the access is volatile.\n");
+					" the access is volatile or"
+					" has reverse storage-order.\n");
 		  return false;
 		}
 
@@ -4357,7 +4362,8 @@ pass_if_conversion::execute (function *fun)
     update_ssa (todo & TODO_update_ssa_any);
 
   /* If if-conversion elided the loop fall back to the original one.  Likewise
-     if the loops are not nested in the same outer loop.  */
+     if the loops are not nested in the same outer loop or do not have the
+     same number of exits.  */
   for (unsigned i = 0; i < preds.length (); ++i)
     {
       gimple *g = preds[i];
@@ -4375,6 +4381,14 @@ pass_if_conversion::execute (function *fun)
 	{
 	  if (dump_file)
 	    fprintf (dump_file, "If-converted loop in different outer loop\n");
+	  fold_loop_internal_call (g, boolean_false_node);
+	}
+      else if (get_loop_exit_edges (ifcvt_loop).length ()
+	       != get_loop_exit_edges (orig_loop).length ())
+	{
+	  if (dump_file)
+	    fprintf (dump_file,
+		     "If-converted loop with different number of exits\n");
 	  fold_loop_internal_call (g, boolean_false_node);
 	}
     }

@@ -234,9 +234,9 @@ omp_sese_split_blocks (bb_stmt_map_t *map)
 		       && !gimple_call_internal_p (stmt)
 		       && !omp_sese_active_worker_call (as_a <gcall *> (stmt))))
 	    worklist.safe_push (stmt);
-	  else if (is_gimple_assign (stmt))
+	  else if (gassign *a_stmt = dyn_cast<gassign *> (stmt))
 	    {
-	      tree lhs = gimple_assign_lhs (stmt);
+	      tree lhs = gimple_assign_lhs (a_stmt);
 
 	      /* Force assignments to components/fields/elements of local
 		 aggregates into fully-partitioned (redundant) mode.  This
@@ -573,7 +573,9 @@ install_var_field (tree var, tree record_type, field_map_t *fields)
 
   if (POINTER_TYPE_P (type)
       && TYPE_RESTRICT (type))
-    type = build_qualified_type (type, TYPE_QUALS (type) & ~TYPE_QUAL_RESTRICT);
+    type = build_qualified_type (type,
+				 TYPE_QUALS (type)
+				 .without (TYPE_QUAL_RESTRICT));
 
   tree field = build_decl (BUILTINS_LOCATION, FIELD_DECL, name, type);
 

@@ -2869,7 +2869,7 @@ microblaze_elf_asm_cdtor (rtx symbol, int priority, bool is_ctor)
       char buf[18];
       sprintf (buf, "%s.%.5u",
                is_ctor ? ".ctors" : ".dtors",
-               MAX_INIT_PRIORITY - priority);
+               (unsigned int) (MAX_INIT_PRIORITY - priority));
       s = get_section (buf, SECTION_WRITE, NULL_TREE);
     }
   else if (is_ctor)
@@ -3897,7 +3897,7 @@ insert_wic_for_ilb_runout (rtx_insn *first)
                                     (gen_int_mode (addr_offset, SImode)),
                                     before_4);
                 recog_memoized (insn);
-                INSN_LOCATION (insn) = INSN_LOCATION (before_4);
+		insn->set_location (before_4->location ());
                 INSN_ADDRESSES_NEW (insn, INSN_ADDRESSES (INSN_UID (before_4)));
                 return;
               }

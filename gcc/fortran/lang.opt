@@ -241,6 +241,10 @@ Wdeprecated-openmp
 Fortran Var(warn_deprecated_openmp) Warning Init(1)
 ; Documented in C
 
+Wdo-concurrent-to-openmp
+Fortran Warning Var(warn_do_concurrent_to_openmp)
+Warn if -fdo-concurrent-to-openmp leaves a DO CONCURRENT construct serial or on the host.
+
 Wdo-subscript
 Fortran Var(warn_do_subscript) Warning LangEnabledBy(Fortran,Wextra)
 Warn about possibly incorrect subscripts in do loops.
@@ -252,6 +256,10 @@ Warn when arguments of external procedures do not match.
 Wextra
 Fortran Warning
 ; Documented in common
+
+Wformat-width
+Fortran Warning Var(warn_format_width) LangEnabledBy(Fortran,Wall)
+Warn about D, E, EN, ES, F and G output edit descriptors too narrow for their digits.
 
 Wfrontend-loop-interchange
 Fortran Var(flag_warn_frontend_loop_interchange)
@@ -553,6 +561,22 @@ Set the default real kind to an 10 byte wide type.
 fdefault-real-16
 Fortran Var(flag_default_real_16)
 Set the default real kind to an 16 byte wide type.
+
+fdo-concurrent-to-openmp=
+Fortran RejectNegative Joined Enum(gfc_dc_to_omp) Var(flag_do_concurrent_to_openmp) Init(GFC_DC_OMP_NONE)
+-fdo-concurrent-to-openmp=<none|host|device>	Lower DO CONCURRENT constructs to OpenMP loops.
+
+Enum
+Name(gfc_dc_to_omp) Type(enum gfc_dc_to_omp) UnknownError(Unrecognized option: %qs)
+
+EnumValue
+Enum(gfc_dc_to_omp) String(none) Value(GFC_DC_OMP_NONE)
+
+EnumValue
+Enum(gfc_dc_to_omp) String(host) Value(GFC_DC_OMP_HOST)
+
+EnumValue
+Enum(gfc_dc_to_omp) String(device) Value(GFC_DC_OMP_DEVICE)
 
 fdollar-ok
 Fortran Var(flag_dollar_ok)

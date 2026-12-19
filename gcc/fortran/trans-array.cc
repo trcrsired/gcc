@@ -6672,7 +6672,7 @@ gfc_array_allocate (gfc_se * se, gfc_expr * expr, tree status, tree errmsg,
 
 	  gfc_start_block (&set_status_block);
 	  gfc_add_modify (&set_status_block, status,
-			  build_int_cst (status_type, LIBERROR_ALLOCATION));
+			  build_int_cst (status_type, LIBERROR_NO_MEMORY));
 	  error = gfc_finish_block (&set_status_block);
 	}
     }
@@ -6760,7 +6760,8 @@ gfc_array_allocate (gfc_se * se, gfc_expr * expr, tree status, tree errmsg,
     gfc_allocate_allocatable (&elseblock, pointer, size, token,
 			      status, errmsg, errlen, label_finish, expr,
 			      coref != NULL ? coref->u.ar.as->corank : 0,
-			      omp_cond, omp_alt_alloc, succ_add_expr);
+			      omp_cond, omp_alt_alloc, succ_add_expr,
+			      var_overflow);
   else if (non_ulimate_coarray_ptr_comp && token)
     /* The token is set only for GFC_FCOARRAY_LIB mode.  */
     gfc_allocate_using_caf_lib (&elseblock, pointer, size, token, status,
@@ -6770,7 +6771,9 @@ gfc_array_allocate (gfc_se * se, gfc_expr * expr, tree status, tree errmsg,
     gfc_allocate_using_malloc (&elseblock, pointer, size, status,
 			       omp_cond, omp_alt_alloc, succ_add_expr);
 
-  if (dimension)
+  /* When STATUS is present, we give precedence to "already allocated variable"
+     error over overflow error in gfc_allocate_allocatable.  */
+  if (dimension && !(allocatable && status))
     {
       cond = gfc_unlikely (fold_build2_loc (input_location, NE_EXPR,
 			   logical_type_node, var_overflow, integer_zero_node),
@@ -8248,7 +8251,9 @@ gfc_conv_expr_descriptor (gfc_se *se, gfc_expr *expr)
       substr = info->ref && info->ref->next
 	       && info->ref->next->type == REF_SUBSTRING;
 
+      /* A vector subscript always needs a temporary.  */
       subref_array_target = (is_subref_array (expr)
+			     && !gfc_has_vector_subscript (expr)
 			     && (se->direct_byref
 				 || se->force_no_tmp
 				 || expr->ts.type == BT_CHARACTER));
@@ -8601,7 +8606,8 @@ gfc_conv_expr_descriptor (gfc_se *se, gfc_expr *expr)
       /* Set the string_length for a character array.  */
       if (expr->ts.type == BT_CHARACTER)
 	{
-	  if (deferred_array_component && !substr)
+	  if ((deferred_array_component && !substr)
+	      || expr->expr_type == EXPR_FUNCTION)
 	    se->string_length = ss_info->string_length;
 	  else
 	    se->string_length =  gfc_get_expr_charlen (expr);
@@ -8613,6 +8619,7 @@ gfc_conv_expr_descriptor (gfc_se *se, gfc_expr *expr)
 	    tmp = se->string_length;
 
 	  if (expr->ts.deferred && expr->ts.u.cl->backend_decl
+	      && expr->expr_type != EXPR_FUNCTION
 	      && VAR_P (expr->ts.u.cl->backend_decl))
 	    gfc_add_modify (&se->pre, expr->ts.u.cl->backend_decl, tmp);
 	  else
@@ -9459,7 +9466,7 @@ gfc_conv_array_parameter (gfc_se *se, gfc_expr *expr, bool g77,
 	{
 	  gfc_conv_subref_array_arg (se, expr, g77,
 				     fsym ? fsym->attr.intent : INTENT_INOUT,
-				     false, fsym, proc_name, sym, true);
+				     fsym, proc_name, sym, true);
 	  return;
 	}
 
@@ -11157,6 +11164,19 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 	  comp = fold_build3_loc (input_location, COMPONENT_REF, ctype,
 				  decl, cdecl, NULL_TREE);
 
+	  /* A default-initialized pointer to a PDT, or to a CLASS of a PDT, is set
+	     here, because the structure has no static initializer that could do it.
+	     The pointer has no further components to allocate.  */
+	  if (c->initializer
+	      && (c->attr.pointer
+		  || (c->ts.type == BT_CLASS && CLASS_DATA (c)->attr.class_pointer))
+	      && (IS_PDT (c) || IS_CLASS_PDT (c)))
+	    {
+	      tmp = gfc_trans_subcomponent_assign (comp, c, c->initializer, true);
+	      gfc_add_expr_to_block (&fnblock, tmp);
+	      continue;
+	    }
+
 	  /* Set the PDT KIND and LEN fields.  */
 	  if (c->attr.pdt_kind || c->attr.pdt_len)
 	    {
@@ -11307,19 +11327,21 @@ structure_alloc_comps (gfc_symbol * der_type, tree decl, tree dest,
 		tmp = strlen;
 	      else
 		tmp = TYPE_SIZE_UNIT (gfc_get_element_type (ctype));
-	      tmp = fold_convert (gfc_array_index_type, tmp);
+	      tree elem_size
+		= gfc_evaluate_now (fold_convert (gfc_array_index_type, tmp),
+				    &fnblock);
 	      size = fold_build2_loc (input_location, MULT_EXPR,
-				      gfc_array_index_type, size, tmp);
+				      gfc_array_index_type, size, elem_size);
 	      size = gfc_evaluate_now (size, &fnblock);
 	      tmp = gfc_call_malloc (&fnblock, NULL, size);
 	      gfc_conv_descriptor_data_set (&fnblock, comp, tmp);
 	      gfc_conv_descriptor_dtype_set (&fnblock, comp,
 					     gfc_get_dtype (ctype));
+	      gfc_conv_descriptor_span_set (&fnblock, comp, elem_size);
 	      if (strlen != NULL_TREE)
 		{
 		  tmp = gfc_conv_descriptor_elem_len_get (comp);
 		  gfc_add_modify (&fnblock, tmp, fold_convert (TREE_TYPE (tmp), strlen));
-		  gfc_conv_descriptor_span_set (&fnblock, comp, strlen);
 		}
 
 	      if (c->initializer && c->initializer->rank)
@@ -12232,6 +12254,9 @@ gfc_alloc_allocatable_for_assignment (gfc_loopinfo *loop,
       else
 	tmp = TYPE_SIZE_UNIT (gfc_typenode_for_spec (&CLASS_DATA (expr2)->ts));
     }
+  else if (expr2->ts.type == BT_CLASS)
+    /* A variable that is not polymorphic has the declared type of expr2.  */
+    tmp = TYPE_SIZE_UNIT (gfc_typenode_for_spec (&CLASS_DATA (expr2)->ts));
   else
     tmp = TYPE_SIZE_UNIT (gfc_typenode_for_spec (&expr2->ts));
   elemsize2 = fold_convert (gfc_array_index_type, tmp);

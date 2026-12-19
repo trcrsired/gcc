@@ -199,6 +199,18 @@ namespace ranges
 	operator[](range_difference_t<_Range> __n) const
 	{ return ranges::begin(_M_derived())[__n]; }
 
+#if __glibcxx_view_interface // >= C++29
+      template<random_access_range _Range = _Derived>
+	requires sized_range<_Range>
+	constexpr decltype(auto)
+	at(range_difference_t<_Range> __n);
+
+      template<random_access_range _Range = const _Derived>
+	requires sized_range<_Range>
+	constexpr decltype(auto)
+	at(range_difference_t<_Range> __n) const;
+#endif
+
 #if __cplusplus > 202002L
       constexpr auto
       cbegin() requires input_range<_Derived>
@@ -483,6 +495,41 @@ namespace ranges
   template<typename _Iter, typename _Sent, subrange_kind _Kind>
     inline constexpr bool __detail::__is_subrange<subrange<_Iter, _Sent, _Kind>> = true;
 } // namespace ranges
+
+  // Unpack a ranges::subrange into a type trait and use its value. We also verify that
+  // get is supported, i.e. iterator is copyable.
+  template<template<typename...> class _Trait, typename _Tp, typename _It, typename _St>
+    constexpr auto __unpack_tuple_like_impl<_Trait, _Tp, ranges::subrange<_It, _St>>
+      = _Trait<_Tp, _It, _St>{};
+
+  template<template<typename...> class _Trait, typename _Tp, copyable _It, typename _St>
+    constexpr auto __unpack_tuple_like_impl<_Trait, _Tp, ranges::subrange<_It, _St>&>
+      = _Trait<_Tp, _It, _St>{};
+
+  template<template<typename...> class _Trait, typename _Tp, copyable _It, typename _St>
+    constexpr auto __unpack_tuple_like_impl<_Trait, _Tp, const ranges::subrange<_It, _St>>
+      = _Trait<_Tp, _It, _St>{};
+
+  template<template<typename...> class _Trait, typename _Tp, copyable _It, typename _St>
+    constexpr auto __unpack_tuple_like_impl<_Trait, _Tp, const ranges::subrange<_It, _St>&>
+      = _Trait<_Tp, _It, _St>{};
+
+  // get(ranges::ubrange) are not marked noexcept, and thus always potentially throwing
+  template<template<typename...> class _Trait, typename _Tp, typename _It, typename _St>
+    constexpr bool __noexcept_unpack_tuple_like_v<_Trait, _Tp, ranges::subrange<_It, _St>>
+      = false;
+
+  template<template<typename...> class _Trait, typename _Tp, typename _It, typename _St>
+    constexpr bool __noexcept_unpack_tuple_like_v<_Trait, _Tp, ranges::subrange<_It, _St>&>
+      = false;
+
+  template<template<typename...> class _Trait, typename _Tp, typename _It, typename _St>
+    constexpr bool __noexcept_unpack_tuple_like_v<_Trait, _Tp, const ranges::subrange<_It, _St>>
+      = false;
+
+  template<template<typename...> class _Trait, typename _Tp, typename _It, typename _St>
+    constexpr bool __noexcept_unpack_tuple_like_v<_Trait, _Tp, const ranges::subrange<_It, _St>&>
+      = false;
 
 #if __glibcxx_tuple_like // >= C++23
   // __is_tuple_like_v is defined in <bits/stl_pair.h>.

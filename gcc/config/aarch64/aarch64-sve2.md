@@ -59,7 +59,6 @@
 ;; ---- [INT] Unpredicated high-part multiplication
 ;; ---- [INT] Scaled high-part multiplication
 ;; ---- [INT] General binary arithmetic that maps to unspecs
-;; ---- [INT] Saturating binary arithmetic
 ;; ---- [INT] Saturating left shifts
 ;; ---- [FP] Non-widening bfloat16 arithmetic
 ;; ---- [FP] Clamp to minimum/maximum
@@ -145,6 +144,7 @@
 ;;
 ;; == FMMLA extensions
 ;; ---- [FP] Matrix multiply-accumulate widening
+;; ---- [FP] Matrix multiply-accumulate non-widening
 
 ;; =========================================================================
 ;; == Moves
@@ -744,6 +744,32 @@
   [(set_attr "sve_type" "sve_pred_cnt_scalar")]
 )
 
+;; For example: firstp x0, ptrue, p1.d.
+(define_expand "index_first_active_<mode>"
+  [(set (match_operand:DI 0 "register_operand")
+	(unspec:DI [(match_operand:PRED_ALL 1 "register_operand")]
+		   UNSPEC_FIRSTP))]
+  "TARGET_SVE2p2_OR_SME2p2"
+{
+  rtx ptrue = aarch64_ptrue_reg (<MODE>mode);
+  emit_insn (gen_aarch64_pred_firstp (<MODE>mode, operands[0], ptrue,
+				      operands[1]));
+  DONE;
+})
+
+;; For example: firstp x0, p1, p2.d.
+(define_expand "cond_index_first_active_<mode>"
+  [(set (match_operand:DI 0 "register_operand")
+	(unspec:DI [(match_operand:PRED_ALL 1 "register_operand")
+		    (match_operand:PRED_ALL 2 "register_operand")]
+		   UNSPEC_FIRSTP))]
+  "TARGET_SVE2p2_OR_SME2p2"
+{
+  emit_insn (gen_aarch64_pred_firstp (<MODE>mode, operands[0], operands[1],
+				      operands[2]));
+  DONE;
+})
+
 ;; Count the number of set bits in a predicate.  Operand 3 is true if
 ;; operand 1 is known to be all-true.
 (define_insn "@aarch64_pred_lastp<mode>"
@@ -1036,9 +1062,13 @@
 ;; ---- [INT] General binary arithmetic that maps to unspecs
 ;; -------------------------------------------------------------------------
 ;; Includes:
+;; - ADDQP
+;; - ADDSUBP
 ;; - SHADD
 ;; - SHSUB
 ;; - SHSUBR
+;; - SQDMULH
+;; - SQRDMULH
 ;; - SQRSHL
 ;; - SQRSHLR
 ;; - SRHADD
@@ -1282,14 +1312,7 @@
    (set_attr "sve_type" "sve_int_general")]
 )
 
-;; -------------------------------------------------------------------------
-;; ---- [INT] Saturating binary arithmetic
-;; -------------------------------------------------------------------------
-;; Includes:
-;; - SQDMULH
-;; - SQRDMULH
-;; -------------------------------------------------------------------------
-
+; Unpredicated binary arithmetic.
 (define_insn "@aarch64_sve_<sve_int_op><mode>"
   [(set (match_operand:SVE_FULL_I 0 "register_operand" "=w")
 	(unspec:SVE_FULL_I
@@ -2997,15 +3020,14 @@
   [(set_attr "sve_type" "sve_<sve_type_unspec>")]
 )
 
-;; Two-way dot-product.
-(define_insn "aarch64_sve_fdotvnx4sfvnx8hf"
-  [(set (match_operand:VNx4SF 0 "register_operand")
-	(plus:VNx4SF
-	  (unspec:VNx4SF
-	    [(match_operand:VNx8HF 1 "register_operand")
-	     (match_operand:VNx8HF 2 "register_operand")]
-	    UNSPEC_FDOT)
-	  (match_operand:VNx4SF 3 "register_operand")))]
+(define_insn "@<sur>dot_prod<VNx4SF_ONLY:mode><VNx8HF_ONLY:mode>"
+  [(set (match_operand:VNx4SF_ONLY 0 "register_operand")
+	(plus:VNx4SF_ONLY
+	  (unspec:VNx4SF_ONLY
+	    [(match_operand:VNx8HF_ONLY 1 "register_operand")
+	     (match_operand:VNx8HF_ONLY 2 "register_operand")]
+	    DOTPROD_FP)
+	  (match_operand:VNx4SF_ONLY 3 "register_operand")))]
   "TARGET_SVE2p1_OR_SME2"
   {@ [ cons: =0 , 1 , 2 , 3 ; attrs: movprfx ]
      [ w        , w , w , 0 ; *              ] fdot\t%0.s, %1.h, %2.h
@@ -3287,6 +3309,7 @@
 ;; - ADDP
 ;; - SMAXP
 ;; - SMINP
+;; - SUBP
 ;; - UMAXP
 ;; - UMINP
 ;; -------------------------------------------------------------------------
@@ -4249,6 +4272,20 @@
   [(set_attr "sve_type" "sve_int_pmul")]
 )
 
+;; PMULLB on scalar operands that overlap element 0 of SVE registers.  The
+;; result is the product of the 8-bit or 32-bit sources in element 0 of the
+;; destination, which has twice the element width.
+(define_insn "@aarch64_sve_pmullb_scalar<mode>"
+  [(set (match_operand:<DWI> 0 "register_operand" "=w")
+	(unspec:<DWI>
+	  [(match_operand:SVE_PMULL_SCALAR 1 "register_operand" "w")
+	   (match_operand:SVE_PMULL_SCALAR 2 "register_operand" "w")]
+	  UNSPEC_PMULLB))]
+  "TARGET_SVE2"
+  "pmullb\t%Z0.<Vpmull_wetype>, %Z1.<Vpmull_etype>, %Z2.<Vpmull_etype>"
+  [(set_attr "sve_type" "sve_int_pmul")]
+)
+
 ;; Extending PMUL, with the results modeled as pairs of values.
 ;; This representation works for .H, .D and .Q, with .Q requiring
 ;; the AES extension.  (This is enforced by the mode iterator.)
@@ -4584,15 +4621,38 @@
 ;; - BGRP
 ;; -------------------------------------------------------------------------
 
+;; The scalar modes are used by the bitcompress and bitexpand optabs below.
+;; They operate on the first element of the SVE registers that hold the
+;; scalar operands.  The other elements are not used.
 (define_insn "@aarch64_sve_<sve_int_op><mode>"
-  [(set (match_operand:SVE_FULL_I 0 "register_operand" "=w")
-	(unspec:SVE_FULL_I
-	  [(match_operand:SVE_FULL_I 1 "register_operand" "w")
-	   (match_operand:SVE_FULL_I 2 "register_operand" "w")]
+  [(set (match_operand:SVE_FULL_I_SCALAR 0 "register_operand" "=w")
+	(unspec:SVE_FULL_I_SCALAR
+	  [(match_operand:SVE_FULL_I_SCALAR 1 "register_operand" "w")
+	   (match_operand:SVE_FULL_I_SCALAR 2 "register_operand" "w")]
 	  SVE2_INT_BITPERM))]
   "TARGET_SVE_BITPERM"
-  "<sve_int_op>\t%0.<Vetype>, %1.<Vetype>, %2.<Vetype>"
+  "<sve_int_op>\t%Z0.<Vetype>, %Z1.<Vetype>, %Z2.<Vetype>"
   [(set_attr "sve_type" "sve_int_bit_perm")]
+)
+
+;; Scalar bit compression and expansion, for __builtin_bitcompressg and
+;; __builtin_bitexpandg.
+(define_expand "bitcompress<mode>3"
+  [(set (match_operand:GPI 0 "register_operand")
+	(unspec:GPI
+	  [(match_operand:GPI 1 "register_operand")
+	   (match_operand:GPI 2 "register_operand")]
+	  UNSPEC_BEXT))]
+  "TARGET_SVE_BITPERM"
+)
+
+(define_expand "bitexpand<mode>3"
+  [(set (match_operand:GPI 0 "register_operand")
+	(unspec:GPI
+	  [(match_operand:GPI 1 "register_operand")
+	   (match_operand:GPI 2 "register_operand")]
+	  UNSPEC_BDEP))]
+  "TARGET_SVE_BITPERM"
 )
 
 ;; =========================================================================
@@ -4857,7 +4917,24 @@
 ;; Includes:
 ;; - LUTI2
 ;; - LUTI4
+;; - LUTI6
 ;; -------------------------------------------------------------------------
+
+(define_insn "@aarch64_sve_luti6<mode>"
+  [(set (match_operand:SVE_FULL_BH 0 "register_operand" "=w")
+	(unspec:SVE_FULL_BH
+	 [(match_operand:<VDOUBLE> 1 "register_operand" "w")
+	  (match_operand:VNx16QI 2 "register_operand" "w")]
+	 UNSPEC_SVE_LUTI6))]
+  "TARGET_SVE2p3 && TARGET_NON_STREAMING
+   && known_ge (BYTES_PER_SVE_VECTOR, 32 * GET_MODE_UNIT_SIZE (<MODE>mode))"
+{
+  if (<MODE>mode == VNx16QImode)
+    return "luti6\t%0.b, %1, %2";
+  return "luti6\t%0.h, %1, %2[0]";
+}
+  [(set_attr "sve_type" "sve_int_general")]
+)
 
 (define_insn "@aarch64_sve_luti<LUTI_BITS><mode>"
   [(set (match_operand:SVE_FULL_BH 0 "register_operand" "=w")
@@ -5062,7 +5139,7 @@
 ;; -------------------------------------------------------------------------
 
 
-(define_insn "@aarch64_sve2_<sve_fp_op><SVE_FULL_HSF_FMMLA:mode><VNx16QI_ONLY:mode>"
+(define_insn "@aarch64_sve_<sve_fp_op><SVE_FULL_HSF_FMMLA:mode><VNx16QI_ONLY:mode>"
   [(set (match_operand:SVE_FULL_HSF_FMMLA 0 "register_operand")
 	(unspec:SVE_FULL_HSF_FMMLA
 	  [(match_operand:VNx16QI_ONLY 2 "register_operand")
@@ -5078,7 +5155,7 @@
   [(set_attr "sve_type" "sve_fp_mul")]
 )
 
-(define_insn "@aarch64_sve2_<sve_fp_op><VNx4SF_ONLY:mode><VNx8HF_ONLY:mode>"
+(define_insn "@aarch64_sve_<sve_fp_op><VNx4SF_ONLY:mode><VNx8HF_ONLY:mode>"
   [(set (match_operand:VNx4SF_ONLY 0 "register_operand")
 	(unspec:VNx4SF_ONLY
 	 [(match_operand:VNx8HF_ONLY 2 "register_operand")
@@ -5089,6 +5166,29 @@
   {@ [ cons: =0 , 1 , 2 , 3 ; attrs: movprfx ]
      [ w        , 0 , w , w ; *              ] fmmla\t%0.s, %2.h, %3.h
      [ ?&w      , w , w , w ; yes            ] movprfx\t%0, %1\;fmmla\t%0.s, %2.h, %3.h
+  }
+  [(set_attr "sve_type" "sve_fp_mul")]
+)
+
+;; -------------------------------------------------------------------------
+;; ---- [FP] Matrix multiply-accumulate non-widening
+;; -------------------------------------------------------------------------
+;; Includes:
+;; - FMMLA (F16MM)
+;; - BFMMLA (SVE_B16MM)
+;; -------------------------------------------------------------------------
+
+(define_insn "@aarch64_sve_<sve_fp_op><SVE_FULL_HF_FMMLA:mode><SVE_FULL_HF_FMMLA:mode>"
+  [(set (match_operand:SVE_FULL_HF_FMMLA 0 "register_operand")
+	(unspec:SVE_FULL_HF_FMMLA
+	 [(match_operand:SVE_FULL_HF_FMMLA 2 "register_operand")
+	  (match_operand:SVE_FULL_HF_FMMLA 3 "register_operand")
+	  (match_operand:SVE_FULL_HF_FMMLA 1 "register_operand")]
+	 FMMLA))]
+  "TARGET_NON_STREAMING"
+  {@ [ cons: =0 , 1 , 2 , 3 ; attrs: movprfx ]
+     [ w        , 0 , w , w ; *              ] <b><sve_fp_op>\t%0.h, %2.h, %3.h
+     [ ?&w      , w , w , w ; yes            ] movprfx\t%0, %1\;<b><sve_fp_op>\t%0.h, %2.h, %3.h
   }
   [(set_attr "sve_type" "sve_fp_mul")]
 )

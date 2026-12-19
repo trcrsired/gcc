@@ -709,6 +709,11 @@ get_intel_cpu (struct __processor_model *cpu_model,
       case 0x01:
       case 0x03:
 	/* Nova Lake.  */
+      case 0x06:
+      case 0x07:
+      case 0x09:
+      case 0x0a:
+	/* Razor Lake.  */
 	cpu = "novalake";
 	CHECK___builtin_cpu_is ("corei7");
 	CHECK___builtin_cpu_is ("novalake");
@@ -729,6 +734,14 @@ get_intel_cpu (struct __processor_model *cpu_model,
 	CHECK___builtin_cpu_is ("diamondrapids");
 	cpu_model->__cpu_type = INTEL_COREI7;
 	cpu_model->__cpu_subtype = INTEL_COREI7_DIAMONDRAPIDS;
+	break;
+      case 0x08:
+	/* Coral Rapids.  */
+	cpu = "coralrapids";
+	CHECK___builtin_cpu_is ("corei7");
+	CHECK___builtin_cpu_is ("coralrapids");
+	cpu_model->__cpu_type = INTEL_COREI7;
+	cpu_model->__cpu_subtype = INTEL_COREI7_CORALRAPIDS;
 	break;
       default:
 	break;
@@ -1042,6 +1055,8 @@ get_available_features (struct __processor_model *cpu_model,
 	    set_feature (FEATURE_USER_MSR);
 	  if (eax & bit_MOVRS)
 	    set_feature (FEATURE_MOVRS);
+	  if (ecx & bit_USER_DOITM)
+	    set_feature (FEATURE_USER_DOITM);
 	  if (avx_usable)
 	    {
 	      if (eax & bit_AVXVNNI)
@@ -1151,6 +1166,9 @@ get_available_features (struct __processor_model *cpu_model,
       version = ebx & 0xff;
       switch (version)
 	{
+	case 3:
+	  set_feature (FEATURE_AVX10_3);
+	  /* Fall through.  */
 	case 2:
 	  set_feature (FEATURE_AVX10_2);
 	  /* Fall through.  */
@@ -1174,6 +1192,10 @@ get_available_features (struct __processor_model *cpu_model,
 	      set_feature (FEATURE_AVX10V1AUX);
 	      avx10v1aux_set = 1;
 	    }
+	  if (ecx & bit_AVX10BMM)
+	    set_feature (FEATURE_AVX10BMM);
+	  if (ecx & bit_AVX10VPMLDSABFLYDQ)
+	    set_feature (FEATURE_AVX10VPMLDSABFLYDQ);
 	}
     }
 
@@ -1191,6 +1213,9 @@ get_available_features (struct __processor_model *cpu_model,
 	  version = eax & 0xff;
 	  switch (version)
 	    {
+	    case 2:
+	      set_feature (FEATURE_ACEV2);
+	      /* Fall through.  */
 	    case 1:
 	      set_feature (FEATURE_ACEV1);
 	      break;
@@ -1198,6 +1223,12 @@ get_available_features (struct __processor_model *cpu_model,
 	      set_feature (FEATURE_ACEV1);
 	      break;
 	    }
+	  if (eax & bit_ACEOPFP16)
+	    set_feature (FEATURE_ACEOPFP16);
+	  if (eax & bit_ACEOPFP32)
+	    set_feature (FEATURE_ACEOPFP32);
+	  if (eax & bit_ACEOPFP64)
+	    set_feature (FEATURE_ACEOPFP64);
 	}
     }
 

@@ -1775,8 +1775,8 @@ instrument_bool_enum_load (gimple_stmt_iterator *gsi)
 
   addr_space_t as = TYPE_ADDR_SPACE (TREE_TYPE (rhs));
   if (as != TYPE_ADDR_SPACE (utype))
-    utype = build_qualified_type (utype, TYPE_QUALS (utype)
-					 | ENCODE_QUAL_ADDR_SPACE (as));
+    utype = build_qualified_type (utype,
+				  TYPE_QUALS (utype).with_as (as));
   bool ends_bb = stmt_ends_bb_p (stmt);
   location_t loc = gimple_location (stmt);
   tree lhs = gimple_assign_lhs (stmt);
@@ -2264,12 +2264,13 @@ instrument_object_size (gimple_stmt_iterator *gsi, tree t, bool is_lhs)
 
   while (TREE_CODE (base) == SSA_NAME)
     {
-      gimple *def_stmt = SSA_NAME_DEF_STMT (base);
+      gassign *def_stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (base));
+      if (!def_stmt)
+	break;
       if (gimple_assign_ssa_name_copy_p (def_stmt)
 	  || (gimple_assign_cast_p (def_stmt)
 	      && POINTER_TYPE_P (TREE_TYPE (gimple_assign_rhs1 (def_stmt))))
-	  || (is_gimple_assign (def_stmt)
-	      && gimple_assign_rhs_code (def_stmt) == POINTER_PLUS_EXPR))
+	  || gimple_assign_rhs_code (def_stmt) == POINTER_PLUS_EXPR)
 	{
 	  tree rhs1 = gimple_assign_rhs1 (def_stmt);
 	  if (TREE_CODE (rhs1) == SSA_NAME
@@ -2495,7 +2496,7 @@ pass_ubsan::execute (function *fun)
 	    }
 
 	  if ((sanitize_flags_p (SANITIZE_SI_OVERFLOW, fun->decl))
-	      && is_gimple_assign (stmt))
+	      && dyn_cast<gassign *> (stmt))
 	    instrument_si_overflow (gsi);
 
 	  if (sanitize_flags_p (SANITIZE_NULL | SANITIZE_ALIGNMENT, fun->decl))
@@ -2568,7 +2569,7 @@ pass_ubsan::execute (function *fun)
 
 	  if (sanitize_flags_p (SANITIZE_POINTER_OVERFLOW, fun->decl))
 	    {
-	      if (is_gimple_assign (stmt)
+	      if (dyn_cast<gassign *> (stmt)
 		  && gimple_assign_rhs_code (stmt) == POINTER_PLUS_EXPR)
 		instrument_pointer_overflow (&gsi,
 					     gimple_assign_rhs1 (stmt),

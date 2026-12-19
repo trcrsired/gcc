@@ -110,7 +110,7 @@ class crc_optimization {
      If these conditions are met, the XOR operation may be part of a CRC
      calculation.  The function returns true if these conditions are fulfilled,
      otherwise, it returns false.  */
-  bool xor_calculates_crc (function *crc_fun, const gimple *xor_stmt);
+  bool xor_calculates_crc (function *crc_fun, const gassign *xor_stmt);
 
   /* Returns true if we can get definition of the VARIABLE, and the definition
      it's not outside the loop.  Otherwise, returns false.  */
@@ -779,7 +779,7 @@ crc_optimization::set_initial_values ()
 
 bool
 crc_optimization::xor_calculates_crc (function *crc_fun,
-				      const gimple *xor_stmt)
+				      const gassign *xor_stmt)
 {
   tree crc_var = gimple_assign_lhs (xor_stmt);
   set_initial_values ();
@@ -963,11 +963,10 @@ crc_optimization::loop_may_calculate_crc (class loop *loop)
       for (gimple_stmt_iterator bsi = gsi_start_nondebug_bb (bb);
 	   !gsi_end_p (bsi); gsi_next_nondebug (&bsi))
 	{
-	  gimple *stmt = gsi_stmt (bsi);
+	  auto stmt = dyn_cast<gassign *> (gsi_stmt (bsi));
 	  /* If there is an xor instruction,
 	     check that it is calculating CRC.  */
-	  if (is_gimple_assign (stmt)
-	      && gimple_assign_rhs_code (stmt) == BIT_XOR_EXPR)
+	  if (stmt && gimple_assign_rhs_code (stmt) == BIT_XOR_EXPR)
 	    {
 	      if (dump_file && (dump_flags & TDF_DETAILS))
 		fprintf (dump_file,
@@ -1294,7 +1293,10 @@ crc_optimization::optimize_crc_loop (class loop *loop, gphi *output_crc)
 
   /* Alter the exit condition of the loop to always exit.  */
   gcond* loop_exit_cond = get_loop_exit_condition (m_crc_loop);
-  gimple_cond_make_false (loop_exit_cond);
+  if (single_exit (m_crc_loop)->flags & EDGE_TRUE_VALUE)
+    gimple_cond_make_true (loop_exit_cond);
+  else
+    gimple_cond_make_false (loop_exit_cond);
   update_stmt (loop_exit_cond);
   return true;
 }

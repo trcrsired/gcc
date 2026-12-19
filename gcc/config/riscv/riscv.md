@@ -294,7 +294,7 @@
 	(const_string "no")))
 
 ;; ISA attributes.
-(define_attr "ext" "base,f,d,vector"
+(define_attr "ext" "base,f,d,vector,zibi"
   (const_string "base"))
 
 ;; True if the extension is enabled.
@@ -312,6 +312,10 @@
 
 	 (and (eq_attr "ext" "vector")
 	      (match_test "TARGET_VECTOR"))
+	 (const_string "yes")
+
+	 (and (eq_attr "ext" "zibi")
+	      (match_test "TARGET_ZIBI"))
 	 (const_string "yes")
 	]
 	(const_string "no")))
@@ -337,6 +341,7 @@
 ;; idiv		integer divide
 ;; move		integer register move (addi rd, rs1, 0)
 ;; fmove	floating point register move
+;; fminmax	floating point min/max
 ;; fadd		floating point add/subtract
 ;; fmul		floating point multiply
 ;; fmadd	floating point multiply-add
@@ -496,6 +501,11 @@
 ;; vfncvtbf16  vector narrowing single floating-point to brain floating-point instruction
 ;; vfwcvtbf16  vector widening brain floating-point to single floating-point instruction
 ;; vfwmaccbf16  vector BF16 widening multiply-accumulate
+;; 19.  Vector dot-product instructions
+;; vidota       vector integer dot-product accumulate instructions
+;; vfdota       vector floating-point dot-product accumulate instructions
+;; vibdota      vector integer batched dot-product accumulate instructions
+;; vfbdota      vector floating-point batched dot-product accumulation
 ;; SiFive custom extension instructions
 ;; sf_vqmacc      vector matrix integer multiply-add instructions
 ;; sf_vfnrclip     vector fp32 to int8 ranged clip instructions
@@ -508,9 +518,9 @@
 ;; xt_vilo      vector odd interleave instruction
 (define_attr "type"
   "unknown,branch,jump,jalr,ret,call,load,fpload,store,fpstore,
-   mtc,mfc,const,arith,logical,shift,slt,imul,idiv,move,fmove,fadd,fmul,
-   fmadd,fdiv,fcmp,fcvt,fcvt_i2f,fcvt_f2i,fsqrt,multi,auipc,sfb_alu,nop,trap,
-   ghost,bitmanip,rotate,clmul,min,max,minu,maxu,clz,ctz,cpop,
+   mtc,mfc,const,arith,logical,shift,slt,imul,idiv,move,fmove,fminmax,
+   fadd,fmul,fmadd,fdiv,fcmp,fcvt,fcvt_i2f,fcvt_f2i,fsqrt,multi,auipc,sfb_alu,
+   nop,trap,ghost,bitmanip,rotate,clmul,min,max,minu,maxu,clz,ctz,cpop,
    atomic,condmove,crypto,mvpair,zicond,rdvlenb,rdvl,wrvxrm,wrfrm,
    rdfrm,vsetvl,vsetvl_pre,vlde,vste,vldm,vstm,vlds,vsts,
    vldux,vldox,vstux,vstox,vldff,vldr,vstr,
@@ -528,6 +538,7 @@
    vgather,vcompress,vmov,vector,vandn,vbrev,vbrev8,vrev8,vclz,vctz,vcpop,vrol,vror,vwsll,
    vclmul,vclmulh,vghsh,vgmul,vaesef,vaesem,vaesdf,vaesdm,vaeskf1,vaeskf2,vaesz,
    vsha2ms,vsha2ch,vsha2cl,vsm4k,vsm4r,vsm3me,vsm3c,vfncvtbf16,vfwcvtbf16,vfwmaccbf16,
+   vidota,vfdota,vibdota,vfbdota,
    sf_vc,sf_vc_se,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo"
   (cond [(eq_attr "got" "load") (const_string "load")
 
@@ -564,7 +575,7 @@
 (define_attr "fp_vector_disabled" "no,yes"
   (cond [
     (and (eq_attr "type" "vfmov,vfalu,vfmul,vfdiv,
-			  vfwalu,vfwmul,vfmuladd,vfwmuladd,
+			  vfwalu,vfwmul,vfmuladd,vfwmuladd,vfdota,vfbdota,
 			  vfsqrt,vfrecp,vfminmax,vfsgnj,vfcmp,
 			  vfclass,vfmerge,
 			  vfncvtitof,vfwcvtftoi,vfcvtftoi,vfcvtitof,
@@ -601,6 +612,11 @@
 	]
        (const_string "no")))
 
+;; This attribute marks the vector indexed load alternatives that let the
+;; destination overlap the index.
+(define_attr "index_load_overlap" "no,yes"
+  (const_string "no"))
+
 ;; Attribute to control enable or disable instructions.
 (define_attr "enabled" "no,yes"
   (cond [
@@ -611,6 +627,10 @@
     (const_string "no")
 
     (eq_attr "spec_restriction_disabled" "yes")
+    (const_string "no")
+
+    (and (eq_attr "index_load_overlap" "yes")
+	 (match_test "RISCV_ERRATUM_P (SIFIVE_MAL_9174)"))
     (const_string "no")
   ]
   (const_string "yes")))
@@ -691,8 +711,9 @@
 ;; Keep this in sync with enum riscv_microarchitecture.
 (define_attr "tune"
   "generic,sifive_7,sifive_p400,sifive_p600,xiangshan,generic_ooo,mips_p8700,
-   tt_ascalon_d8,tt_ascalon_xg,andes_25_series,andes_23_series,andes_45_series,
-   spacemit_x60,arcv_rmx100,arcv_rhx100,arcv_rpx100,xt_c908"
+   mips_i8500,tt_ascalon_d8,tt_ascalon_xg,andes_25_series,andes_23_series,
+   andes_45_series,spacemit_x60,arcv_rmx100,arcv_rhx100,arcv_rpx100,xt_c9081,
+   gaisler_gr765"
   (const (symbol_ref "((enum attr_tune) riscv_microarchitecture)")))
 
 ;; Describe a user's asm statement.
@@ -1666,7 +1687,7 @@
 		     UNSPEC_FMINM))]
   "TARGET_HARD_FLOAT && TARGET_ZFA"
   "fminm.<fmt>\t%0,%1,%2"
-  [(set_attr "type" "fmove")
+  [(set_attr "type" "fminmax")
    (set_attr "mode" "<UNITMODE>")])
 
 (define_insn "fmaxm<mode>3"
@@ -1676,7 +1697,7 @@
 		     UNSPEC_FMAXM))]
   "TARGET_HARD_FLOAT && TARGET_ZFA"
   "fmaxm.<fmt>\t%0,%1,%2"
-  [(set_attr "type" "fmove")
+  [(set_attr "type" "fminmax")
    (set_attr "mode" "<UNITMODE>")])
 
 (define_insn "fmin<mode>3"
@@ -1686,7 +1707,7 @@
 		     UNSPEC_FMIN))]
   "(TARGET_HARD_FLOAT || TARGET_ZFINX) && !HONOR_SNANS (<MODE>mode)"
   "fmin.<fmt>\t%0,%1,%2"
-  [(set_attr "type" "fmove")
+  [(set_attr "type" "fminmax")
    (set_attr "mode" "<UNITMODE>")])
 
 (define_insn "fmax<mode>3"
@@ -1696,7 +1717,7 @@
 		     UNSPEC_FMAX))]
   "(TARGET_HARD_FLOAT || TARGET_ZFINX) && !HONOR_SNANS (<MODE>mode)"
   "fmax.<fmt>\t%0,%1,%2"
-  [(set_attr "type" "fmove")
+  [(set_attr "type" "fminmax")
    (set_attr "mode" "<UNITMODE>")])
 
 (define_insn "smin<mode>3"
@@ -1705,7 +1726,7 @@
 		   (match_operand:ANYF 2 "register_operand" " f")))]
   "TARGET_HARD_FLOAT || TARGET_ZFINX"
   "fmin.<fmt>\t%0,%1,%2"
-  [(set_attr "type" "fmove")
+  [(set_attr "type" "fminmax")
    (set_attr "mode" "<UNITMODE>")])
 
 (define_insn "smax<mode>3"
@@ -1714,7 +1735,7 @@
 		   (match_operand:ANYF 2 "register_operand" " f")))]
   "TARGET_HARD_FLOAT || TARGET_ZFINX"
   "fmax.<fmt>\t%0,%1,%2"
-  [(set_attr "type" "fmove")
+  [(set_attr "type" "fminmax")
    (set_attr "mode" "<UNITMODE>")])
 
 ;;
@@ -1936,10 +1957,8 @@
       DONE;
     }
 
-  /* If the source is a register and we do not have ZBB or similar
-     extensions with similar capabilities, then emit the two
-     shifts now.  */
-  if (!TARGET_ZBB && !TARGET_XTHEADBB
+  /* Emit the two shifts now if the target has no halfword extension.  */
+  if (!TARGET_ZBB && !TARGET_ZBKB && !TARGET_XTHEADBB
       && !TARGET_XTHEADMEMIDX && !TARGET_XANDESPERF
       && register_operand (operands[1], HImode))
     {
@@ -1958,7 +1977,7 @@
 (define_insn "*zero_extendhi<GPR:mode>2"
   [(set (match_operand:GPR    0 "register_operand"     "=r")
 	(zero_extend:GPR (match_operand:HI 1 "memory_operand" "m")))]
-  "!TARGET_ZBB && !TARGET_XTHEADBB && !TARGET_XTHEADMEMIDX
+  "!TARGET_ZBB && !TARGET_ZBKB && !TARGET_XTHEADBB && !TARGET_XTHEADMEMIDX
    && !TARGET_XANDESPERF"
   "lhu\t%0,%1"
   [(set_attr "move_type" "load")
@@ -2638,8 +2657,8 @@
 })
 
 (define_insn "*movdi_32bit"
-  [(set (match_operand:DI 0 "nonimmediate_operand" "=r,r,r, m,  *f,*f,*r,*f,*m,r")
-	(match_operand:DI 1 "move_operand"         " r,i,m,rJ,*J*r,*m,*f,*f,*f,vp"))]
+  [(set (match_operand:DI 0 "nonimmediate_operand" "=r,r,r, m,  *f,*f,*r,*f,*th_m_fpr,r")
+	(match_operand:DI 1 "move_operand"         " r,i,m,rJ,*J*r,*th_m_fpr,*f,*f,*f,vp"))]
   "!TARGET_64BIT
    && (register_operand (operands[0], DImode)
        || reg_or_0_operand (operands[1], DImode))"
@@ -2650,8 +2669,8 @@
    (set_attr "ext" "base,base,base,base,d,d,d,d,d,vector")])
 
 (define_insn "*movdi_64bit"
-  [(set (match_operand:DI 0 "nonimmediate_operand" "=r,r,r, m,  *f,*f,*r,*f,*m,r")
-	(match_operand:DI 1 "move_operand"         " r,T,m,rJ,*r*J,*m,*f,*f,*f,vp"))]
+  [(set (match_operand:DI 0 "nonimmediate_operand" "=r,r,r, m,  *f,*f,*r,*f,*th_m_fpr,r")
+	(match_operand:DI 1 "move_operand"         " r,T,m,rJ,*r*J,*th_m_fpr,*f,*f,*f,vp"))]
   "TARGET_64BIT
    && (register_operand (operands[0], DImode)
        || reg_or_0_operand (operands[1], DImode))"
@@ -2684,16 +2703,16 @@
 })
 
 (define_insn "*movsi_internal"
-  [(set (match_operand:SI 0 "nonimmediate_operand" "=r,r,r, m,  *f,*f,*r,*m,r")
-	(match_operand:SI 1 "move_operand"         " r,T,m,rJ,*r*J,*m,*f,*f,vp"))]
+  [(set (match_operand:SI 0 "nonimmediate_operand" "=r,r,r, m,  *f,*f,*r,*f,*th_m_fpr,r")
+	(match_operand:SI 1 "move_operand"         " r,T,m,rJ,*r*J,*th_m_fpr,*f,*f,*f,vp"))]
   "(register_operand (operands[0], SImode)
     || reg_or_0_operand (operands[1], SImode))
     && !(REG_P (operands[1]) && VL_REG_P (REGNO (operands[1])))"
   { return riscv_output_move (operands[0], operands[1]); }
-  [(set_attr "move_type" "move,const,load,store,mtc,fpload,mfc,fpstore,rdvlenb")
+  [(set_attr "move_type" "move,const,load,store,mtc,fpload,mfc,fmove,fpstore,rdvlenb")
    (set_attr "mode" "SI")
-   (set_attr "type" "move,move,load,store,mtc,fpload,mfc,fpstore,move")
-   (set_attr "ext" "base,base,base,base,f,f,f,f,vector")])
+   (set_attr "type" "move,move,load,store,mtc,fpload,mfc,fmove,fpstore,move")
+   (set_attr "ext" "base,base,base,base,f,f,f,f,f,vector")])
 
 ;; 16-bit Integer moves
 
@@ -2712,15 +2731,15 @@
 })
 
 (define_insn "*movhi_internal"
-  [(set (match_operand:HI 0 "nonimmediate_operand" "=r,r,r, m,  *f,*r,r")
-	(match_operand:HI 1 "move_operand"	   " r,T,m,rJ,*r*J,*f,vp"))]
+  [(set (match_operand:HI 0 "nonimmediate_operand" "=r,r,r, m,  *f,*r,*f,r")
+	(match_operand:HI 1 "move_operand"	   " r,T,m,rJ,*r*J,*f,*f,vp"))]
   "(register_operand (operands[0], HImode)
     || reg_or_0_operand (operands[1], HImode))"
   { return riscv_output_move (operands[0], operands[1]); }
-  [(set_attr "move_type" "move,const,load,store,mtc,mfc,rdvlenb")
+  [(set_attr "move_type" "move,const,load,store,mtc,mfc,fmove,rdvlenb")
    (set_attr "mode" "HI")
-   (set_attr "type" "move,move,load,store,mtc,mfc,move")
-   (set_attr "ext" "base,base,base,base,f,f,vector")])
+   (set_attr "type" "move,move,load,store,mtc,mfc,fmove,move")
+   (set_attr "ext" "base,base,base,base,f,f,f,vector")])
 
 ;; HImode constant generation; see riscv_move_integer for details.
 ;; si+si->hi without truncation is legal because of
@@ -3530,10 +3549,40 @@
 }
 [(set_attr "type" "branch")])
 
-(define_insn "*branch<mode>"
+(define_insn "*branch<mode>_eqne"
   [(set (pc)
 	(if_then_else
-	 (match_operator 1 "ordered_comparison_operator"
+	 (match_operator 1 "equality_operator"
+			 [(match_operand:X 2 "register_operand"            " r,   r")
+			  (match_operand:X 3 "branch_on_immediate_operand" "rJ,zibi")])
+	 (label_ref (match_operand 0 "" ""))
+	 (pc)))]
+  "!TARGET_XCVBI"
+{
+  bool long_jump_p = get_attr_length (insn) == 12;
+  if (which_alternative == 1)
+    {
+      if (long_jump_p)
+	return "b%r1i\t%2,%z3,1f; jump\t%l0,ra; 1:";
+
+      return "b%C1i\t%2,%z3,%l0";
+    }
+  else
+    {
+      if (long_jump_p)
+	return "b%r1\t%2,%z3,1f; jump\t%l0,ra; 1:";
+
+      return "b%C1\t%2,%z3,%l0";
+    }
+}
+  [(set_attr "type" "branch")
+   (set_attr "mode" "none")
+   (set_attr "ext" "base,zibi")])
+
+(define_insn "*branch<mode>_relational_comparison"
+  [(set (pc)
+	(if_then_else
+	 (match_operator 1 "relational_comparison_operator"
 			 [(match_operand:X 2 "register_operand" "r")
 			  (match_operand:X 3 "reg_or_0_operand" "rJ")])
 	 (label_ref (match_operand 0 "" ""))
@@ -4841,7 +4890,8 @@
 
 (define_insn "riscv_clean_<mode>"
   [(unspec_volatile:X [(match_operand:X 0 "register_operand" "r")]
-    UNSPECV_CLEAN)]
+    UNSPECV_CLEAN)
+   (clobber (mem:BLK (scratch)))]
   "TARGET_ZICBOM"
   "cbo.clean\t%a0"
   [(set_attr "type" "store")]
@@ -4849,7 +4899,8 @@
 
 (define_insn "riscv_flush_<mode>"
   [(unspec_volatile:X [(match_operand:X 0 "register_operand" "r")]
-    UNSPECV_FLUSH)]
+    UNSPECV_FLUSH)
+   (clobber (mem:BLK (scratch)))]
   "TARGET_ZICBOM"
   "cbo.flush\t%a0"
   [(set_attr "type" "store")]
@@ -4857,15 +4908,18 @@
 
 (define_insn "riscv_inval_<mode>"
   [(unspec_volatile:X [(match_operand:X 0 "register_operand" "r")]
-    UNSPECV_INVAL)]
+    UNSPECV_INVAL)
+   (clobber (mem:BLK (scratch)))]
   "TARGET_ZICBOM"
   "cbo.inval\t%a0"
   [(set_attr "type" "store")]
 )
 
+;; The address can point anywhere in a cache block of unknown size.
 (define_insn "riscv_zero_<mode>"
   [(unspec_volatile:X [(match_operand:X 0 "register_operand" "r")]
-    UNSPECV_ZERO)]
+    UNSPECV_ZERO)
+   (clobber (mem:BLK (scratch)))]
   "TARGET_ZICBOZ"
   "cbo.zero\t%a0"
   [(set_attr "type" "store")]
@@ -5046,7 +5100,7 @@
        (ashift:X (match_operand:X 1 "register_operand")
 		  (const_int 1))
 		(ge:X (match_dup 1) (const_int 0))))]
-  "TARGET_ZBB"
+  "TARGET_ZBB || TARGET_ZBKB"
   [(set (match_dup 0)
        (rotatert:X (match_dup 1) (match_operand 2 "const_int_operand")))
    (set (match_dup 0)
@@ -5379,6 +5433,8 @@
 ;; that -x = ~x + 1 which is equivalent to (-1 - x) = ~x.  When shifting only
 ;; low bits of X matter (5 for SI, 6 for DI).  So 31/63 are equivalent to -1
 ;; for SI/DI shifts.
+;; Keep the mask in RTL, since later combinations can select instructions
+;; with a different count width.  Masked shift patterns omit it in assembly.
 ;;
 ;; Strangely, even for rv64, the shift computation is done in SI, presumably
 ;; something narrowed the arithmetic prior to gimple->rtl expansion.
@@ -5391,11 +5447,13 @@
 			       (match_operand:SI 3 "register_operand")) 0)))
     (clobber (match_operand:X 4 "register_operand"))]
   ""
-  [(set (match_dup 4) (not:X (match_dup 6)))
-   (set (match_dup 0) (any_shift_rotate:X (match_dup 1) (match_dup 5)))]
+  [(set (match_dup 4) (not:X (match_dup 5)))
+   (set (match_dup 0)
+	(any_shift_rotate:X
+	  (match_dup 1)
+	  (subreg:QI (and:X (match_dup 4) (match_dup 2)) 0)))]
  {
-   operands[5] = gen_lowpart (QImode, operands[4]);
-   operands[6] = gen_lowpart (word_mode, operands[3]);
+   operands[5] = gen_lowpart (word_mode, operands[3]);
  })
 
 ;; This is the same thing as the prior pattern, but for 32 bit shifts on rv64.
@@ -5410,11 +5468,12 @@
   "TARGET_64BIT"
   [(set (match_dup 3) (not:DI (match_dup 2)))
    (set (match_dup 0)
-	(sign_extend:DI (any_shift_rotate:SI (match_dup 1)
-					     (match_dup 4))))]
+	(sign_extend:DI
+	  (any_shift_rotate:SI
+	    (match_dup 1)
+	    (subreg:QI (and:DI (match_dup 3) (const_int 31)) 0))))]
  {
    operands[2] = gen_lowpart (DImode, operands[2]);
-   operands[4] = gen_lowpart (QImode, operands[3]);
  })
 
 ;; This is similar using a shift triplet to implement a logical AND when
@@ -5657,6 +5716,7 @@
 (include "vector.md")
 (include "vector-crypto.md")
 (include "vector-bfloat16.md")
+(include "vector-dot.md")
 (include "zicond.md")
 (include "mips-insn.md")
 (include "sfb.md")
@@ -5669,6 +5729,7 @@
 (include "generic.md")
 (include "xiangshan.md")
 (include "mips-p8700.md")
+(include "mips-i8500.md")
 (include "sifive-7.md")
 (include "sifive-p400.md")
 (include "sifive-p600.md")
@@ -5679,6 +5740,12 @@
 (include "andes-25-series.md")
 (include "andes-45-series.md")
 (include "spacemit-x60.md")
-(include "xt-c908.md")
+(include "xt-c9081.md")
 (include "arcv-rmx100.md")
 (include "arcv-rhx100.md")
+(include "gaisler-gr765.md")
+
+;; An ordinary return through RA can use a RAS prediction regardless
+;; of which instruction produced the return address.
+(define_bypass 0 "*" "*_branch,*_jump,*_int_call,*_jmp_insn"
+  "riscv_ras_return_bypass_p")

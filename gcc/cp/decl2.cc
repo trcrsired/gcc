@@ -2668,7 +2668,9 @@ maybe_make_one_only (tree decl)
   if (! flag_weak)
     return;
 
-  gcc_checking_assert (!consteval_only_p (decl));
+  /* Don't output reflection variables.  */
+  if (consteval_only_p (decl))
+    return;
 
   /* We can't set DECL_COMDAT on functions, or cp_finish_file will think
      we can get away with not emitting them if they aren't used.  We need
@@ -2826,7 +2828,9 @@ var_finalized_p (tree var)
 void
 mark_needed (tree decl)
 {
-  gcc_checking_assert (!consteval_only_p (decl));
+  /* Don't output reflection variables.  */
+  if (consteval_only_p (decl))
+    return;
 
   TREE_USED (decl) = 1;
   if (TREE_CODE (decl) == FUNCTION_DECL)
@@ -5349,9 +5353,12 @@ decl_constant_var_p (tree decl)
      a constant expression until we instantiate its initializer.  Even
      in the case of a constexpr variable, we can't treat it as a
      constant until its initializer is complete in case it's used in
-     its own initializer.  */
+     its own initializer.  Since DECL_INITIALIZED_BY_CONSTANT_EXPRESSION_P
+     is set before the initializer is processed (in cp_finish_decl), we
+     also check DECL_INITIAL.  */
   maybe_instantiate_decl (decl);
-  return DECL_INITIALIZED_BY_CONSTANT_EXPRESSION_P (decl);
+  return (DECL_INITIAL (decl)
+	  && DECL_INITIALIZED_BY_CONSTANT_EXPRESSION_P (decl));
 }
 
 /* Returns true if DECL could be a symbolic constant variable, depending on
@@ -6116,16 +6123,17 @@ c_parse_final_cleanups (void)
 	reconsider = true;
     }
 
-  if (flag_contracts)
-    {
-      emit_contract_wrapper_func (/*done*/true);
-      maybe_emit_violation_handler_wrappers ();
-    }
-
   /* All templates have been instantiated.  */
   at_eof = 2;
 
   void *module_cookie = finish_module_processing (parse_in);
+
+  if (flag_contracts)
+    {
+      /* Keep these out of the module to avoid duplicate definitions.  */
+      emit_contract_wrapper_func (/*done*/true);
+      maybe_emit_violation_handler_wrappers ();
+    }
 
   lower_var_init ();
 

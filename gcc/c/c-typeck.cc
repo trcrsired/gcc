@@ -362,9 +362,9 @@ qualify_type (tree type, tree like)
     }
 
   return c_build_qualified_type (type,
-				 TYPE_QUALS_NO_ADDR_SPACE (type)
-				 | TYPE_QUALS_NO_ADDR_SPACE_NO_ATOMIC (like)
-				 | ENCODE_QUAL_ADDR_SPACE (as_common));
+				 {TYPE_QUALS_NO_ADDR_SPACE (type)
+				  | TYPE_QUALS_NO_ADDR_SPACE_NO_ATOMIC (like),
+				  as_common});
 }
 
 
@@ -511,11 +511,11 @@ c_build_function_type (tree type, tree args, bool no)
 tree
 c_build_array_type (tree type, tree domain)
 {
-  int type_quals = TYPE_QUALS (type);
+  auto type_quals = TYPE_QUALS (type);
 
   /* Identify typeless storage as introduced in C2Y
      and supported also in earlier language modes.  */
-  bool typeless = (char_type_p (type) && !(type_quals & TYPE_QUAL_ATOMIC))
+  bool typeless = (char_type_p (type) && !(type_quals.has (TYPE_QUAL_ATOMIC)))
 		  || (AGGREGATE_TYPE_P (type) && TYPE_TYPELESS_STORAGE (type));
 
   tree ret = build_array_type (type, domain, typeless);
@@ -554,7 +554,7 @@ c_build_array_type_zero_size (tree type)
 }
 
 tree
-c_build_type_attribute_qual_variant (tree type, tree attrs, int quals)
+c_build_type_attribute_qual_variant (tree type, tree attrs, qualifier_set quals)
 {
   tree ret = build_type_attribute_qual_variant (type, attrs, quals);
   return c_set_type_bits (ret, type);
@@ -675,7 +675,9 @@ c_type_canonical (tree type)
 	  tree new_node = make_node (TREE_CODE (m));
 	  TYPE_NAME (new_node) = TYPE_NAME (m);
 	  SET_TYPE_STRUCTURAL_EQUALITY (new_node);
-	  new_node = qualify_type (new_node, m);
+	  new_node = c_build_qualified_type
+		       (new_node, {TYPE_QUALS_NO_ADDR_SPACE_NO_ATOMIC (m),
+				   TYPE_ADDR_SPACE (m)});
 	  TREE_TYPE (f) = c_reconstruct_complex_type (TREE_TYPE (x),
 						      new_node);
 	}
@@ -920,7 +922,7 @@ composite_type_internal (tree t1, tree t2, tree cond,
 	   up TYPE_MAIN_VARIANT correctly, we need to form the
 	   composite of the unqualified types and add the qualifiers
 	   back at the end.  */
-	int quals = TYPE_QUALS (strip_array_types (elt));
+	auto quals = TYPE_QUALS (strip_array_types (elt));
 	tree unqual_elt = c_build_qualified_type (elt, TYPE_UNQUALIFIED);
 
 	if ((!d1 || d1_zero) && (!d2 || d2_zero) && (d1 || d2))
@@ -1136,9 +1138,9 @@ static tree
 common_pointer_type (tree t1, tree t2, tree cond)
 {
   tree attributes;
-  unsigned target_quals;
+  qualifier_set target_quals;
   addr_space_t as1, as2, as_common;
-  int quals1, quals2;
+  cv_qualifier quals1, quals2;
 
   /* Save time if the two types are the same.  */
 
@@ -1183,16 +1185,36 @@ common_pointer_type (tree t1, tree t2, tree cond)
   if (!addr_space_superset (as1, as2, &as_common))
     gcc_unreachable ();
 
-  target_quals |= ENCODE_QUAL_ADDR_SPACE (as_common);
+  target_quals.set_as (as_common);
 
   t1 = c_build_pointer_type (c_build_qualified_type (target, target_quals));
   return c_build_type_attribute_variant (t1, attributes);
 }
 
+/* Return TYPE, with the no_implicit_truncation attribute added if
+   NO_IMPLICIT_TRUNCATION.  */
+
+static tree
+c_maybe_no_implicit_truncation (tree type, bool no_implicit_truncation)
+{
+  if (no_implicit_truncation
+      && !lookup_attribute ("no_implicit_truncation", TYPE_ATTRIBUTES (type)))
+    {
+      tree attrs = tree_cons (get_identifier ("no_implicit_truncation"),
+			      NULL_TREE,
+			      TYPE_ATTRIBUTES (type));
+      return c_build_type_attribute_variant (type, attrs);
+    }
+  else
+    return type;
+}
+
 /* Return the common type for two arithmetic types under the usual
    arithmetic conversions.  The default conversions have already been
    applied, and enumerated types converted to their compatible integer
-   types.  The resulting type is unqualified and has no attributes.
+   types.  The resulting type is unqualified and has no attributes,
+   except for no_implicit_truncation if both types are integer types and at
+   least one has that attribute.
 
    This is the type for the result of most arithmetic operations
    if the operands have the given two types.  */
@@ -1202,6 +1224,12 @@ c_common_type (tree t1, tree t2)
 {
   enum tree_code code1;
   enum tree_code code2;
+  bool no_implicit_truncation
+    = (INTEGRAL_TYPE_P (t1)
+       && INTEGRAL_TYPE_P (t2)
+       && (lookup_attribute ("no_implicit_truncation", TYPE_ATTRIBUTES (t1))
+	   || lookup_attribute ("no_implicit_truncation",
+				TYPE_ATTRIBUTES (t2))));
 
   /* If one type is nonsense, use the other.  */
   if (t1 == error_mark_node)
@@ -1229,7 +1257,8 @@ c_common_type (tree t1, tree t2)
 
   /* Save time if the two types are the same.  */
 
-  if (t1 == t2) return t1;
+  if (t1 == t2)
+    return c_maybe_no_implicit_truncation (t1, no_implicit_truncation);
 
   code1 = TREE_CODE (t1);
   code2 = TREE_CODE (t2);
@@ -1416,9 +1445,9 @@ c_common_type (tree t1, tree t2)
   /* Both real or both integers; use the one with greater precision.  */
 
   if (TYPE_PRECISION (t1) > TYPE_PRECISION (t2))
-    return t1;
+    return c_maybe_no_implicit_truncation (t1, no_implicit_truncation);
   else if (TYPE_PRECISION (t2) > TYPE_PRECISION (t1))
-    return t2;
+    return c_maybe_no_implicit_truncation (t2, no_implicit_truncation);
 
   /* Same precision.  Prefer long longs to longs to ints when the
      same precision, following the C99 rules on integer type rank
@@ -1426,20 +1455,24 @@ c_common_type (tree t1, tree t2)
 
   if (TYPE_MAIN_VARIANT (t1) == long_long_unsigned_type_node
       || TYPE_MAIN_VARIANT (t2) == long_long_unsigned_type_node)
-    return long_long_unsigned_type_node;
+    return c_maybe_no_implicit_truncation (long_long_unsigned_type_node,
+					   no_implicit_truncation);
 
   if (TYPE_MAIN_VARIANT (t1) == long_long_integer_type_node
       || TYPE_MAIN_VARIANT (t2) == long_long_integer_type_node)
     {
       if (TYPE_UNSIGNED (t1) || TYPE_UNSIGNED (t2))
-	return long_long_unsigned_type_node;
+	return c_maybe_no_implicit_truncation (long_long_unsigned_type_node,
+					       no_implicit_truncation);
       else
-	return long_long_integer_type_node;
+	return c_maybe_no_implicit_truncation (long_long_integer_type_node,
+					       no_implicit_truncation);
     }
 
   if (TYPE_MAIN_VARIANT (t1) == long_unsigned_type_node
       || TYPE_MAIN_VARIANT (t2) == long_unsigned_type_node)
-    return long_unsigned_type_node;
+    return c_maybe_no_implicit_truncation (long_unsigned_type_node,
+					   no_implicit_truncation);
 
   if (TYPE_MAIN_VARIANT (t1) == long_integer_type_node
       || TYPE_MAIN_VARIANT (t2) == long_integer_type_node)
@@ -1447,9 +1480,11 @@ c_common_type (tree t1, tree t2)
       /* But preserve unsignedness from the other type,
 	 since long cannot hold all the values of an unsigned int.  */
       if (TYPE_UNSIGNED (t1) || TYPE_UNSIGNED (t2))
-	return long_unsigned_type_node;
+	return c_maybe_no_implicit_truncation (long_unsigned_type_node,
+					       no_implicit_truncation);
       else
-	return long_integer_type_node;
+	return c_maybe_no_implicit_truncation (long_integer_type_node,
+					       no_implicit_truncation);
     }
 
   /* For floating types of the same TYPE_PRECISION (which we here
@@ -1491,22 +1526,26 @@ c_common_type (tree t1, tree t2)
     {
       /* Prefer any other integral types over bit-precise integer types.  */
       if (TYPE_UNSIGNED (t1) == TYPE_UNSIGNED (t2))
-	return code1 == BITINT_TYPE ? t2 : t1;
+	return c_maybe_no_implicit_truncation (code1 == BITINT_TYPE ? t2 : t1,
+					       no_implicit_truncation);
       /* If BITINT_TYPE is unsigned and the other type is signed
 	 non-BITINT_TYPE with the same precision, the latter has higher rank.
 	 In that case:
 	 Otherwise, both operands are converted to the unsigned integer type
 	 corresponding to the type of the operand with signed integer type.  */
       if (TYPE_UNSIGNED (code1 == BITINT_TYPE ? t1 : t2))
-	return c_common_unsigned_type (code1 == BITINT_TYPE ? t2 : t1);
+	{
+	  tree ret = c_common_unsigned_type (code1 == BITINT_TYPE ? t2 : t1);
+	  return c_maybe_no_implicit_truncation (ret, no_implicit_truncation);
+	}
     }
 
   /* Otherwise prefer the unsigned one.  */
 
   if (TYPE_UNSIGNED (t1))
-    return t1;
+    return c_maybe_no_implicit_truncation (t1, no_implicit_truncation);
   else
-    return t2;
+    return c_maybe_no_implicit_truncation (t2, no_implicit_truncation);
 }
 
 /* Wrapper around c_common_type that is used by c-common.cc and other
@@ -2155,10 +2194,12 @@ function_types_compatible_p (const_tree f1, const_tree f2,
     pedwarn (input_location, 0, "function return types not compatible due to %<volatile%>");
   if (TYPE_VOLATILE (ret1))
     ret1 = build_qualified_type (TYPE_MAIN_VARIANT (ret1),
-				 TYPE_QUALS (ret1) & ~TYPE_QUAL_VOLATILE);
+				 TYPE_QUALS (ret1)
+				 .without (TYPE_QUAL_VOLATILE));
   if (TYPE_VOLATILE (ret2))
     ret2 = build_qualified_type (TYPE_MAIN_VARIANT (ret2),
-				 TYPE_QUALS (ret2) & ~TYPE_QUAL_VOLATILE);
+				 TYPE_QUALS (ret2)
+				 .without (TYPE_QUAL_VOLATILE));
 
   bool ignore_pargs = data->ignore_promoting_args;
   data->ignore_promoting_args = false;
@@ -2389,10 +2430,10 @@ function_to_pointer_conversion (location_t loc, tree exp)
 
   tree exp2 = build_unary_op (loc, ADDR_EXPR, exp, false);
 
-  /* If the function is defined and known to not require a non-local
+  /* If the function is known to not require a non-local
      context, make sure no trampoline is generated.  */
   if (TREE_CODE (exp) == FUNCTION_DECL
-      && DECL_INITIAL (exp) && !C_FUNC_NONLOCAL_CONTEXT (exp))
+      && !DECL_STATIC_CHAIN (exp))
    TREE_NO_TRAMPOLINE (exp2) = 1;
 
   return exp2;
@@ -2490,6 +2531,14 @@ mark_exp_read (tree exp)
 	mark_exp_read (TREE_OPERAND (exp, 1));
       if (TREE_OPERAND (exp, 2))
 	mark_exp_read (TREE_OPERAND (exp, 2));
+      break;
+    case CALL_EXPR:
+      if (is_access_with_size_p (exp))
+	mark_exp_read (get_ref_from_access_with_size (exp));
+      break;
+    case INDIRECT_REF:
+      if (is_access_with_size_p (TREE_OPERAND (exp, 0)))
+	mark_exp_read (TREE_OPERAND (exp, 0));
       break;
     default:
       break;
@@ -3434,7 +3483,7 @@ build_component_ref (location_t loc, tree datum, tree component,
       do
 	{
 	  tree subdatum = TREE_VALUE (field);
-	  int quals;
+	  qualifier_set quals;
 	  tree subtype;
 	  bool use_datum_quals;
 
@@ -3450,7 +3499,17 @@ build_component_ref (location_t loc, tree datum, tree component,
 
 	  quals = TYPE_QUALS (strip_array_types (TREE_TYPE (subdatum)));
 	  if (use_datum_quals)
-	    quals |= TYPE_QUALS (TREE_TYPE (datum));
+	    {
+	      /* SUBDATUM refers to a field, which lack their own address
+		 space.  */
+	      gcc_assert (ADDR_SPACE_GENERIC_P (quals.addr_space ()));
+	      addr_space_t datum_as;
+	      cv_qualifier datum_cv;
+	      std::tie (datum_cv, datum_as)
+		= TYPE_QUALS (TREE_TYPE (datum)).split ();
+	      quals |= datum_cv;
+	      quals.set_as (datum_as);
+	    }
 	  subtype = c_build_qualified_type (TREE_TYPE (subdatum), quals);
 
 	  ref = build3 (COMPONENT_REF, subtype, datum, subdatum,
@@ -3829,8 +3888,12 @@ mark_decl_used (tree ref, bool address)
     DECL_NONLOCAL (ref) = 1;
 
   /* Nothing to do anymore.  */
-  if (!nonloc_p || C_FUNC_NONLOCAL_CONTEXT (current_function_decl))
+  if (!nonloc_p)
     return;
+
+  /* Even when this function is already marked as requiring a non-local
+     context we need to do the check because we may need to mark more
+     parents.  */
 
   /* Filter out the cases where referencing a non-local variable does not
      require a non-local context passed via the static chain.  */
@@ -3839,7 +3902,7 @@ mark_decl_used (tree ref, bool address)
       {
       case FUNCTION_DECL:
 	/* Use of another local function that requires no context is ok.  */
-	if (!C_FUNC_NONLOCAL_CONTEXT (ref) && DECL_INITIAL (ref))
+	if (!DECL_STATIC_CHAIN (ref) || ref == current_function_decl)
 	  return;
 	break;
       case VAR_DECL:
@@ -6322,8 +6385,7 @@ build_unary_op (location_t location, enum tree_code code, tree xarg,
 	  && (TREE_READONLY (arg) || TREE_THIS_VOLATILE (arg))
 	  && TREE_CODE (argtype) == FUNCTION_TYPE)
 	{
-	  int orig_quals = TYPE_QUALS (strip_array_types (argtype));
-	  int quals = orig_quals;
+	  auto quals = TYPE_QUALS (strip_array_types (argtype));
 
 	  if (TREE_READONLY (arg))
 	    quals |= TYPE_QUAL_CONST;
@@ -6946,7 +7008,7 @@ build_conditional_expr (location_t colon_loc, tree ifexp, bool ifexp_bcp,
 	   }
 	  tree t2_stripped = strip_array_types (t2);
 	  if ((TREE_CODE (t2) == ARRAY_TYPE)
-	      && (TYPE_QUALS (t2_stripped) & ~TYPE_QUALS (t1)))
+	      && !TYPE_QUALS (t1).superset_of (TYPE_QUALS (t2_stripped)))
 	    {
 	      if (!flag_isoc23)
 		warning_at (colon_loc, OPT_Wdiscarded_array_qualifiers,
@@ -6971,7 +7033,7 @@ build_conditional_expr (location_t colon_loc, tree ifexp, bool ifexp_bcp,
 	result_type = objc_common_type (type1, type2);
       else
 	{
-	  int qual = ENCODE_QUAL_ADDR_SPACE (as_common);
+	  qualifier_set qual {TYPE_UNQUALIFIED, as_common};
 	  enum diagnostics::kind kind = diagnostics::kind::permerror;
 	  if (!flag_isoc99)
 	    /* This downgrade to a warning ensures that -std=gnu89
@@ -7366,7 +7428,7 @@ handle_warn_cast_qual (location_t loc, tree type, tree otype)
     {
       in_type = TREE_TYPE (in_type);
       in_otype = TREE_TYPE (in_otype);
-      if ((TYPE_QUALS (in_type) &~ TYPE_QUALS (in_otype)) != 0
+      if (!TYPE_QUALS (in_otype).superset_of (TYPE_QUALS (in_type))
 	  && !is_const)
 	{
 	  warning_at (loc, OPT_Wcast_qual,
@@ -8761,14 +8823,14 @@ convert_for_assignment (location_t location, location_t expr_loc, tree type,
 		  || (VOID_TYPE_P (ttr) && !TYPE_ATOMIC (ttr))
 		  || comp_target_types (location, memb_type, rhstype))
 		{
-		  int lquals = TYPE_QUALS (ttl) & ~TYPE_QUAL_ATOMIC;
-		  int rquals = TYPE_QUALS (ttr) & ~TYPE_QUAL_ATOMIC;
+		  auto lquals = TYPE_QUALS (ttl).without (TYPE_QUAL_ATOMIC);
+		  auto rquals = TYPE_QUALS (ttr).without (TYPE_QUAL_ATOMIC);
 		  /* If this type won't generate any warnings, use it.  */
 		  if (lquals == rquals
 		      || ((TREE_CODE (ttr) == FUNCTION_TYPE
 			   && TREE_CODE (ttl) == FUNCTION_TYPE)
-			  ? ((lquals | rquals) == rquals)
-			  : ((lquals | rquals) == lquals)))
+			  ? (rquals.superset_of (lquals))
+			  : (lquals.superset_of (rquals))))
 		    break;
 
 		  /* Keep looking for a better type, but remember this one.  */
@@ -8819,7 +8881,8 @@ convert_for_assignment (location_t location, location_t expr_loc, tree type,
 					       "unqualified"),
 					    G_("return makes %q#v qualified function "
 					       "pointer from unqualified"),
-					    TYPE_QUALS (ttl) & ~TYPE_QUALS (ttr));
+					    TYPE_QUALS_NO_ADDR_SPACE (ttl)
+					    & ~TYPE_QUALS_NO_ADDR_SPACE (ttr));
 		}
 	      else if (TYPE_QUALS_NO_ADDR_SPACE (ttr)
 		       & ~TYPE_QUALS_NO_ADDR_SPACE (ttl))
@@ -8833,7 +8896,8 @@ convert_for_assignment (location_t location, location_t expr_loc, tree type,
 					   "from pointer target type"),
 				        G_("return discards %qv qualifier from "
 					   "pointer target type"),
-				        TYPE_QUALS (ttr) & ~TYPE_QUALS (ttl));
+					TYPE_QUALS_NO_ADDR_SPACE (ttr)
+					& ~TYPE_QUALS_NO_ADDR_SPACE (ttl));
 
 	      memb = marginal_memb;
 	    }
@@ -9096,7 +9160,8 @@ convert_for_assignment (location_t location, location_t expr_loc, tree type,
 					   "from pointer target type"),
 					G_("return discards %qv qualifier from "
 					   "pointer target type"),
-					TYPE_QUALS (ttr) & ~TYPE_QUALS (ttl));
+					TYPE_QUALS_NO_ADDR_SPACE (ttr)
+					& ~TYPE_QUALS_NO_ADDR_SPACE (ttl));
             }
           else if (pedantic
 	      && ((VOID_TYPE_P (ttl) && TREE_CODE (ttr) == FUNCTION_TYPE)
@@ -9139,7 +9204,8 @@ convert_for_assignment (location_t location, location_t expr_loc, tree type,
 					   "from pointer target type"),
 					G_("return discards %qv qualifier from "
 					   "pointer target type"),
-					TYPE_QUALS (ttr) & ~TYPE_QUALS (ttl));
+					TYPE_QUALS_NO_ADDR_SPACE (ttr)
+					& ~TYPE_QUALS_NO_ADDR_SPACE (ttl));
 	      else if (warn_quals_ped)
 		pedwarn_c11 (location, OPT_Wc11_c23_compat,
 			     "array with qualifier on the element is not qualified before C23");
@@ -9207,7 +9273,8 @@ convert_for_assignment (location_t location, location_t expr_loc, tree type,
 					   "function pointer from unqualified"),
 				        G_("return makes %q#v qualified function "
 					   "pointer from unqualified"),
-				        TYPE_QUALS (ttl) & ~TYPE_QUALS (ttr));
+					TYPE_QUALS_NO_ADDR_SPACE (ttl)
+					& ~TYPE_QUALS_NO_ADDR_SPACE (ttr));
 	    }
 	}
       /* Avoid warning about the volatile ObjC EH puts on decls.  */
@@ -14999,7 +15066,7 @@ build_binary_op (location_t location, enum tree_code code,
 
 	  if (result_type == NULL_TREE)
 	    {
-	      int qual = ENCODE_QUAL_ADDR_SPACE (as_common);
+	      qualifier_set qual {TYPE_UNQUALIFIED, as_common};
 	      result_type = c_build_pointer_type
 			      (c_build_qualified_type (void_type_node, qual));
 	    }
@@ -15133,7 +15200,7 @@ build_binary_op (location_t location, enum tree_code code,
 	    }
 	  else
 	    {
-	      int qual = ENCODE_QUAL_ADDR_SPACE (as_common);
+	      qualifier_set qual {TYPE_UNQUALIFIED, as_common};
 	      result_type = c_build_pointer_type
 			      (c_build_qualified_type (void_type_node, qual));
               pedwarn (location, OPT_Wcompare_distinct_pointer_types,
@@ -15382,6 +15449,28 @@ build_binary_op (location_t location, enum tree_code code,
 
       if (short_compare)
 	{
+	  /* These conversions do not go through
+	     warnings_for_convert_and_check, so warn here for widening
+	     conversions to types with no_implicit_truncation attribute.  */
+	  if (INTEGRAL_TYPE_P (TREE_TYPE (op0))
+	      && INTEGRAL_TYPE_P (TREE_TYPE (op1))
+	      && (TYPE_PRECISION (TREE_TYPE (op0))
+		  != TYPE_PRECISION (TREE_TYPE (op1))))
+	    {
+	      tree t0 = op0, t1 = op1;
+	      if (TYPE_PRECISION (TREE_TYPE (op0))
+		  < TYPE_PRECISION (TREE_TYPE (op1)))
+		{
+		  t0 = op1;
+		  t1 = op0;
+		}
+	      if (TREE_CODE (t1) != INTEGER_CST
+		  && lookup_attribute ("no_implicit_truncation",
+				       TYPE_ATTRIBUTES (TREE_TYPE (t0))))
+		warning_at (location, OPT_Wconversion_attribute,
+			    "conversion to %qT from narrower integer type",
+			    TREE_TYPE (t0));
+	    }
 	  /* Don't write &op0, etc., because that would prevent op0
 	     from being kept in a register.
 	     Instead, make copies of the our local variables and
@@ -15476,10 +15565,15 @@ build_binary_op (location_t location, enum tree_code code,
 
   if (!converted)
     {
+      int save_warn_conversion_attribute = warn_conversion_attribute;
+      if ((common || shorten == -1) && !short_compare)
+	warn_conversion_attribute = 0;
       op0 = ep_convert_and_check (location, result_type, op0,
 				  semantic_result_type);
       op1 = ep_convert_and_check (location, result_type, op1,
 				  semantic_result_type);
+      if ((common || shorten == -1) && !short_compare)
+	warn_conversion_attribute = save_warn_conversion_attribute;
 
       /* This can happen if one operand has a vector type, and the other
 	 has a different type.  */
@@ -17692,7 +17786,7 @@ c_finish_omp_clauses (tree clauses, enum c_omp_region_type ort)
 	  if (OMP_CLAUSE_ITERATORS (c)
 	      && c_omp_finish_iterators (OMP_CLAUSE_ITERATORS (c)))
 	    {
-	      t = error_mark_node;
+	      remove = true;
 	      break;
 	    }
 	  /* FALLTHRU */
@@ -18739,8 +18833,8 @@ c_finish_transaction (location_t loc, tree block, int flags)
    type was derived).  */
 
 tree
-c_build_qualified_type (tree type, int type_quals, tree orig_qual_type,
-			size_t orig_qual_indirect)
+c_build_qualified_type (tree type, qualifier_set type_quals,
+			tree orig_qual_type, size_t orig_qual_indirect)
 {
   if (type == error_mark_node)
     return type;
@@ -18801,12 +18895,12 @@ c_build_qualified_type (tree type, int type_quals, tree orig_qual_type,
   /* A restrict-qualified pointer type must be a pointer to object or
      incomplete type.  Note that the use of POINTER_TYPE_P also allows
      REFERENCE_TYPEs, which is appropriate for C++.  */
-  if ((type_quals & TYPE_QUAL_RESTRICT)
+  if ((type_quals.has (TYPE_QUAL_RESTRICT))
       && (!POINTER_TYPE_P (type)
 	  || !C_TYPE_OBJECT_OR_INCOMPLETE_P (TREE_TYPE (type))))
     {
       error ("invalid use of %<restrict%>");
-      type_quals &= ~TYPE_QUAL_RESTRICT;
+      type_quals.remove (TYPE_QUAL_RESTRICT);
     }
 
   tree var_type = (orig_qual_type && orig_qual_indirect == 0

@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -3551,6 +3551,22 @@ package body Sem_Res is
 
          if Nkind (Original_Node (N)) in N_Op then
             Mark_Use_Clauses (Original_Node (N));
+         end if;
+
+         --  Ada 2005 (AI95-0230): Apply an (implicit) conversion to an
+         --  expression of an anonymous access-to-subprogram type that occurs
+         --  in the context of a named access-to-subprogram type. This ensures
+         --  proper legality checking in terms of allowed conversions.
+
+         if Ada_Version >= Ada_2005
+           and then Ekind (Ctx_Type) in E_Access_Subprogram_Type
+                                      | E_Access_Protected_Subprogram_Type
+           and then
+             Ekind (Etype (N)) in E_Anonymous_Access_Subprogram_Type
+                                | E_Anonymous_Access_Protected_Subprogram_Type
+         then
+            Rewrite (N, Convert_To (Ctx_Type, Relocate_Node (N)));
+            Analyze_And_Resolve (N, Ctx_Type);
          end if;
 
          --  Ada 2012 (AI05-0149): Apply an (implicit) conversion to an
@@ -10294,9 +10310,9 @@ package body Sem_Res is
       then
          T := Etype (R);
 
-      --  If the left operand is of a universal numeric type and the right
+      --  If the left operand is of type universal_integer and the right
       --  operand is not, we do not resolve the operands to the tested type
-      --  but to the universal type instead. If not conforming to the letter,
+      --  but to universal_integer instead. If not conforming to the letter,
       --  it's conforming to the spirit of the specification of membership
       --  tests, which are typically used to guard a specific operation and
       --  ought not to fail a check in doing so. Without this, in the case of
@@ -10315,16 +10331,17 @@ package body Sem_Res is
       --  does not cover all the values of all the supported integer types,
       --  for example the large values of Long_Long_Long_Unsigned.
 
+      --  This is not done for universal_real, whose conversion to the tested
+      --  type may round the value (RM 4.9(38)). The above issue cannot occur
+      --  for real types in practice: floating-point base types are wide, and
+      --  universal_real values are almost always static.
+
       elsif not Is_Overloaded (L)
-        and then Is_Universal_Numeric_Type (Etype (L))
-        and then (Is_Overloaded (R)
-                   or else
-                     (not Is_Universal_Numeric_Type (Etype (R))
-                       and then not Is_Generic_Type (Etype (R))
-                       and then
-                         (not Is_Integer_Type (Etype (R))
-                           or else
-                          RM_Size (Etype (R)) < RM_Size (Universal_Integer))))
+        and then Etype (L) = Universal_Integer
+        and then not Is_Overloaded (R)
+        and then Is_Integer_Type (Etype (R))
+        and then not Is_Generic_Type (Etype (R))
+        and then RM_Size (Etype (R)) < RM_Size (Universal_Integer)
       then
          T := Etype (L);
 
@@ -14414,24 +14431,24 @@ package body Sem_Res is
         --  branch in the case of a remote access to subprogram type, which
         --  is internally represented as an E_Record_Type.
 
-        and then Is_Access_Type (Opnd_Type)
+        and then Is_Access_Subprogram_Type (Opnd_Type)
       then
-         if Ekind (Base_Type (Opnd_Type)) = E_Anonymous_Access_Subprogram_Type
+         if Ekind (Opnd_Type) in E_Anonymous_Access_Subprogram_Type
+                               | E_Anonymous_Access_Protected_Subprogram_Type
            and then Is_Entity_Name (Operand)
            and then Ekind (Entity (Operand)) = E_In_Parameter
-           and then
-             (Nkind (Parent (N)) /= N_Assignment_Statement
-               or else not Is_Entity_Name (Name (Parent (N)))
-               or else not Is_Return_Object (Entity (Name (Parent (N)))))
+           and then not
+             (Nkind (Parent (N)) = N_Assignment_Statement
+               and then Is_Entity_Name (Name (Parent (N)))
+               and then Is_Return_Object (Entity (Name (Parent (N)))))
          then
             Report_Error_N
               ("illegal attempt to store anonymous access to subprogram",
                Operand, Report_Errs);
             Report_Error_N
               ("\value has deeper accessibility than any master "
-               & "(RM 3.10.2 (13))",
+               & "(RM 3.10.2(13.1))",
                Operand, Report_Errs);
-
             Error_Msg_NE
              ("\use named access type for& instead of access parameter",
                Operand, Entity (Operand));

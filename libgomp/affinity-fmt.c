@@ -55,9 +55,9 @@ gomp_set_affinity_format (const char *format, size_t len)
     {
       char *p;
       if (gomp_affinity_format_len)
-	p = gomp_realloc (gomp_affinity_format_var, len + 1);
+	p = (char *) gomp_realloc (gomp_affinity_format_var, len + 1);
       else
-	p = gomp_malloc (len + 1);
+	p = (char *) gomp_malloc (len + 1);
       memcpy (p, format, len);
       gomp_affinity_format_var = p;
       gomp_affinity_format_len = len + 1;
@@ -169,7 +169,7 @@ gomp_display_int (char *buffer, size_t size, size_t *ret,
 
 static void
 gomp_display_string_len (char *buffer, size_t size, size_t *ret,
-			 bool right, size_t sz, char *str, size_t len)
+			 bool right, size_t sz, const char *str, size_t len)
 {
   if (sz == (size_t) -1 || len >= sz)
     {
@@ -217,9 +217,9 @@ gomp_display_hostname (char *buffer, size_t size, size_t *ret,
 	  break;
 	len = len * 2;
 	if (len == 512)
-	  b = gomp_malloc (len);
+	  b = (char *) gomp_malloc (len);
 	else
-	  b = gomp_realloc (b, len);
+	  b = (char *) gomp_realloc (b, len);
       }
     while (1);
     if (b != buf)
@@ -314,8 +314,7 @@ gomp_display_affinity (char *buffer, size_t size,
       c = *p;
       if (c == '{')
 	{
-	  int i;
-	  for (i = 0;
+	  for (size_t i = 0;
 	       i < sizeof (affinity_types) / sizeof (affinity_types[0]); ++i)
 	    if (strncmp (p + 1, affinity_types[i].long_str,
 			 affinity_types[i].long_len) == 0
@@ -354,7 +353,7 @@ gomp_display_affinity (char *buffer, size_t size,
 	  val = ts->team ? ts->team->nthreads : 1;
 	  goto do_int;
 	case 'a':
-	  val = ts->team ? ts->team->prev_ts.team_id : -1;
+	  val = ts->team ? (int) ts->team->prev_ts.team_id : -1;
 	  goto do_int;
 	case 'H':
 	  gomp_display_hostname (buffer, size, &ret, right, sz);
@@ -468,7 +467,7 @@ omp_display_affinity (const char *format)
       gomp_print_string (buf, ret + 1);
       return;
     }
-  b = gomp_malloc (ret + 1);
+  b = (char *) gomp_malloc (ret + 1);
   ialias_call (omp_capture_affinity) (b, ret + 1, format);
   b[ret] = '\n';
   gomp_print_string (b, ret + 1);
@@ -489,7 +488,7 @@ gomp_display_affinity_thread (gomp_thread_handle handle,
       gomp_print_string (buf, ret + 1);
       return;
     }
-  b = gomp_malloc (ret + 1);
+  b = (char *) gomp_malloc (ret + 1);
   gomp_display_affinity (b, ret + 1, gomp_affinity_format_var,
   			 handle, ts, place);
   b[ret] = '\n';

@@ -1,8 +1,7 @@
 // -*- C++ -*-
-// { dg-options "-ltbb" }
 // { dg-do run { target c++17 } }
 // { dg-timeout-factor 3 }
-// { dg-require-effective-target tbb_backend }
+// { dg-add-options pstl }
 // { dg-xfail-run-if "see PR 90276" { debug_mode } }
 
 //===-- partial_sort.pass.cpp ---------------------------------------------===//
@@ -92,7 +91,7 @@ struct test_brick_partial_sort
             if (m1 - first > 1)
             {
 #ifdef _DEBUG
-#    if defined(_PSTL_PAR_BACKEND_TBB)
+#    if defined(_ONEDPL_PAR_BACKEND_TBB)
                 auto p = tbb::this_task_arena::max_concurrency();
 #    else
                 auto p = 1;

@@ -635,6 +635,21 @@ set_component_ssa_name (tree ssa_name, bool imag_p, tree value)
   return list;
 }
 
+/* Return an inner type of TYPE qualified with TYPE's address space suitable
+   for use in component accesses.  */
+
+static tree
+inner_type_for_access (tree type)
+{
+  gcc_checking_assert (TREE_CODE (type) == COMPLEX_TYPE);
+  tree inner_type = TREE_TYPE (type);
+  addr_space_t as = TYPE_ADDR_SPACE (type);
+  if (TYPE_ADDR_SPACE (inner_type) != as)
+    inner_type = build_qualified_type (inner_type,
+				       TYPE_QUALS (inner_type).with_as (as));
+  return inner_type;
+}
+
 /* Extract the real or imaginary part of a complex variable or constant.
    Make sure that it's a proper gimple_val and gimplify it if not.
    Emit any new code before gsi.  */
@@ -653,7 +668,7 @@ extract_component (gimple_stmt_iterator *gsi, tree t, bool imagpart_p,
 
     case BIT_FIELD_REF:
       {
-	tree inner_type = TREE_TYPE (TREE_TYPE (t));
+	tree inner_type = inner_type_for_access (TREE_TYPE (t));
 	t = unshare_expr (t);
 	TREE_TYPE (t) = inner_type;
 	TREE_OPERAND (t, 1) = TYPE_SIZE (inner_type);
@@ -692,7 +707,7 @@ extract_component (gimple_stmt_iterator *gsi, tree t, bool imagpart_p,
 
 	  tree new_lhs = make_ssa_name (TREE_TYPE (TREE_TYPE (t)));
 	  t = build1 ((imagpart_p ? IMAGPART_EXPR : REALPART_EXPR),
-		      TREE_TYPE (TREE_TYPE (t)), new_cplx);
+		      inner_type_for_access (TREE_TYPE (t)), new_cplx);
 	  gimple *new_ri = gimple_build_assign (new_lhs, t);
 	  gsi_insert_before (gsi, new_ri, GSI_SAME_STMT);
 	  t = new_lhs;
@@ -706,7 +721,7 @@ extract_component (gimple_stmt_iterator *gsi, tree t, bool imagpart_p,
     case ARRAY_REF:
     case MEM_REF:
       {
-	tree inner_type = TREE_TYPE (TREE_TYPE (t));
+	tree inner_type = inner_type_for_access (TREE_TYPE (t));
 
 	t = fold_build1 ((imagpart_p ? IMAGPART_EXPR : REALPART_EXPR),
 			 inner_type, unshare_expr (t));
@@ -880,15 +895,15 @@ update_phi_components (basic_block bb)
 static void
 expand_complex_move (gimple_stmt_iterator *gsi, tree type)
 {
-  tree inner_type = TREE_TYPE (type);
+  tree inner_type = inner_type_for_access (type);
   tree r, i, lhs, rhs;
   gimple *stmt = gsi_stmt (*gsi);
 
-  if (is_gimple_assign (stmt))
+  if (gassign *a_stmt = dyn_cast<gassign *> (stmt))
     {
-      lhs = gimple_assign_lhs (stmt);
-      if (gimple_num_ops (stmt) == 2)
-	rhs = gimple_assign_rhs1 (stmt);
+      lhs = gimple_assign_lhs (a_stmt);
+      if (gimple_num_ops (a_stmt) == 2)
+	rhs = gimple_assign_rhs1 (a_stmt);
       else
 	rhs = NULL_TREE;
     }
@@ -1776,6 +1791,8 @@ gimple_expand_builtin_cabs (gimple_stmt_iterator *gsi, gimple *old_stmt)
       || real_zerop (real_part))
     {
       tree other = real_zerop (imag_part) ? real_part : imag_part;
+      if (tree_expr_maybe_signaling_nan_p (other))
+	return;
       sum = gimple_build (&stmts, loc, ABS_EXPR, type, other);
       gsi_insert_seq_before (gsi, stmts, GSI_SAME_STMT);
       new_stmt = gimple_build_assign (lhs, sum);
@@ -1891,16 +1908,17 @@ expand_complex_operations_1 (gimple_stmt_iterator *gsi)
 	if (gimple_code (stmt) == GIMPLE_COND)
 	  return;
 
+	auto assign = dyn_cast<gassign *> (stmt);
 	if (TREE_CODE (type) == COMPLEX_TYPE)
 	  expand_complex_move (gsi, type);
-	else if (is_gimple_assign (stmt)
-		 && (gimple_assign_rhs_code (stmt) == REALPART_EXPR
-		     || gimple_assign_rhs_code (stmt) == IMAGPART_EXPR)
+	else if (assign
+		 && (gimple_assign_rhs_code (assign) == REALPART_EXPR
+		     || gimple_assign_rhs_code (assign) == IMAGPART_EXPR)
 		 && TREE_CODE (lhs) == SSA_NAME)
 	  {
-	    rhs = gimple_assign_rhs1 (stmt);
+	    rhs = gimple_assign_rhs1 (assign);
 	    rhs = extract_component (gsi, TREE_OPERAND (rhs, 0),
-		                     gimple_assign_rhs_code (stmt)
+				     gimple_assign_rhs_code (assign)
 				       == IMAGPART_EXPR,
 				     false);
 	    gimple_assign_set_rhs_from_tree (gsi, rhs);
@@ -1913,10 +1931,10 @@ expand_complex_operations_1 (gimple_stmt_iterator *gsi)
 
   /* Extract the components of the two complex values.  Make sure and
      handle the common case of the same value used twice specially.  */
-  if (is_gimple_assign (stmt))
+  if (auto assign = dyn_cast<gassign *> (stmt))
     {
-      ac = gimple_assign_rhs1 (stmt);
-      bc = (gimple_num_ops (stmt) > 2) ? gimple_assign_rhs2 (stmt) : NULL;
+      ac = gimple_assign_rhs1 (assign);
+      bc = (gimple_num_ops (assign) > 2) ? gimple_assign_rhs2 (assign) : NULL;
     }
   /* GIMPLE_CALL cannot get here.  */
   else

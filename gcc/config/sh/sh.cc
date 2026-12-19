@@ -1691,7 +1691,7 @@ prepare_move_operands (rtx operands[], machine_mode mode)
 	    {
 	      rtx r0_rtx = gen_rtx_REG (GET_MODE (XEXP (adr, 1)), R0_REG);
 	      emit_move_insn (r0_rtx, XEXP (adr, 1));
-	      XEXP (adr, 1) = r0_rtx;
+	      XEXP (copy_rtx (adr), 1) = r0_rtx;
 	    }
 	}
     }
@@ -5255,9 +5255,9 @@ find_barrier (int num_mova, rtx_insn *mova, rtx_insn *from)
       while (NOTE_P (from) || JUMP_P (from) || LABEL_P (from))
 	from = PREV_INSN (from);
 
-      if (CALL_P (from))
+      if (auto call = dyn_cast<rtx_call_insn *> (from))
 	{
-	  bool sibcall_p = SIBLING_CALL_P (from);
+	  bool sibcall_p = SIBLING_CALL_P (call);
 
 	  /* If FROM was a sibling call, then we know that control
 	     will not return.  In fact, we were guaranteed to hit
@@ -5267,7 +5267,7 @@ find_barrier (int num_mova, rtx_insn *mova, rtx_insn *from)
 	     costs space, but more importantly it confuses dwarf2cfi
 	     generation.  */
 	  if (sibcall_p)
-	    return emit_barrier_after (from);
+	    return emit_barrier_after (call);
 	}
 
       from = emit_jump_insn_after (gen_jump (label), from);
@@ -5547,8 +5547,8 @@ gen_block_redirect (rtx_insn *jump, int addr, int need_block)
 	  if (INSN_P (scan))
 	    {
 	      used |= regs_used (PATTERN (scan), 0);
-	      if (code == CALL_INSN)
-		used |= regs_used (CALL_INSN_FUNCTION_USAGE (scan), 0);
+	      if (auto call = dyn_cast<rtx_call_insn *> (scan))
+		used |= regs_used (CALL_INSN_FUNCTION_USAGE (call), 0);
 	      dead |= (used >> 16) & ~used;
 	      if (dead & attempt)
 		{
@@ -5609,7 +5609,7 @@ gen_block_redirect (rtx_insn *jump, int addr, int need_block)
 	 NOTE_INSN_BLOCK_END notes between the indirect_jump_scratch and
 	 the jump.  */
 
-      INSN_LOCATION (insn) = INSN_LOCATION (jump);
+      insn->set_location (jump->location ());
       INSN_CODE (insn) = CODE_FOR_indirect_jump_scratch;
       return insn;
     }
@@ -12276,7 +12276,7 @@ sh_recog_treg_set_expr (rtx op, machine_mode mode)
   PATTERN (i) = gen_rtx_SET (get_t_reg_rtx (), op);
   INSN_CODE (i) = -1;
   REG_NOTES (i) = NULL;
-  INSN_LOCATION (i) = curr_insn_location ();
+  i->set_location (curr_insn_location ());
   BLOCK_FOR_INSN (i) = NULL;
   SET_PREV_INSN (i) = NULL;
   SET_NEXT_INSN (i) = NULL;

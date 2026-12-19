@@ -322,12 +322,14 @@ public:
        itself, only its start offset, recovered from where the src subobject
        sits within MDTYPE.  */
     const region *src_reg = cd.deref_ptr_arg (0);
-    region_offset off = src_reg->get_offset (mgr);
-    if (!off.concrete_p ())
-      return; /* Bail, leave lhs conjured.  */
-    byte_offset_t src_obj_start;
-    if (!off.get_concrete_byte_offset (&src_obj_start))
+    auto mem_offset = src_reg->get_memory_offset (*mgr);
+    concrete_bit_offset conc_bit_offset;
+    if (!concrete_from_symbolic (mem_offset.get_bit_offset (), &conc_bit_offset))
       return;
+    concrete_byte_offset conc_byte_offset;
+    if (!maybe_bytes_from_bits (conc_bit_offset, &conc_byte_offset))
+      return;
+    byte_offset_t src_obj_start = convert_to_byte_offset_t (conc_byte_offset);
 
     HOST_WIDE_INT src_off_in_md = tree_to_shwi (BINFO_OFFSET (src_binfo));
     HOST_WIDE_INT dst_off_in_md = tree_to_shwi (BINFO_OFFSET (dst_match.binfo));
@@ -337,16 +339,16 @@ public:
 		 bail rather than build a negative-offset region.  */
     HOST_WIDE_INT dst_off_in_base = md_start_in_base + dst_off_in_md;
 
-    /* BASE_REG is the outermost region, not necessarily the mdtype
-       object (it might sit at a nonzero offset inside BASE_REG, e.g. as an
+    /* CLUSTER_REG is the outermost region, not necessarily the mdtype
+       object (it might sit at a nonzero offset inside CLUSTER_REG, e.g. as an
        array element or a member subobject).  The store binds values by byte
        ranges within a base region, so a concrete offset_region aliases the
        FE's field-path accesses to the same bytes.  */
-    const region *base_reg = off.get_base_region ();
+    const region *cluster_reg = &mem_offset.get_cluster_region ();
     const svalue *dst_off_sval
       = mgr->get_or_create_int_cst (size_type_node, dst_off_in_base);
     const region *dst_reg
-      = mgr->get_offset_region (base_reg, dst_type, dst_off_sval);
+      = mgr->get_offset_region (cluster_reg, dst_type, dst_off_sval);
     cd.maybe_set_lhs (mgr->get_ptr_svalue (dst_ptr_type, dst_reg));
   }
 };
@@ -473,13 +475,16 @@ public:
   {
     region_model *model = cd.get_model ();
     const svalue *ptr_sval = cd.get_arg_svalue (0);
-    if (const region *freed_reg = ptr_sval->maybe_get_region ())
-      {
-	/* If the ptr points to an underlying heap region, delete it,
-	   poisoning pointers.  */
-	model->unbind_region_and_descendents (freed_reg,
-					      poison_kind::deleted);
-      }
+    if (auto *sym_ptr = ptr_sval->maybe_get_symbolic_pointer ())
+      if (sym_ptr->get_byte_offset ().is_zero_p ())
+	{
+	  const cluster_region &freed_reg = sym_ptr->get_cluster_region ();
+
+	  /* If the ptr points to an underlying heap region, delete it,
+	     poisoning pointers.  */
+	  model->unbind_region_and_descendents (&freed_reg,
+						poison_kind::deleted);
+	}
   }
 
 };
@@ -559,7 +564,6 @@ public:
   : m_exception_type (exception_type),
     m_thrown_from_fndecl (thrown_from_fndecl)
   {
-    gcc_assert (m_exception_type);
     gcc_assert (m_thrown_from_fndecl);
   }
 
@@ -583,9 +587,13 @@ public:
   {
     auto_diagnostic_group d;
 
-    bool warned
-      = ctxt.warn ("throwing exception of unexpected type %qT from %qE",
-		   m_exception_type, m_thrown_from_fndecl);
+    bool warned;
+    if (m_exception_type)
+      warned = ctxt.warn ("throwing exception of unexpected type %qT from %qE",
+			  m_exception_type, m_thrown_from_fndecl);
+    else
+      warned = ctxt.warn ("throwing unexpected exception from %qE",
+			  m_thrown_from_fndecl);
     if (warned)
       {
 	inform (DECL_SOURCE_LOCATION (m_thrown_from_fndecl),
@@ -599,9 +607,14 @@ public:
   describe_final_event (pretty_printer &pp,
 			const evdesc::final_event &) final override
   {
-    pp_printf  (&pp,
-		"exception of unexpected type %qT thrown from %qE",
-		m_exception_type, m_thrown_from_fndecl);
+    if (m_exception_type)
+      pp_printf (&pp,
+		 "exception of unexpected type %qT thrown from %qE",
+		 m_exception_type, m_thrown_from_fndecl);
+    else
+      pp_printf (&pp,
+		 "unexpected exception thrown from %qE",
+		 m_thrown_from_fndecl);
     return true;
   }
 

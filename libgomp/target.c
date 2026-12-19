@@ -52,7 +52,7 @@
 #include "splay-tree.h"
 
 /* Used by omp_get_device_from_uid / omp_get_uid_from_device for the host.  */
-static char *str_omp_initial_device = "OMP_INITIAL_DEVICE";
+static const char *str_omp_initial_device = "OMP_INITIAL_DEVICE";
 #define STR_OMP_DEV_PREFIX "OMP_DEV_"
 
 typedef uintptr_t *hash_entry_type;
@@ -98,7 +98,7 @@ struct offload_image_descr {
 static struct offload_image_descr *offload_images;
 
 /* Total number of offload images.  */
-static int num_offload_images;
+static size_t num_offload_images;
 
 /* Array of descriptors for all available devices.  */
 static struct gomp_device_descr *devices;
@@ -144,6 +144,12 @@ gomp_get_default_device ()
 {
   gomp_init_targets_once ();
   struct gomp_task_icv *icv = gomp_icv (false);
+  /* gomp_init_targets_once sets the global default-device-var ICV, when
+     target-offload-var is 'mandatory'. However, it fails to set any nested
+     ICV. Thus, do it here as fallback.  */
+  if (icv->default_device_var == INT_MIN
+      && gomp_target_offload_var == GOMP_TARGET_OFFLOAD_MANDATORY)
+    icv->default_device_var = gomp_global_icv.default_device_var;
   return icv->default_device_var;
 }
 
@@ -252,7 +258,8 @@ gomp_device_copy (struct gomp_device_descr *devicep,
     {
       gomp_mutex_unlock (&devicep->lock);
       gomp_fatal ("Copying of %s object [%p..%p) to %s object [%p..%p) failed",
-		  src, srcaddr, srcaddr + size, dst, dstaddr, dstaddr + size);
+		  src, srcaddr, (const char *) srcaddr + size,
+		  dst, dstaddr, (char *) dstaddr + size);
     }
 }
 
@@ -272,14 +279,14 @@ goacc_device_copy_async (struct gomp_device_descr *devicep,
 	gomp_fatal ("Copying of %s object [%p..%p)"
 		    " via buffer %s object [%p..%p)"
 		    " to %s object [%p..%p) failed",
-		    src, srcaddr_orig, srcaddr_orig + size,
-		    src, srcaddr, srcaddr + size,
-		    dst, dstaddr, dstaddr + size);
+		    src, srcaddr_orig, (const char *) srcaddr_orig + size,
+		    src, srcaddr, (const char *) srcaddr + size,
+		    dst, dstaddr, (char *) dstaddr + size);
       else
 	gomp_fatal ("Copying of %s object [%p..%p)"
 		    " to %s object [%p..%p) failed",
-		    src, srcaddr, srcaddr + size,
-		    dst, dstaddr, dstaddr + size);
+		    src, srcaddr, (const char *) srcaddr + size,
+		    dst, dstaddr, (char *) dstaddr + size);
     }
 }
 
@@ -850,11 +857,12 @@ gomp_attach_pointer (struct gomp_device_descr *devicep,
   idx = (attach_to - n->host_start) / sizeof (void *);
 
   if (!n->aux)
-    n->aux = gomp_malloc_cleared (sizeof (struct splay_tree_aux));
+    n->aux = (struct splay_tree_aux *) gomp_malloc_cleared
+      (sizeof (struct splay_tree_aux));
 
   if (!n->aux->attach_count)
-    n->aux->attach_count
-      = gomp_malloc_cleared (sizeof (*n->aux->attach_count) * size);
+    n->aux->attach_count = (uintptr_t *) gomp_malloc_cleared
+      (sizeof (*n->aux->attach_count) * size);
 
   if (n->aux->attach_count[idx] < UINTPTR_MAX)
     n->aux->attach_count[idx]++;
@@ -1068,7 +1076,7 @@ gomp_add_map (size_t idx, size_t *new_idx,
 {
   if ((*sizes)[idx] == SIZE_MAX)
     {
-      uintptr_t *iterator_array = (*hostaddrs)[idx];
+      uintptr_t *iterator_array = (uintptr_t *) (*hostaddrs)[idx];
       size_t count = *iterator_array++;
       for (size_t i = 0; i < count; i++)
 	{
@@ -1133,7 +1141,7 @@ gomp_merge_iterator_maps (size_t *mapnum, void ***hostaddrs, size_t **sizes,
   for (size_t i = 0; i < *mapnum; i++)
     if ((*sizes)[i] == SIZE_MAX)
       {
-	uintptr_t *iterator_array = (*hostaddrs)[i];
+	uintptr_t *iterator_array = (uintptr_t *) (*hostaddrs)[i];
 	map_count += iterator_array[0];
 	iterator_p = true;
       }
@@ -1169,7 +1177,7 @@ gomp_merge_iterator_maps (size_t *mapnum, void ***hostaddrs, size_t **sizes,
 	    {
 	      if ((*sizes)[j] == SIZE_MAX)
 		{
-		  uintptr_t *iterator_array = (*hostaddrs)[j];
+		  uintptr_t *iterator_array = (uintptr_t *) (*hostaddrs)[j];
 		  size_t count = iterator_array[0];
 		  new_sizes[idx_i] += count - 1;
 		}
@@ -1245,8 +1253,8 @@ gomp_map_vars_internal (struct gomp_device_descr *devicep,
   if (short_mapkind)  /* OpenMP */
     iterators_p = gomp_merge_iterator_maps (&mapnum, &hostaddrs, &sizes,
 					    &kinds, &iterator_count);
-  struct target_mem_desc *tgt
-    = gomp_malloc (sizeof (*tgt) + sizeof (tgt->list[0]) * mapnum);
+  struct target_mem_desc *tgt = (struct target_mem_desc *) gomp_malloc
+    (sizeof (*tgt) + sizeof (tgt->list[0]) * mapnum);
   tgt->list_count = mapnum;
   tgt->refcount = (pragma_kind & GOMP_MAP_VARS_ENTER_DATA) ? 0 : 1;
   tgt->device_descr = devicep;
@@ -1608,7 +1616,8 @@ gomp_map_vars_internal (struct gomp_device_descr *devicep,
       if (cbuf.chunk_cnt > 0)
 	{
 	  cbuf.buf
-	    = malloc (cbuf.chunks[cbuf.chunk_cnt - 1].end - cbuf.chunks[0].start);
+	    = (void *) malloc (cbuf.chunks[cbuf.chunk_cnt - 1].end
+			       - cbuf.chunks[0].start);
 	  if (cbuf.buf)
 	    {
 	      cbuf.tgt = tgt;
@@ -1631,7 +1640,8 @@ gomp_map_vars_internal (struct gomp_device_descr *devicep,
   if (not_found_cnt || has_firstprivate || has_always_ptrset)
     {
       if (not_found_cnt)
-	tgt->array = gomp_malloc (not_found_cnt * sizeof (*tgt->array));
+	tgt->array = (splay_tree_node) gomp_malloc
+	  (not_found_cnt * sizeof (*tgt->array));
       splay_tree_node array = tgt->array;
       size_t j, field_tgt_offset = 0, field_tgt_clear = FIELD_TGT_EMPTY;
       uintptr_t field_tgt_base = 0;
@@ -1720,7 +1730,8 @@ gomp_map_vars_internal (struct gomp_device_descr *devicep,
 			== (typemask & get_kind (short_mapkind, kinds, i+1))))
 		  {
 		    uintptr_t target = (uintptr_t) hostaddrs[i];
-		    void *devptr = *(void**) hostaddrs[i+1] + sizes[i+1];
+		    void *devptr
+		      = (char *) *(void**) hostaddrs[i+1] + sizes[i+1];
 		    /* Per
 		       <https://inbox.sourceware.org/gcc-patches/87o7pe12ke.fsf@euler.schwinge.homeip.net>
 		       "OpenMP: Handle descriptors in target's firstprivate [PR104949]"
@@ -1772,6 +1783,7 @@ gomp_map_vars_internal (struct gomp_device_descr *devicep,
 		continue;
 
 	      case GOMP_MAP_USES_ALLOCATORS:
+	      {
 		align = (size_t) 1 << (kind >> rshift);
 		tgt_size = (tgt_size + align - 1) & ~(align - 1);
 		tgt->list[i].offset = tgt_size;
@@ -1784,6 +1796,7 @@ gomp_map_vars_internal (struct gomp_device_descr *devicep,
 		hostaddrs[i] = (void *) dev_allocator;
 		tgt_size += gomp_omp_allocator_data_size;
 		continue;
+	      }
 
 	      case GOMP_MAP_STRUCT_UNORD:
 		if (sizes[i] > 1)
@@ -1914,7 +1927,8 @@ gomp_map_vars_internal (struct gomp_device_descr *devicep,
 			     runtime condition such that for those the kind is
 			     always GOMP_MAP_ZERO_LEN_ARRAY_SECTION.  */
 			  for (j = i; j > 0; j--)
-			    if (*(void**) hostaddrs[i] == hostaddrs[j-1] - sizes[i]
+			    if ((*(void**) hostaddrs[i]
+				 == (char *) hostaddrs[j-1] - sizes[i])
 				&& sizes[j-1] == 0
 				&& (GOMP_MAP_ZERO_LEN_ARRAY_SECTION
 				    == (get_kind (short_mapkind, kinds, j-1)
@@ -1987,8 +2001,8 @@ gomp_map_vars_internal (struct gomp_device_descr *devicep,
 		    /* Replace target address of the pointer with target address
 		       of mapped object in the splay tree.  */
 		    splay_tree_remove (mem_map, n);
-		    k->aux
-		      = gomp_malloc_cleared (sizeof (struct splay_tree_aux));
+		    k->aux = (struct splay_tree_aux *) gomp_malloc_cleared
+		      (sizeof (struct splay_tree_aux));
 		    k->aux->link_key = n;
 		  }
 		size_t align = (size_t) 1 << (kind >> rshift);
@@ -2282,7 +2296,8 @@ goacc_map_vars (struct gomp_device_descr *devicep,
 {
   return gomp_map_vars_internal (devicep, aq, mapnum, hostaddrs, devaddrs,
 				 sizes, kinds, short_mapkind, NULL,
-				 GOMP_MAP_VARS_OPENACC | pragma_kind,
+				 ((enum gomp_map_vars_kind)
+				  (GOMP_MAP_VARS_OPENACC | pragma_kind)),
 				 session);
 }
 
@@ -2666,49 +2681,49 @@ get_gomp_offload_icvs (int dev_num)
   if (offload_icvs != NULL)
     return &offload_icvs->icvs;
 
-  struct gomp_offload_icv_list *new
+  struct gomp_offload_icv_list *goil_new
     = (struct gomp_offload_icv_list *) gomp_malloc (sizeof (struct gomp_offload_icv_list));
 
-  new->device_num = dev_num;
-  new->icvs.device_num = dev_num;
-  new->next = gomp_offload_icv_list;
+  goil_new->device_num = dev_num;
+  goil_new->icvs.device_num = dev_num;
+  goil_new->next = gomp_offload_icv_list;
 
   if (dev_x != NULL && gomp_get_icv_flag (dev_x->flags, GOMP_ICV_NTEAMS))
-    new->icvs.nteams = dev_x->icvs.nteams_var;
+    goil_new->icvs.nteams = dev_x->icvs.nteams_var;
   else if (dev != NULL && gomp_get_icv_flag (dev->flags, GOMP_ICV_NTEAMS))
-    new->icvs.nteams = dev->icvs.nteams_var;
+    goil_new->icvs.nteams = dev->icvs.nteams_var;
   else if (all != NULL && gomp_get_icv_flag (all->flags, GOMP_ICV_NTEAMS))
-    new->icvs.nteams = all->icvs.nteams_var;
+    goil_new->icvs.nteams = all->icvs.nteams_var;
   else
-    new->icvs.nteams = gomp_default_icv_values.nteams_var;
+    goil_new->icvs.nteams = gomp_default_icv_values.nteams_var;
 
   if (dev_x != NULL
       && gomp_get_icv_flag (dev_x->flags, GOMP_ICV_TEAMS_THREAD_LIMIT))
-    new->icvs.teams_thread_limit = dev_x->icvs.teams_thread_limit_var;
+    goil_new->icvs.teams_thread_limit = dev_x->icvs.teams_thread_limit_var;
   else if (dev != NULL
 	   && gomp_get_icv_flag (dev->flags, GOMP_ICV_TEAMS_THREAD_LIMIT))
-    new->icvs.teams_thread_limit = dev->icvs.teams_thread_limit_var;
+    goil_new->icvs.teams_thread_limit = dev->icvs.teams_thread_limit_var;
   else if (all != NULL
 	   && gomp_get_icv_flag (all->flags, GOMP_ICV_TEAMS_THREAD_LIMIT))
-    new->icvs.teams_thread_limit = all->icvs.teams_thread_limit_var;
+    goil_new->icvs.teams_thread_limit = all->icvs.teams_thread_limit_var;
   else
-    new->icvs.teams_thread_limit
+    goil_new->icvs.teams_thread_limit
       = gomp_default_icv_values.teams_thread_limit_var;
 
   if (dev_x != NULL
       && gomp_get_icv_flag (dev_x->flags, GOMP_ICV_DEFAULT_DEVICE))
-    new->icvs.default_device = dev_x->icvs.default_device_var;
+    goil_new->icvs.default_device = dev_x->icvs.default_device_var;
   else if (dev != NULL
 	   && gomp_get_icv_flag (dev->flags, GOMP_ICV_DEFAULT_DEVICE))
-    new->icvs.default_device = dev->icvs.default_device_var;
+    goil_new->icvs.default_device = dev->icvs.default_device_var;
   else if (all != NULL
 	   && gomp_get_icv_flag (all->flags, GOMP_ICV_DEFAULT_DEVICE))
-    new->icvs.default_device = all->icvs.default_device_var;
+    goil_new->icvs.default_device = all->icvs.default_device_var;
   else
-    new->icvs.default_device = gomp_default_icv_values.default_device_var;
+    goil_new->icvs.default_device = gomp_default_icv_values.default_device_var;
 
-  gomp_offload_icv_list = new;
-  return &new->icvs;
+  gomp_offload_icv_list = goil_new;
+  return &goil_new->icvs;
 }
 
 /* Load image pointed by TARGET_DATA to the device, specified by DEVICEP.
@@ -2767,12 +2782,14 @@ gomp_load_image_to_device (struct gomp_device_descr *devicep, unsigned version,
     }
 
   /* Insert host-target address mapping into splay tree.  */
-  struct target_mem_desc *tgt = gomp_malloc (sizeof (*tgt));
+  struct target_mem_desc *tgt
+    = (struct target_mem_desc *) gomp_malloc (sizeof (*tgt));
   /* "+1" due to the additional ICV struct.  */
-  tgt->array = gomp_malloc ((num_funcs + num_vars + 1)
-			    * sizeof (*tgt->array));
+  tgt->array = (splay_tree_node) gomp_malloc
+    ((num_funcs + num_vars + 1) * sizeof (*tgt->array));
   if (rev_target_fn_table)
-    tgt->rev_array = gomp_malloc (num_funcs * sizeof (*tgt->rev_array));
+    tgt->rev_array = (reverse_splay_tree_node) gomp_malloc
+      (num_funcs * sizeof (*tgt->rev_array));
   else
     tgt->rev_array = NULL;
   tgt->refcount = REFCOUNT_INFINITY;
@@ -3007,8 +3024,11 @@ gomp_requires_to_name (char *buf, size_t size, int requires_mask)
 
 void
 GOMP_offload_register_ver (unsigned version, const void *host_table,
-			   int target_type, const void *data)
+			   int target_type_, const void *data)
 {
+  enum offload_target_type target_type
+    = (enum offload_target_type) target_type_;
+
   int i;
 
   if (GOMP_VERSION_LIB (version) > GOMP_VERSION)
@@ -3064,10 +3084,9 @@ GOMP_offload_register_ver (unsigned version, const void *host_table,
     }
 
   /* Insert image to array of pending images.  */
-  offload_images
-    = gomp_realloc_unlock (offload_images,
-			   (num_offload_images + 1)
-			   * sizeof (struct offload_image_descr));
+  offload_images = (struct offload_image_descr *) gomp_realloc_unlock
+    (offload_images,
+     (num_offload_images + 1) * sizeof (struct offload_image_descr));
   offload_images[num_offload_images].version = version;
   offload_images[num_offload_images].type = target_type;
   offload_images[num_offload_images].host_table = host_table;
@@ -3092,9 +3111,10 @@ GOMP_offload_register (const void *host_table, int target_type,
 
 void
 GOMP_offload_unregister_ver (unsigned version, const void *host_table,
-			     int target_type, const void *data)
+			     int target_type_, const void *data)
 {
-  int i;
+  enum offload_target_type target_type
+    = (enum offload_target_type) target_type_;
 
   if (GOMP_VERSION_LIB (version) > GOMP_VERSION)
     gomp_fatal ("Library too old for offload (version %u < %u)",
@@ -3109,7 +3129,7 @@ GOMP_offload_unregister_ver (unsigned version, const void *host_table,
   gomp_mutex_lock (&register_lock);
 
   /* Unload image from all initialized devices.  */
-  for (i = 0; i < num_devices; i++)
+  for (int i = 0; i < num_devices; i++)
     {
       struct gomp_device_descr *devicep = &devices[i];
       gomp_mutex_lock (&devicep->lock);
@@ -3121,7 +3141,7 @@ GOMP_offload_unregister_ver (unsigned version, const void *host_table,
     }
 
   /* Remove image from array of pending images.  */
-  for (i = 0; i < num_offload_images; i++)
+  for (size_t i = 0; i < num_offload_images; i++)
     if (offload_images[i].target_data == target_data)
       {
 	offload_images[i] = offload_images[--num_offload_images];
@@ -3147,7 +3167,6 @@ GOMP_offload_unregister (const void *host_table, int target_type,
 attribute_hidden void
 gomp_init_device (struct gomp_device_descr *devicep, bool openmp_p)
 {
-  int i;
   if (!devicep->init_device_func (devicep->target_id))
     {
       gomp_mutex_unlock (&devicep->lock);
@@ -3182,7 +3201,7 @@ gomp_init_device (struct gomp_device_descr *devicep, bool openmp_p)
 
 
   /* Load to device all images registered by the moment.  */
-  for (i = 0; i < num_offload_images; i++)
+  for (size_t i = 0; i < num_offload_images; i++)
     {
       struct offload_image_descr *image = &offload_images[i];
       if (image->type == devicep->type)
@@ -3215,10 +3234,8 @@ gomp_unload_device (struct gomp_device_descr *devicep)
 {
   if (devicep->state == GOMP_DEVICE_INITIALIZED)
     {
-      unsigned i;
-
       /* Unload from device all images registered at the moment.  */
-      for (i = 0; i < num_offload_images; i++)
+      for (size_t i = 0; i < num_offload_images; i++)
 	{
 	  struct offload_image_descr *image = &offload_images[i];
 	  if (image->type == devicep->type)
@@ -3717,7 +3734,7 @@ GOMP_target_ext (int device, void (*fn) (void *), size_t mapnum,
 					       &tgt_align, &tgt_size);
 	  if (tgt_align)
 	    {
-	      char *tgt = gomp_alloca (tgt_size + tgt_align - 1);
+	      char *tgt = (char *) gomp_alloca (tgt_size + tgt_align - 1);
 	      copy_firstprivate_data (tgt, mapnum, hostaddrs, sizes, kinds,
 				      tgt_align, tgt_size);
 	    }
@@ -3738,7 +3755,7 @@ GOMP_target_ext (int device, void (*fn) (void *), size_t mapnum,
 					       &tgt_align, &tgt_size);
 	  if (tgt_align)
 	    {
-	      char *tgt = gomp_alloca (tgt_size + tgt_align - 1);
+	      char *tgt = (char *) gomp_alloca (tgt_size + tgt_align - 1);
 	      copy_firstprivate_data (tgt, mapnum, hostaddrs, sizes, kinds,
 				      tgt_align, tgt_size);
 	    }
@@ -3789,7 +3806,7 @@ GOMP_target_ext (int device, void (*fn) (void *), size_t mapnum,
 					       &tgt_align, &tgt_size);
 	  if (tgt_align)
 	    {
-	      char *tgt = gomp_alloca (tgt_size + tgt_align - 1);
+	      char *tgt = (char *) gomp_alloca (tgt_size + tgt_align - 1);
 	      copy_firstprivate_data (tgt, mapnum, hostaddrs, sizes, kinds,
 				      tgt_align, tgt_size);
 	    }
@@ -3887,7 +3904,7 @@ struct cpy_data
 /* Search just mapped reverse-offload data; returns index if found,
    otherwise >= n.  */
 
-static inline int
+static inline size_t
 gomp_map_cdata_lookup_int (struct cpy_data *d, uint64_t *devaddrs,
 			   unsigned short *kinds, uint64_t *sizes, size_t n,
 			   uint64_t tgt_start, uint64_t tgt_end)
@@ -3918,7 +3935,7 @@ gomp_map_cdata_lookup_int (struct cpy_data *d, uint64_t *devaddrs,
   return i;
 }
 
-static inline int
+static inline size_t
 gomp_map_cdata_lookup (struct cpy_data *d, uint64_t *devaddrs,
 		       unsigned short *kinds, uint64_t *sizes,
 		       size_t n, uint64_t tgt_start, uint64_t tgt_end,
@@ -4006,15 +4023,14 @@ gomp_target_rev (uint64_t fn_ptr, uint64_t mapnum, uint64_t devaddrs_ptr,
 
   size_t tgt_align = 0, tgt_size = 0;
 
-  /* If actually executed on 32bit systems, the casts lead to wrong code;
+  /* If executed on 32bit systems, the 'sizes' cast leads to wrong code;
      but 32bit with offloading is not supported; see top of this function.  */
-  calculate_firstprivate_requirements (mapnum, (void *) (uintptr_t) sizes,
-				       (void *) (uintptr_t) kinds,
+  calculate_firstprivate_requirements (mapnum, (size_t *) sizes, kinds,
 				       &tgt_align, &tgt_size);
 
   if (tgt_align)
     {
-      char *tgt = gomp_alloca (tgt_size + tgt_align - 1);
+      char *tgt = (char *) gomp_alloca (tgt_size + tgt_align - 1);
       uintptr_t al = (uintptr_t) tgt & (tgt_align - 1);
       if (al)
 	tgt += tgt_align - al;
@@ -4054,7 +4070,7 @@ gomp_target_rev (uint64_t fn_ptr, uint64_t mapnum, uint64_t devaddrs_ptr,
     {
       size_t j, struct_cpy = 0;
       splay_tree_key n2;
-      cdata = gomp_alloca (sizeof (*cdata) * mapnum);
+      cdata = (struct cpy_data *) gomp_alloca (sizeof (*cdata) * mapnum);
       memset (cdata, '\0', sizeof (*cdata) * mapnum);
       gomp_mutex_lock (&devicep->lock);
       for (uint64_t i = 0; i < mapnum; i++)
@@ -4090,6 +4106,7 @@ gomp_target_rev (uint64_t fn_ptr, uint64_t mapnum, uint64_t devaddrs_ptr,
 	      case GOMP_MAP_ALWAYS_PRESENT_TO:
 	      case GOMP_MAP_ALWAYS_PRESENT_TOFROM:
 	      case GOMP_MAP_ZERO_LEN_ARRAY_SECTION:
+	      {
 		cdata[i].devaddr = devaddrs[i];
 		bool zero_len = (kind == GOMP_MAP_DELETE_ZERO_LEN_ARRAY_SECTION
 				 || kind == GOMP_MAP_ZERO_LEN_ARRAY_SECTION);
@@ -4158,6 +4175,7 @@ gomp_target_rev (uint64_t fn_ptr, uint64_t mapnum, uint64_t devaddrs_ptr,
 		if (struct_cpy)
 		  struct_cpy--;
 		break;
+	      }
 	      case GOMP_MAP_ATTACH:
 	      case GOMP_MAP_POINTER:
 	      case GOMP_MAP_ALWAYS_POINTER:
@@ -4245,7 +4263,7 @@ gomp_target_rev (uint64_t fn_ptr, uint64_t mapnum, uint64_t devaddrs_ptr,
 			*(uint64_t *) (uintptr_t) (devaddrs[i] + sizes[j]) = 0;
 			continue;
 		      }
-		    int k;
+		    size_t k;
 		    n2 = NULL;
 		    /* Dereference devaddrs[j] to get the device addr.  */
 		    assert (devaddrs[j] - sizes[j] == cdata[i].devaddr);
@@ -4626,6 +4644,7 @@ gomp_exit_data (struct gomp_device_descr *devicep, size_t mapnum,
 	case GOMP_MAP_RELEASE:
 	case GOMP_MAP_ZERO_LEN_ARRAY_SECTION:
 	case GOMP_MAP_DELETE_ZERO_LEN_ARRAY_SECTION:
+	{
 	  cur_node.host_start = (uintptr_t) hostaddrs[i];
 	  cur_node.host_end = cur_node.host_start + sizes[i];
 	  splay_tree_key k = (kind == GOMP_MAP_DELETE_ZERO_LEN_ARRAY_SECTION
@@ -4682,6 +4701,7 @@ gomp_exit_data (struct gomp_device_descr *devicep, size_t mapnum,
 	  if (do_remove)
 	    remove_vars[nrmvars++] = k;
 	  break;
+	}
 
 	case GOMP_MAP_DETACH:
 	  break;
@@ -4775,7 +4795,7 @@ gomp_target_enter_exit_data_usm (bool map_entering_p,
 		      + cur_node.host_start - n2->host_start);
 	      hostaddr = &addr;
 	    }
-	  devaddr += sizes[i];
+	  devaddr = (char *) devaddr + sizes[i];
 	}
       if (map_entering_p)
 	gomp_copy_host2dev (devicep, NULL, devaddr, hostaddr, size, false,
@@ -5109,9 +5129,8 @@ omp_target_free (void *device_ptr, int device_num)
 void *
 gomp_managed_alloc (size_t size)
 {
-  struct gomp_task_icv *icv = gomp_icv (false);
-  struct gomp_device_descr *devicep = resolve_device (icv->default_device_var,
-						      false);
+  struct gomp_device_descr *devicep
+    = resolve_device (gomp_get_default_device (), false);
   if (devicep == NULL)
     return NULL;
 
@@ -5129,9 +5148,8 @@ gomp_managed_free (void *device_ptr)
   if (device_ptr == NULL)
     return;
 
-  struct gomp_task_icv *icv = gomp_icv (false);
-  struct gomp_device_descr *devicep = resolve_device (icv->default_device_var,
-						      false);
+  struct gomp_device_descr *devicep
+    = resolve_device (gomp_get_default_device (), false);
   if (devicep == NULL)
     gomp_fatal ("attempted to free managed memory at %p, but the default "
 		"device is set to the host device", device_ptr);
@@ -5151,7 +5169,7 @@ gomp_managed_free (void *device_ptr)
    the process.  */
 
 static struct gomp_device_descr *device_for_page_locked
-  = /* uninitialized */ (void *) -1;
+  = /* uninitialized */ (struct gomp_device_descr *) -1;
 
 static struct gomp_device_descr *
 get_device_for_page_locked (void)
@@ -5411,7 +5429,7 @@ typedef struct
 static void
 omp_target_memcpy_async_helper (void *args)
 {
-  omp_target_memcpy_data *a = args;
+  omp_target_memcpy_data *a = (omp_target_memcpy_data *) args;
   if (omp_target_memcpy_copy (a->dst, a->src, a->length, a->dst_offset,
 			      a->src_offset, a->dst_devicep, a->src_devicep))
     gomp_fatal ("omp_target_memcpy failed");
@@ -5707,7 +5725,7 @@ typedef struct
 static void
 omp_target_memcpy_rect_async_helper (void *args)
 {
-  omp_target_memcpy_rect_data *a = args;
+  omp_target_memcpy_rect_data *a = (omp_target_memcpy_rect_data *) args;
   int ret = omp_target_memcpy_rect_copy (a->dst, a->src, a->element_size,
 					 a->num_dims, a->volume, a->dst_offsets,
 					 a->src_offsets, a->dst_dimensions,
@@ -5816,7 +5834,7 @@ typedef struct
 static void
 omp_target_memset_async_helper (void *args)
 {
-  omp_target_memset_data *a = args;
+  omp_target_memset_data *a = (omp_target_memset_data *) args;
   omp_target_memset_int (a->ptr, a->val, a->count, a->devicep);
 }
 
@@ -5894,8 +5912,9 @@ omp_target_associate_ptr (const void *host_ptr, const void *device_ptr,
     }
   else
     {
-      struct target_mem_desc *tgt = gomp_malloc (sizeof (*tgt));
-      tgt->array = gomp_malloc (sizeof (*tgt->array));
+      struct target_mem_desc *tgt
+	= (struct target_mem_desc *) gomp_malloc (sizeof (*tgt));
+      tgt->array = (splay_tree_node) gomp_malloc (sizeof (*tgt->array));
       tgt->refcount = 1;
       tgt->tgt_start = 0;
       tgt->tgt_end = 0;
@@ -6473,8 +6492,7 @@ gomp_get_uid_for_device (struct gomp_device_descr *devicep, int device_num)
   if (!devicep->uid)
     {
       size_t ln = strlen (STR_OMP_DEV_PREFIX) + 10 + 1;
-      char *uid;
-      uid = gomp_malloc (ln);
+      char *uid = (char *) gomp_malloc (ln);
       snprintf (uid, ln, "%s%d", STR_OMP_DEV_PREFIX, device_num);
       devicep->uid = uid;
     }
@@ -6630,13 +6648,15 @@ gomp_load_plugin_for_device (struct gomp_device_descr *device,
      their handlers.  None of the symbols can legitimately be NULL,
      so we don't need to check dlerror all the time.  */
 #define DLSYM(f) DLSYM2(f, f)
-#define DLSYM2(f, n)							\
-  if (!(device->f##_func = dlsym (plugin_handle, "GOMP_OFFLOAD_" #n)))	\
+#define DLSYM2(f, n) \
+  if (!(device->f##_func = ((__typeof (device->f##_func)) \
+			    dlsym (plugin_handle, "GOMP_OFFLOAD_" #n)))) \
     goto dl_fail
   /* Similar, but missing functions are not an error.  Return false if
      failed, true otherwise.  */
-#define DLSYM_OPT(f, n)							\
-  ((device->f##_func = dlsym (plugin_handle, "GOMP_OFFLOAD_" #n))	\
+#define DLSYM_OPT(f, n) \
+  ((device->f##_func = ((__typeof (device->f##_func)) \
+			dlsym (plugin_handle, "GOMP_OFFLOAD_" #n))) \
    || (last_missing = #n, 0))
 
   DLSYM (version);
@@ -6685,7 +6705,8 @@ gomp_load_plugin_for_device (struct gomp_device_descr *device,
   if (device->capabilities & GOMP_OFFLOAD_CAP_OPENMP_400)
     {
       __typeof (GOMP_OFFLOAD_session_size) *size_func
-	= dlsym (plugin_handle, "GOMP_OFFLOAD_session_size");
+	= ((__typeof (size_func))
+	   dlsym (plugin_handle, "GOMP_OFFLOAD_session_size"));
       device->session.size = size_func ();
       DLSYM2 (session.start, session_start);
       DLSYM_OPT (session.alloc_tvt, session_allocate_target_var_table);
@@ -6805,7 +6826,7 @@ gomp_target_init (void)
 	next = strchr (cur, ',');
 
 	prefix_len = strlen (prefix);
-	cur_len = next ? next - cur : strlen (cur);
+	cur_len = next ? (size_t) (next - cur) : strlen (cur);
 	suffix_len = strlen (suffix);
 
 	plugin_name = (char *) malloc (prefix_len + cur_len + suffix_len + 1);
@@ -6825,8 +6846,9 @@ gomp_target_init (void)
 	    if (new_num_devs >= 1)
 	      {
 		/* Augment DEVICES and NUM_DEVICES.  */
-		devs = realloc (devs, (num_devs + new_num_devs)
-				      * sizeof (struct gomp_device_descr));
+		devs = (struct gomp_device_descr *) realloc
+		  (devs, ((num_devs + new_num_devs)
+			  * sizeof (struct gomp_device_descr)));
 		if (!devs)
 		  {
 		    num_devs = 0;
@@ -6878,7 +6900,7 @@ gomp_target_init (void)
 		if (saved_num_devs == num_devs)
 		  {
 		    bool found = false;
-		    for (int img = 0; img < num_offload_images; img++)
+		    for (size_t img = 0; img < num_offload_images; img++)
 		      if (current_device.type == offload_images[img].type)
 			found = true;
 		    if (found)
@@ -6907,7 +6929,8 @@ gomp_target_init (void)
   /* In DEVICES, sort the GOMP_OFFLOAD_CAP_OPENMP_400 ones first, and set
      NUM_DEVICES_OPENMP.  */
   struct gomp_device_descr *devs_s
-    = malloc (num_devs * sizeof (struct gomp_device_descr));
+    = (struct gomp_device_descr *) malloc
+    (num_devs * sizeof (struct gomp_device_descr));
   if (!devs_s)
     {
       num_devs = 0;
@@ -6956,5 +6979,13 @@ gomp_target_init (void)
 static void
 gomp_target_init (void)
 {
+  /* This implies OMP_TARGET_OFFLOAD=mandatory.  */
+  if (gomp_global_icv.default_device_var == INT_MIN)
+    {
+       struct gomp_icv_list *none;
+       none = gomp_get_initial_icv_item (GOMP_DEVICE_NUM_FOR_NO_SUFFIX);
+       gomp_global_icv.default_device_var = omp_invalid_device;
+       none->icvs.default_device_var = omp_invalid_device;
+    }
 }
 #endif /* PLUGIN_SUPPORT */

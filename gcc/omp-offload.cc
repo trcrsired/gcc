@@ -1891,11 +1891,11 @@ oacc_rewrite_var_decl (tree *tp, int *walk_subtrees, void *data)
 	    {
 	      gimple_stmt_iterator gsi = gsi_for_stmt (info->stmt);
 	      tree repl = build_fold_addr_expr (*new_arg);
-	      gimple *stmt1
+	      gassign *stmt1
 		= gimple_build_assign (make_ssa_name (TREE_TYPE (repl)), repl);
 	      tree conv = convert_to_pointer (TREE_TYPE (*tp),
 					      gimple_assign_lhs (stmt1));
-	      gimple *stmt2
+	      gassign *stmt2
 		= gimple_build_assign (make_ssa_name (TREE_TYPE (*tp)), conv);
 	      gsi_insert_before (&gsi, stmt1, GSI_SAME_STMT);
 	      gsi_insert_before (&gsi, stmt2, GSI_SAME_STMT);
@@ -1920,26 +1920,31 @@ oacc_rewrite_var_decl (tree *tp, int *walk_subtrees, void *data)
       if (!new_decl)
 	return NULL;
 
-      int base_quals = TYPE_QUALS (TREE_TYPE (*new_decl));
+      auto base_quals = TYPE_QUALS (TREE_TYPE (*new_decl));
+      cv_qualifier base_cv;
+      addr_space_t base_as;
+      std::tie (base_cv, base_as) = base_quals.split ();
       tree field = TREE_OPERAND (*tp, 1);
 
       /* Adjust the type of the field.  */
-      int field_quals = TYPE_QUALS (TREE_TYPE (field));
+      auto field_quals = TYPE_QUALS (TREE_TYPE (field));
       if (TREE_CODE (field) == FIELD_DECL && field_quals != base_quals)
 	{
 	  tree *field_type = &TREE_TYPE (field);
 	  while (TREE_CODE (*field_type) == ARRAY_TYPE)
 	    field_type = &TREE_TYPE (*field_type);
-	  field_quals |= base_quals;
+	  field_quals |= base_cv;
+	  field_quals.set_as (base_as);
 	  *field_type = build_qualified_type (*field_type, field_quals);
 	}
 
       /* Adjust the type of the component ref itself.  */
       tree comp_type = TREE_TYPE (*tp);
-      int comp_quals = TYPE_QUALS (comp_type);
+      auto comp_quals = TYPE_QUALS (comp_type);
       if (TREE_CODE (*tp) == COMPONENT_REF && comp_quals != base_quals)
 	{
-	  comp_quals |= base_quals;
+	  comp_quals |= base_cv;
+	  comp_quals.set_as (base_as);
 	  TREE_TYPE (*tp)
 	    = build_qualified_type (comp_type, comp_quals);
 	}
@@ -2647,6 +2652,21 @@ find_simtpriv_var_op (tree *tp, int *walk_subtrees, void *)
   return NULL_TREE;
 }
 
+/* Callback for walk_gimple_stmt used to replace SIMT-privatized variables by
+   their DECL_VALUE_EXPR.  Sets WI->info if any got replaced.  */
+
+static tree
+subst_simtpriv_var_op (tree *tp, int *walk_subtrees, void *data)
+{
+  if (tree t = find_simtpriv_var_op (tp, walk_subtrees, NULL))
+    {
+      struct walk_stmt_info *wi = (struct walk_stmt_info *) data;
+      *tp = unshare_expr (DECL_VALUE_EXPR (t));
+      wi->info = t;
+    }
+  return NULL_TREE;
+}
+
 /* Helper function for execute_omp_device_lower, invoked via walk_gimple_op.
    Resolve any OMP_TARGET_DEVICE_MATCHES and OMP_NEXT_VARIANT exprs to
    constants.  */
@@ -2728,6 +2748,7 @@ execute_omp_device_lower ()
 {
   int vf = targetm.simt.vf ? targetm.simt.vf () : 1;
   bool regimplify = false;
+  bool cleanup_cfg = false;
   basic_block bb;
   gimple_stmt_iterator gsi;
 #ifdef ACCEL_COMPILER
@@ -2736,15 +2757,20 @@ execute_omp_device_lower ()
     = builtin_decl_explicit (BUILT_IN_GOMP_TARGET_MAP_INDIRECT_PTR);
 #endif
 
-  /* Handle expansion of magic cookies for variant constructs first.  */
+  /* Handle expansion of magic cookies for variant constructs first.
+     Remove the code that they make unreachable also without
+     optimization, as it may refer to what this compiler lacks.  */
   if (cgraph_node::get (cfun->decl)->has_omp_variant_constructs)
-    FOR_EACH_BB_FN (bb, cfun)
-      {
-	for (gsi = gsi_start_bb (bb); !gsi_end_p (gsi); gsi_next (&gsi))
-	  walk_gimple_op (gsi_stmt (gsi), resolve_omp_variant_cookies, NULL);
-	for (gsi = gsi_start_phis (bb); !gsi_end_p (gsi); gsi_next (&gsi))
-	  walk_gimple_op (gsi_stmt (gsi), resolve_omp_variant_cookies, NULL);
-      }
+    {
+      FOR_EACH_BB_FN (bb, cfun)
+	{
+	  for (gsi = gsi_start_bb (bb); !gsi_end_p (gsi); gsi_next (&gsi))
+	    walk_gimple_op (gsi_stmt (gsi), resolve_omp_variant_cookies, NULL);
+	  for (gsi = gsi_start_phis (bb); !gsi_end_p (gsi); gsi_next (&gsi))
+	    walk_gimple_op (gsi_stmt (gsi), resolve_omp_variant_cookies, NULL);
+	}
+      cleanup_cfg = true;
+    }
 
   FOR_EACH_BB_FN (bb, cfun)
     for (gsi = gsi_start_bb (bb); !gsi_end_p (gsi); gsi_next (&gsi))
@@ -2882,17 +2908,39 @@ execute_omp_device_lower ()
       }
   if (regimplify)
     FOR_EACH_BB_REVERSE_FN (bb, cfun)
-      for (gsi = gsi_last_bb (bb); !gsi_end_p (gsi); gsi_prev (&gsi))
-	if (walk_gimple_stmt (&gsi, NULL, find_simtpriv_var_op, NULL))
-	  {
-	    if (gimple_clobber_p (gsi_stmt (gsi)))
-	      gsi_remove (&gsi, true);
-	    else
-	      gimple_regimplify_operands (gsi_stmt (gsi), &gsi);
-	  }
+      for (gsi = gsi_last_bb (bb); !gsi_end_p (gsi);)
+	{
+	  if (gimple_clobber_p (gsi_stmt (gsi)))
+	    {
+	      if (walk_gimple_stmt (&gsi, NULL, find_simtpriv_var_op, NULL))
+		{
+		  /* If it is the last statement of BB, GSI would be at the
+		     end after removing it, so step back first.  */
+		  gimple_stmt_iterator gsi_rm = gsi;
+		  gsi_prev (&gsi);
+		  gsi_remove (&gsi_rm, true);
+		  continue;
+		}
+	    }
+	  else
+	    {
+	      /* Substitute the 'DECL_VALUE_EXPR's here, instead of leaving
+		 that to the gimplifier: in SSA form, 'gimplify_expr' (via
+		 'gimple_regimplify_operands') doesn't re-gimplify an address
+		 operand of a 'MEM_REF' that already is valid, such as '&VAR'
+		 after inlining, so it wouldn't substitute 'VAR'.
+		 That's similar to what 'pass_omp_target_link' does.  */
+	      struct walk_stmt_info wi;
+	      memset (&wi, 0, sizeof (wi));
+	      walk_gimple_stmt (&gsi, NULL, subst_simtpriv_var_op, &wi);
+	      if (wi.info)
+		gimple_regimplify_operands (gsi_stmt (gsi), &gsi);
+	    }
+	  gsi_prev (&gsi);
+	}
   if (vf != 1)
     cfun->has_force_vectorize_loops = false;
-  return 0;
+  return cleanup_cfg ? TODO_cleanup_cfg : 0;
 }
 
 namespace {

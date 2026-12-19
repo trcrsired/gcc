@@ -1,6 +1,5 @@
 /* PR target/39545 */
-/* { dg-do compile } */
-/* { dg-require-effective-target lp64 } */
+/* { dg-do compile { target { *-*-linux* && { ! ia32 } } } } */
 /* { dg-options "-O2" } */
 
 struct flex
@@ -17,7 +16,7 @@ foo (struct flex s)
 
 struct flex
 bar (int x)
-{ /* { dg-message "note: the ABI of passing struct with a flexible array member has changed in GCC 4.4" } */
+{ /* { dg-note "the ABI of passing struct with a flexible array member has changed in GCC 4.4" } */
   struct flex s;
   s.i = x;
   return s;

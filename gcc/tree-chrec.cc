@@ -127,16 +127,6 @@ chrec_fold_plus_poly_poly (enum tree_code code,
 
   if (chrec_zerop (right))
     return left;
-  /* When we have an evolution in a non-wrapping type and in the process of
-     accumulating CHREC_RIGHT there was overflow this indicates in the
-     association that happened in accumulating the CHRECs clearly involved UB.
-     Avoid this.  When accumulating two CHRECs we basically turn
-     (a + INCR1) + INCR2 into a + (INCR1 + INCR2) which is not always valid.
-     Note this check only catches few invalid cases.  */
-  else if ((INTEGRAL_TYPE_P (type) && ! TYPE_OVERFLOW_WRAPS (type))
-	   && TREE_CODE (right) == INTEGER_CST
-	   && TREE_OVERFLOW (right))
-    return chrec_dont_know;
   else
     return build_polynomial_chrec
       (CHREC_VARIABLE (poly0), left, right);
@@ -163,22 +153,22 @@ chrec_fold_multiply_poly_poly (tree type,
   gcc_checking_assert (useless_type_conversion_p (type, chrec_type (poly0))
 		       && useless_type_conversion_p (type, chrec_type (poly1)));
 
-  /* {a, +, b}_1 * {c, +, d}_2  ->  {c*{a, +, b}_1, +, d}_2,
-     {a, +, b}_2 * {c, +, d}_1  ->  {a*{c, +, d}_1, +, b}_2,
+  /* {a, +, b}_1 * {c, +, d}_2  ->  {c*{a, +, b}_1, +, d*{a, +, b}_1}_2,
+     {a, +, b}_2 * {c, +, d}_1  ->  {a*{c, +, d}_1, +, b*{c, +, d}_1}_2,
      {a, +, b}_x * {c, +, d}_x  ->  {a*c, +, a*d + b*c + b*d, +, 2*b*d}_x.  */
   if (flow_loop_nested_p (loop0, loop1))
     /* poly0 is a constant wrt. poly1.  */
     return build_polynomial_chrec
       (CHREC_VARIABLE (poly1),
        chrec_fold_multiply (type, CHREC_LEFT (poly1), poly0),
-       CHREC_RIGHT (poly1));
+       chrec_fold_multiply (type, CHREC_RIGHT (poly1), poly0));
 
   if (flow_loop_nested_p (loop1, loop0))
     /* poly1 is a constant wrt. poly0.  */
     return build_polynomial_chrec
       (CHREC_VARIABLE (poly0),
        chrec_fold_multiply (type, CHREC_LEFT (poly0), poly1),
-       CHREC_RIGHT (poly0));
+       chrec_fold_multiply (type, CHREC_RIGHT (poly0), poly1));
 
   if (loop0 != loop1)
     {
@@ -738,10 +728,17 @@ chrec_apply (unsigned var,
 	      res = chrec_fold_multiply (utype,
 					 chrec_convert (utype, chrecr, NULL),
 					 res);
-	      /* When the resulting increment fits the original type
-		 do the increment in it.  */
+	      /* When the increment fits the original type do the increment
+		 in it.  If the original type wraps the product was computed
+		 in it.  Otherwise the unsigned product wraps, so test the
+		 exact product.  */
 	      if (TREE_CODE (res) == INTEGER_CST
-		  && int_fits_type_p (res, TREE_TYPE (chrecr)))
+		  && (utype == TREE_TYPE (chrecr)
+		      || (TREE_CODE (chrecr) == INTEGER_CST
+			  && TREE_CODE (x) == INTEGER_CST
+			  && wi::fits_to_tree_p (wi::to_widest (chrecr)
+						 * wi::to_widest (x),
+						 TREE_TYPE (chrecr)))))
 		{
 		  res = chrec_convert (TREE_TYPE (chrecr), res, NULL);
 		  res = chrec_fold_plus (type, chrecl, res);
@@ -1456,11 +1453,6 @@ convert_affine_scev (class loop *loop, tree type,
 	which would confuse optimizers that assume that this does not
 	happen.  */
   must_check_src_overflow = TYPE_PRECISION (ct) < TYPE_PRECISION (type);
-
-  /* MUST_CHECK_SRC_OVERFLOW implies chrec_convert_aggressive later
-     which can prove "no wrap" without assumptions.  */
-  if (!must_check_src_overflow)
-    nowrap_bound = NULL;
 
   enforce_overflow_semantics = (use_overflow_semantics
 				&& nowrap_type_p (type));

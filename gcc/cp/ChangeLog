@@ -1,3 +1,884 @@
+2026-12-18  Jason Merrill  <jason@redhat.com>
+
+	PR c++/129101
+	* pt.cc (tsubst_qualified_id): Pass KEEP_USING.
+	* semantics.cc (check_accessibility_of_qualified_id):
+	Don't ICE on USING_DECL.
+	* parser.cc (cp_parser_reflect_expression): Tell
+	cp_parser_lookup_name to keep_using.
+	* reflect.cc (get_reflection): Check CONST_DECL_USING_P.
+	* name-lookup.cc (extract_conversion_operator): Use
+	ovl_insert to preserve using-ness.
+	(get_class_binding_direct): Check linear search
+	for using.
+	(do_nonmember_using_decl): Keep using if -freflection.
+
+2026-12-18  Jason Merrill  <jason@redhat.com>
+
+	PR c++/124169
+	PR c++/129101
+	* search.cc (struct lookup_field_info): Replace want_type/keep_using
+	fields with want.
+	(lookup_member): Take want parm instead of want_type/keep_using.
+	(lookup_field_r): Adjust.
+	* name-lookup.cc (search_anon_aggr): Take want parm instead of
+	want_type/keep_using.
+	(maybe_strip_ovl, fields_linear_search): Likewise.
+	(name_independent_linear_search, strip_using_decl): Likewise.
+	(get_class_binding_direct, get_class_binding): Likewise.
+	(name_lookup::add_value, name_lookup::add_type): Adjust.
+	(name_lookup::process_binding): Adjust.
+	(name_lookup::search_unqualified): Adjust.
+	(lookup_class_binding): Adjust.
+	(lookup_qualified_name): Adjust.
+	(lookup_name): Adjust.
+	* cp-tree.h (lookup_member): Add inline overload
+	for want_type callers.
+	* name-lookup.h: Adjust.
+	* parser.cc: Adjust.
+
+2026-12-18  Marek Polacek  <polacek@redhat.com>
+	    Jason Merrill  <jason@redhat.com>
+
+	PR c++/124169
+	PR c++/129101
+	* cp-tree.h: Remove cp_preserve_using_decl.
+	(lookup_member): Adjust declaration.
+	(strip_using_decl): Likewise.
+	(lookup_maybe_add): Likewise.
+	* name-lookup.cc (search_anon_aggr): Make static.  New bool
+	parameter.  Pass it down to get_class_binding_direct.
+	(maybe_strip_ovl): New bool parameter.  Adjust callers.
+	(name_lookup::add_value): Check want & LOOK_want::KEEP_USING
+	instead of cp_preserve_using_decl.  Adjust strip_using_decl calls.
+	(name_lookup::add_type): Likewise.
+	(name_lookup::add_overload): Pass want to lookup_maybe_add.
+	(name_lookup::process_binding): Likewise.  Adjust calls to
+	strip_using_decl.
+	(fields_linear_search): New bool parameter.  Pass it down to
+	search_anon_aggr.  Adjust the call to strip_using_decl.
+	(name_independent_linear_search): Likewise.
+	(get_class_binding_direct): New bool parameter.  Pass it down to
+	name_independent_linear_search and fields_linear_search.
+	(get_class_binding): New bool parameter.  Pass it down to
+	get_class_binding_direct.
+	(strip_using_decl): New bool parameter.  If it's true, don't
+	strip USING_DECLs.  Don't check cp_preserve_using_decl.
+	(lookup_class_binding): Adjust the call to fields_linear_search.
+	(lookup_qualified_name): Check want instead of
+	cp_preserve_using_decl.  Adjust the call to lookup_member.
+	(lookup_name): Don't strip block-scope bindings if
+	want & LOOK_want::KEEP_USING.
+	(maybe_lazily_declare): Remove cp_preserve_using_decl override.
+	* name-lookup.h (LOOK_want): Add KEEP_USING.
+	(search_anon_aggr): Remove declaration.
+	(get_class_binding_direct): Adjust declaration.
+	(get_class_binding): Likewise.
+	* parser.cc: Remove cp_preserve_using_decl.
+	(cp_parser_reflection_name): Don't override
+	cp_preserve_using_decl.  Call cp_parser_lookup_name with
+	keep_using instead of cp_parser_lookup_name_simple.
+	(cp_parser_lookup_name): New bool parameter.  Use it.  Adjust
+	calls to lookup_qualified_name, lookup_member, and lookup_name.
+	* search.cc (struct lookup_field_info): Add keep_using.
+	(lookup_field_r): Pass lfi->keep_using to get_class_binding.
+	(lookup_member): New bool parameter.  Use it to set
+	lfi.keep_using.  Pass it to strip_using_decl.
+	* tree.cc (lookup_maybe_add): New bool parameter.  Use it instead
+	of cp_preserve_using_decl.
+	* module.cc (lazy_load_binding, lazy_load_pendings): Remove
+	cp_preserve_using_decl overrides.
+	* pt.cc (get_partial_spec_bindings): Likewise.
+
+2026-12-18  Jakub Jelinek  <jakub@redhat.com>
+	    Jason Merrill  <jason@redhat.com>
+
+	PR c++/129101
+	* name-lookup.cc (maybe_strip_ovl): New function.
+	(name_lookup::add_value): For cp_preserve_using_decl
+	if value or new_val is USING_DECL, temporarily disable
+	cp_preserve_using_decl, call strip_using_decl and if that results
+	value or TYPE_DECL for compatible typedef, override value to new_val.
+	(name_lookup::add_type): Similarly for types.
+	(name_lookup::process_binding): Add scope argument.
+	If cp_preserve_using_decl strip OVL_USING_P bits from
+	reflection_transparent_p OVERLOADs.
+	(name_lookup::process_module_binding): Add scope argument.  Pass it
+	through to process_binding.
+	(name_lookup::search_namespace_only): Adjust process_module_binding
+	and process_binding callers.
+	(name_lookup::search_unqualified): Use maybe_strip_ovl.
+	(maybe_lazily_declare): Temporarily clear cp_preserve_using_decl.
+	(pop_local_binding): Don't ICE during error recovery on NULL binding
+	for TYPE_DECL_WAS_UNNAMED.  Handle TYPE_DECLs vs. USING_DECLs for
+	those similarly to CONST_DECLs.  Handle both even in the _ case.
+	Don't crash if binding->value is NULL_TREE.  Instead of ignoring
+	the TYPE_DECL/CONST_DECL vs. USING_DECL, remove them from the
+	binding.
+	(supplement_binding): For flag_reflection and USING_DECL for
+	already present TYPE_DECL update binding->value but still result in
+	ok = false.  Move the name_independent_decl_p handling after the
+	USING_DECL handling.  Make sure ok is false even in the CONST_DECL
+	vs. USING_DECL flag_reflection case.
+	(update_binding): For name_independent_p call name_lookup::ambiguous
+	with old_bval rather than old.
+	(lookup_qualified_name): Use maybe_strip_ovl.
+	(lookup_name): Likewise.
+	* tree.cc (lookup_maybe_add): For cp_preserve_using_decl make sure to
+	preserve OVL_USING_P if FUNCTION_DECL has been found previously
+	without using decl and then with using d ecl.
+	* parser.cc (cp_parser_reflection_name): Use cp_parser_lookup_name
+	instead of cp_parser_lookup_name_simple, and don't call
+	cp_parser_name_lookup_error if ambiguous_decls is non-NULL.
+	(cp_parser_reflect_expression): Similarly.  Call
+	cp_parser_parse_definitely earlier but if it failed, make sure
+	not to do return get_reflection.  If cp_parser_reflection_name
+	succeed and result was USING_DECL of a TYPE_DECL, remember it and
+	fail tentative parse, and during ^^ type-id parsing if it consumed
+	same tokens as ^^ reflection-name in that case call get_reflection
+	on the USING_DECL.  Formatting fix.
+	* reflect.cc (get_reflection): Don't diagnose OVERLOAD with
+	OVL_USING_P set if not OVL_SINGLE_P.  Add complain argument defaulted
+	to tf_warning_or_error, guard all error_at calls with
+	if (complain & tf_error).  Pass complain to
+	resolve_nondeduced_context_or_error instead of tf_warning_or_error.
+	(eval_is_vararg_function): Use maybe_get_first_fn instead of
+	MAYBE_BASELINK_FUNCTIONS.
+	(eval_is_literal_operator): Change argument type from const_tree to
+	tree.  Call maybe_get_first_fn.
+	(namespace_members_of): Handle USING_DECL for CONST_DECL of an
+	anonymous enum.
+	* cp-tree.h (get_reflection): Add tsubst_flags_t argument defaulted
+	to tf_warning_or_error.
+	* pt.cc (tsubst_expr): Pass complain to get_reflection.
+	(most_specialized_partial_spec): Turn off cp_preserve_using_decl.
+	* module.cc (lazy_load_binding, lazy_load_pendings): Temporarily
+	disable cp_preserve_using_decl.
+
+2026-12-16  Adrian Herrmann  <adrian.herrmann.xyz@gmail.com>
+
+	PR c++/123970
+	* cp-gimplify.cc (cp_genericize_r) <case BIND_EXPR>: Remove
+	structured binding pack VAR_DECLs from BIND_EXPR_VARS and
+	BLOCK_VARS.
+
+2026-12-16  Jakub Jelinek  <jakub@redhat.com>
+
+	PR c++/127777
+	PR c++/121965
+	* constexpr.cc (cxx_eval_constant_expression): For DECL_EXPR
+	if switches (jump_target), call ctx->global->put_value for
+	vacuously initialized vars.
+
+2026-12-15  Jason Merrill  <jason@redhat.com>
+
+	* Make-lang.in (check-c++-all): Add 29.
+
+2026-12-14  Jason Merrill  <jason@redhat.com>
+
+	* decl.cc (grokdeclarator): Only allow requires/virt/contract on
+	outermost function declarator.
+	* parser.cc (cp_parser_direct_declarator): Extend comment.
+
+2026-12-14  Iain Sandoe  <iain@sandoe.co.uk>
+
+	PR c++/126811
+	PR c++/127395
+	PR c++/127439
+	PR c++/127573
+	PR c++/102990
+	* pt.cc (tsubst_expr): Allow for CONSTRUCTORS that may have a
+	mixture of lowered and to-be-substituted sub-trees.
+	* typeck2.cc (store_init_value): Revert the gating of tsubst
+	for CONSTRUCTOR trees.
+
+2026-12-14  Jason Merrill  <jason@redhat.com>
+
+	* parser.cc (cp_parser_type_id_1): Don't depend on flag_contracts
+	to set CP_PARSER_FLAGS_IN_TRAILING_RETURN.
+	(cp_parser_direct_declarator): Don't parse requires,
+	virt-specifier, and contract-specifier-seq if it's set.
+	(cp_parser_late_return_type_opt): Only parse the return type.
+	* decl.cc (grokdeclarator): Diagnose virt-specifier
+	or contract on non-function.
+	* contracts.h (get_contract_end_loc): Declare.
+	* contracts.cc (get_contract_end_loc): No longer static.
+
+2026-12-14  Jason Merrill  <jason@redhat.com>
+
+	* cxx-pretty-print.cc (cxx_pretty_printer::conditional_expression):
+	Separate second and third ?: argument with a colon and spaces around
+	it.
+
+2026-12-14  Jakub Jelinek  <jakub@redhat.com>
+
+	P3666R5
+	* parser.cc: Implement P3666R5 - Bit-precise integers.
+	(cp_keyword_starts_decl_specifier_p): Handle RID_BITINT.
+	(cp_parser_simple_type_specifier): Likewise.
+	(set_and_check_decl_spec_loc): Add "_BitInt" name.
+	* cp-tree.h (CP_INTEGRAL_CODE_P): Define.
+	(CP_INTEGRAL_TYPE_P): Use CP_INTEGRAL_CODE_P.
+	(INTEGRAL_CODE_P): Likewise.
+	(INTEGRAL_OR_ENUMERATION_TYPE_P): Use INTEGRAL_CODE_P.
+	(BITINT_PREC): Define.
+	(enum cp_decl_spec): Add ds_bitint.
+	(finish_bitint): Declare.
+	* typeck.cc (cp_common_type): Emit sorry when trying to
+	create common type for _Complex and _BitInt.  Handle the case
+	where at least one type is bit-precise and they have the same
+	precision.
+	(structural_comptypes): Handle BITINT_TYPE.
+	(cp_perform_integral_promotions): Likewise.
+	(cp_build_array_ref): Use CP_INTEGRAL_TYPE_P macro.  If idx
+	has BITINT_TYPE wider than sizetype, cast idx to sizetype.
+	(cp_build_binary_op): Use CP_INTEGRAL_CODE_P or INTEGRAL_CODE_P
+	macros where possible.  Handle BITINT_TYPE.
+	(cp_build_c_cast): Handle BITINT_TYPE.
+	(ptr_reasonably_similar): Likewise.
+	(finish_bitint): New function.
+	* decl.cc (reshape_init_array_1): Handle BITINT_TYPE.
+	(grokdeclarator): Likewise.
+	* pt.cc (find_parameter_packs_r): Likewise.
+	(tsubst): Likewise.
+	(uses_deducible_template_parms): Likewise.
+	(array_deduction_r): Likewise.
+	(unify): Likewise.
+	(dependent_type_p_r): Likewise.
+	* error.cc (dump_type): Likewise.
+	(dump_type_prefix): Likewise.
+	(dump_type_suffix): Likewise.
+	(dump_expr): Likewise.
+	* cxx-pretty-print.cc: Likewise.
+	* tree.cc: Include target.h.
+	(type_has_unique_obj_representations): Handle BITINT_TYPE.
+	(cp_walk_subtrees): Likewise.
+	* semantics.cc (finish_make_signed): Handle ENUMERAL_TYPE with
+	BITINT_TYPE as underlying type.
+	(handle_omp_for_class_iterator): Handle BITINT_TYPE.
+	* call.cc (null_ptr_cst_p): Likewise.
+	(build_list_conv): Likewise.
+	(standard_conversion): Likewise.
+	(build_conditional_expr): Likewise.
+	(convert_like_internal): Likewise.
+	(joust): Likewise.
+	* constexpr.cc (cxx_eval_bit_field_ref): Likewise.
+	(cxx_eval_outermost_constant_expr): Likewise.
+	* cvt.cc (build_expr_type_conversion): Likewise.
+	* init.cc (build_vec_init): Likewise.
+	* mangle.cc (write_type): Likewise.
+	(write_builtin_type): Likewise.
+	* class.cc (layout_class_type): Likewise.
+	* module.cc (trees_out::type_node, trees_in::tree_node): Likewise.
+
+2026-12-14  Jakub Jelinek  <jakub@redhat.com>
+
+	* cp-trait.def (MAKE_SIGNED, MAKE_UNSIGNED): New traits.
+	* semantics.cc (lowest_rank_type_for_size): New function.
+	(finish_make_signed): New function.
+	(finish_trait_type): Handle CPTK_MAKE_SIGNED and CPTK_MAKE_UNSIGNED.
+	* cp-tree.h (finish_make_signed): Declare.
+	* reflect.cc (eval_make_signed): Use finish_make_signed.
+
+2026-12-13  Jakub Jelinek  <jakub@redhat.com>
+
+	P4451R2
+	PR c++/129102
+	* parser.cc (CP_PARSER_FLAGS_IN_TRAILING_RETURN): New enumerator.
+	(cp_parser_declarator): Parse
+	flags & CP_PARSER_FLAGS_IN_TRAILING_RETURN as new last argument to
+	cp_parser_ptr_operator.
+	(cp_parser_ptr_operator): Add new argument defaulted to false.  If
+	it is true and cp_maybe_function_contract_specifier as well, just
+	call cp_parser_error instead of trying to tentatively parse a
+	pointer-to-member.
+	(cp_parser_type_id_1): If cp_parser_type_specifier_seq
+	returns true, don't try to tentatively parse abstract declarator.
+	If flag_contracts && is_trailing_return, pass
+	CP_PARSER_FLAGS_IN_TRAILING_RETURN rather than CP_PARSER_FLAGS_NONE
+	to cp_parser_declarator.
+	(cp_parser_type_specifier_seq): Change return type from void to
+	bool.  Don't call cp_maybe_function_contract_specifier if
+	type_specifier_seq->type is NULL and none of signed, unsigned, short,
+	long or _Complex were seen.  If cp_maybe_function_contract_specifier
+	returns true, return true from cp_parser_type_specifier_seq.  In all
+	other cases return false.
+	(cp_parser_assertion_control_specifier): New function.
+	(cp_parser_contract_assert): Parse optional
+	assertion-control-specifier.
+	(cp_maybe_function_contract_specifier): Parse it tentatively.
+	(cp_parser_function_contract_specifier): Parse optional
+	assertion-control-specifier.
+	(cp_parser_skip_to_end_of_template_parame): Handle CPP_OPEN_SPLICE
+	and CPP_CLOSE_SPLICE.
+	* contracts.cc (mismatched_contracts_p): Diagnose different
+	CONTRACT_EXPLICITLY_ENFORCED.
+	(grok_contract): Verify if mode (if non-NULL) is a valid
+	assertion control specifier, force a terminating semantics
+	and remember in CONTRACT_EXPLICITLY_ENFORCED flag that it was
+	explicit.
+	* cp-tree.h: Remove line mentioning CONTRACT_CONST, replace
+	with CONTRACT_EXPLICITLY_ENFORCED.
+	* contracts.h (CONTRACT_EXPLICITLY_ENFORCED): Define.
+
+2026-12-13  Jakub Jelinek  <jakub@redhat.com>
+	    Jason Merrill  <jason@redhat.com>
+
+	P4466R2
+	PR c++/129101
+	PR c++/128888
+	* name-lookup.cc: Implement C++26 P4466R2 - Selectively transparent
+	using-declarators (response to FI-067).
+	(reflection_transparent_p): New function.
+	(name_lookup::search_unqualified): If found and value is OVERLOAD,
+	for !cp_preserve_using_decl for known type pull out OVL_FUNCTION,
+	for cp_preserve_using_decl if reflection-transparent do similarly
+	or otherwise strip OVL_USING_P flag.
+	(pop_local_binding): For flag_reflection ignore decl being CONST_DECL
+	and binding->value being USING_DECL corresponding to it.
+	(strip_using_decl): Strip also reflection-transparent USING_DECLs.
+	(supplement_binding): For flag_reflection and USING_DECL for
+	already present CONST_DECL update binding->value.
+	(do_nonmember_using_decl): For flag_reflection create USING_DECLs
+	even for CONST_DECLs when value == lookup.value.
+	(lookup_qualified_name): If cp_preserve_using_decl if
+	reflection-transparent also pull out OVL_FUNCTION or strip
+	OVL_USING_P flag.
+	(lookup_name): When calling lookup.search_unqualified, don't
+	pull out OVL_FUNCTION from OVERLOAD.  When not calling
+	lookup.search_unqualified and val is OVERLOAD with OVL_USING_P
+	when cp_preserve_using_decl don't pull OVL_FUNCTION from it.
+	Formatting fix.
+	* search.cc (build_baselink): Set BASELINK_USING_P to true if
+	functions is OVERLOAD with OVL_USING_P set.
+	* cp-tree.h (BASELINK_USING_P): Define.
+	* reflect.cc (get_reflection): Also reject BASELINK with
+	BASELINK_USING_P flag.
+
+2026-12-13  Jakub Jelinek  <jakub@redhat.com>
+
+	PR c++/128633
+	* constexpr.cc (cxx_eval_conditional_expression): For COND_EXPR if
+	lval is vc_prvalue and val is bit-field, convert it to COND_EXPR type.
+
+2026-12-11  Wang Jinghao  <zheng.xianyuwang@gmail.com>
+
+	PR c++/125771
+	* typeck2.cc (disable_temp_cleanups_since): New function.
+	(split_nonconstant_init_1): Disable recursive-level cleanups when
+	the constructor is only partially split.
+
+2026-12-11  Jason Merrill  <jason@redhat.com>
+
+	* init.cc (build_vec_init): Expand cleanup comment.
+	* typeck2.cc (build_disable_temp_cleanup): Genericize comment.
+
+2026-12-10  Marek Polacek  <polacek@redhat.com>
+
+	PR c++/128850
+	* reflect.cc (eval_template_arguments_of): Strip BASELINKs.
+
+2026-12-10  Marek Polacek  <polacek@redhat.com>
+
+	PR c++/128425
+	* reflect.cc (eval_reflect_constant_string): Pass REFLECT_OBJECT
+	to get_reflection_raw.
+	(eval_reflect_constant_array): Likewise.
+
+2026-12-10  Uros Bizjak  <ubizjak@gmail.com>
+
+	PR target/129347
+	* cp-tree.h (DECL_FIELD_IS_BASE): Move to tree.h.
+	* module.cc (trees_out::core_bools): Write decl_field_is_base.
+	(trees_in::core_bools): Read decl_field_is_base.
+
+2026-12-09  Marek Polacek  <polacek@redhat.com>
+
+	PR c++/125820
+	* constexpr.cc (find_immediate_fndecl): Remove.
+	(cxx_eval_outermost_constant_expr): Don't call it.
+	* cp-gimplify.cc (struct cp_fold_data): New member decl.
+	Initialize it.
+	(taking_address_of_imm_fn_error): No longer static.  New parameter
+	with a default argument.  Use emit_diagnostic instead of error_at.
+	(cp_fold_immediate_r): Do not check flag_reflection before clearing
+	consteval-only DECL_EXPRs.  Consider consteval-only values
+	escalating and diagnose them with check_out_of_consteval_use.
+	Remove unreachable code calling taking_address_of_imm_fn_error.
+	<case BIND_EXPR>: New.  Don't walk the initializer of a constexpr
+	variable.
+	<case INIT_EXPR>: New.  Pass down the decl we're initializing.
+	(cp_genericize_r): Use NULL_TREE instead of NULL.
+	<case ADDR_EXPR>: If check_out_of_consteval_use returns true,
+	overwrite *stmt_p and clear *walk_subtrees.
+	<case BIND_EXPR>: Don't check flag_reflection.
+	(cp_fold_non_odr_use_1): If we've folded to a PTRMEM_CST, copy
+	it and set a new location.
+	(cp_fully_fold_init): New tree parameter.  Use it.
+	* cp-tree.h (cp_fully_fold_init): Adjust declaration.
+	(taking_address_of_imm_fn_error): Declare.
+	(check_out_of_consteval_use): Adjust declaration.
+	* decl.cc (make_rtl_for_nonlocal_decl): Adjust a comment.
+	(cp_finish_decl): Remove an assert.
+	* reflect.cc (immediate_fn_of): New.
+	(consteval_only_value_p): Return true if immediate_fn_of.
+	(type_can_have_consteval_only_values): New.
+	(consteval_only_p): Don't check flag_reflection.  Return
+	early if the tree can't be consteval-only.  Return false
+	for DECL_VIRTUAL_P or DECL_TINFO_P or
+	!DECL_DECLARED_CONSTEXPR_P.  Use tparm_object_argument for
+	DECL_NTTP_OBJECT_P.  Return early if not C++20.
+	(check_out_of_consteval_use): New tree parameter.  Don't check
+	flag_reflection.  Return early if not C++20.  Adjust diagnostics.
+	* typeck2.cc (store_init_value): Don't call cp_fully_fold_init
+	on the initializer of a constexpr variable.  Pass decl to
+	cp_fully_fold_init and check_out_of_consteval_use.  Don't call
+	check_out_of_consteval_use if the value was evaluated to
+	error_mark_node.  Don't emit the "is initialized with"
+	diagnostic here.
+
+2026-12-09  Marek Polacek  <polacek@redhat.com>
+
+	PR c++/126870
+	* decl.cc (cp_make_fname_decl): Don't set
+	DECL_INITIALIZED_BY_CONSTANT_EXPRESSION_P.
+	* decl2.cc (decl_constant_var_p): Check DECL_INITIAL.
+
+2026-12-09  Adrian Herrmann  <adrian.herrmann.xyz@gmail.com>
+
+	PR c++/129229
+	* module.cc (module_state::write_location): Use >= instead of > when
+	checking half-open bounds of macro and ordinary remapped spans.
+
+2026-12-09  Chung-Lin Tang  <cltang@baylibre.com>
+
+	* semantics.cc (finish_omp_clauses): Adjust to set 'remove = true' upon error.
+
+2026-12-08  Marek Polacek  <polacek@redhat.com>
+
+	PR c++/128540
+	* cxx-pretty-print.cc (pp_cxx_splice_expr): New.
+	(cxx_pretty_printer::primary_expression) <case SPLICE_EXPR>: New
+	case.
+	(cxx_pretty_printer::unary_expression) <case REFLECT_EXPR>: Don't
+	print a space after ^^.
+	(cxx_pretty_printer::expression) <case SPLICE_EXPR>: Add, call
+	primary_expression.
+	(pp_cxx_namespace_alias_definition): Handle dependent namespaces.
+	* error.cc (dump_expr) <case SPLICE_EXPR>: Maybe print the leading
+	"template".
+
+2026-12-08  Adrian Herrmann  <adrian.herrmann.xyz@gmail.com>
+
+	PR c++/127173
+	* contracts.cc (maybe_apply_function_contracts): Check
+	use_eh_spec_block instead of TYPE_NOEXCEPT_P, allow EH_SPEC_BLOCK
+	as well as MUST_NOT_THROW_EXPR, pop DECL_SAVED_TREE before
+	pushing the replacement list, share apply_preconditions, and
+	rebalance lambda/EH statement lists after finish_compound_stmt.
+
+2026-12-07  Adrian Herrmann  <adrian.herrmann.xyz@gmail.com>
+
+	PR c++/129232
+	* contracts.cc (remap_dummy_this): Forward-declare, guard with
+	DECL_IOBJ_MEMBER_FUNCTION_P, and use cp_walk_tree.
+	(remap_retval): Guard error/missing condition or var, use
+	cp_walk_tree, and clear POSTCONDITION_IDENTIFIER after remapping.
+	(apply_preconditions): Call remap_dummy_this.
+	(apply_postconditions): Call remap_dummy_this and remap_retval.
+	(remap_and_emit_conditions): Call remap_dummy_this for condfn.
+
+2026-12-03  Marek Polacek  <polacek@redhat.com>
+
+	PR c++/129115
+	* pt.cc (for_each_template_parm_r): Handle SPLICE_EXPR as
+	non-deduced context.
+	(unify): Handle SPLICE_SCOPE.
+	* reflect.cc (make_splice_scope): SET_TYPE_STRUCTURAL_EQUALITY.
+	* typeck.cc (structural_comptypes): Handle SPLICE_SCOPE.
+
+2026-12-03  Jakub Jelinek  <jakub@redhat.com>
+
+	P3568R4
+	PR c++/129104
+	* parser.cc: Implement C++29 P3568R4 - break label; and continue label;
+	Include spellcheck.h.
+	(cp_parser_new): Clear parser->loop_names and parser->loop_names_hash.
+	(cp_parser_lambda_expression): Temporarily override those.
+	(get_before_labels): New function.
+	(struct loop_names_sentinel): New RAII class.
+	(cp_parser_statement): Add variable of that type.  Pass result of
+	get_before_labels to cp_parser_selection_statement,
+	cp_parser_iteration_statement and cp_parser_expansion_statement and
+	cp_parser_pragma.
+	(cp_parser_label_for_labeled_statement): Only diagnose identifier
+	labels in expansion stmt body for C++26 and earlier.  For C++29
+	if parser->loop_names is not empty add label to that vector and
+	update parser->loop_names_hash accordingly if needed.
+	(cp_update_loop_names_hash, cp_get_loop_names, cp_release_loop_names,
+	finish_bc_name): New functions.
+	(cp_parser_selection_statement): Add before_labels argument.  For
+	RID_SWITCH call cp_get_loop_names before parsing, set
+	SWITCH_STMT_NAME, or in IN_NAMED_STMT into parser->in_statement
+	before parsing body, set LABEL_DECL_LOOP_SWITCH_NAME_VALID
+	before parsing switch body and clear it after that and at the end
+	clear SWITCH_STMT_NAME if unused, otherwise clear
+	SWITCH_STMT_NO_BREAK_P.
+	(cp_parser_iteration_statement): Add before_labels argument.  Call
+	cp_get_loop_names before parsing, set {WHILE,DO,FOR,RANGE_FOR}_NAME,
+	or in IN_NAMED_STMT into parser->in_statement before parsing bodies,
+	set LABEL_DECL_LOOP_SWITCH_NAME_VALID before parsing loop body and
+	clear it after that and at the end clear *_NAME if unused.
+	(cp_parser_expansion_statement): Add before_labels argument.  Call
+	cp_get_loop_names before parsing, set TEMPLATE_FOR_NAME, or in
+	IN_NAMED_STMT into parser->in_statement before parsing body, set
+	LABEL_DECL_LOOP_SWITCH_NAME_VALID before parsing expansion stmt body
+	and clear it after that and at the end clear TEMPLATE_FOR_NAME if
+	unused.  Fix comment typo.
+	(cp_parser_jump_statement): Also ignore IN_NAMED_STMT bit.  Parse
+	identifier after break or continue keywords.
+	(cp_parser_declaration): Adjust cp_parser_pragma caller.
+	(cp_parser_toplevel_declaration): Likewise.
+	(cp_parser_member_specification_opt): Likewise.
+	(cp_parser_function_definition_after_declarator): Temporarily override
+	parser->loop_names and parser->loop_names_hash.
+	(cp_parser_objc_interstitial_code): Adjust cp_parser_pragma caller.
+	(cp_parser_omp_loop_nest): Likewise.
+	(cp_parser_omp_declare_simd): Likewise.
+	(cp_maybe_parse_omp_decl): Likewise.
+	(cp_parser_omp_metadirective): Likewise.
+	(cp_parser_pragma): Add before_labels argument, pass it down to
+	cp_parser_iteration_statement.
+	* cp-tree.h (LABEL_DECL_LOOP_NAME, LABEL_DECL_SWITCH_NAME,
+	LABEL_DECL_LOOP_SWITCH_NAME_VALID, LABEL_DECL_LOOP_SWITCH_NAME_USED,
+	LABEL_DECL_IN_TEMPLATE_FOR_P, RANGE_FOR_NAME, TEMPLATE_FOR_NAME):
+	Define.
+	(maybe_lookup_label): Declare.
+	* parser.h (IN_NAMED_STMT): Define.
+	(struct cp_parser): Add loop_names and loop_names_hash members.
+	* pt.cc (tsubst_stmt): Handle FOR_NAME, RANGE_FOR_NAME, WHILE_NAME,
+	DO_NAME, TEMPLATE_FOR_NAME, BREAK_NAME, CONTINUE_NAME,
+	SWITCH_STMT_NAME.  For LABEL_EXPR with LABEL_DECL_LOOP_NAME or
+	LABEL_DECL_SWITCH_NAME LABEL_DECL copy those flags and
+	register_local_specialization and also copy
+	LABEL_DECL_IN_TEMPLATE_FOR_P and TREE_USED flag.  Adjust
+	TEMPLATE_FOR_STMT build_stmt call.
+	(struct expansion_stmt_bc): Add name, break_name and in_loop members.
+	(expansion_stmt_find_bc_r): Walk WHILE_BODY, FOR_BODY, DO_BODY or
+	TEMPLATE_FOR_BODY if bc_data->name, with bc_data->in_loop temporarily
+	set.  Walk SWITCH_STMT_BODY with bc_data->in_switch temporarily set
+	even if bc_data->name.  Handle BREAK_NAME and CONTINUE_NAME.
+	(finish_expansion_stmt): Initialize bc_data.name, bc_data.break_name
+	and bc_data.in_loop.  Create do ... while (0) loop even if just
+	bc_data.break_name is non-NULL, in that case set DO_NAME.
+	* decl.cc (struct named_label_entry): Add goto_locus, other_label_locus
+	and ambiguous members.
+	(adjust_backward_gotos): Don't call adjust_backward_goto on LABEL_EXPRs
+	with LABEL_DECLs if they are ambiguous and not the ent->label_decl.
+	(pop_labels): If label has DECL_CHAIN, call check_label_used on all
+	chained labels and set DECL_CHAIN of the last one to previous
+	BLOCK_VARS.
+	(lookup_label): For C++29 diagnose references to ambiguous labels
+	or labels in template for bodies.
+	(maybe_lookup_label): New function.
+	(mark_label_addressed): When setting addressed for the first time,
+	also remember input_location in ent->goto_locus.
+	(check_goto_1): Set ent->goto_locus if unset.
+	(define_label): For C++29 don't diagnose duplicate labels with the
+	exception of __label__ labels, instead diagnose previous goto or
+	&&label and return a new LABEL_DECL and set ent->ambiguous.  Chain
+	the new LABEL_DECL to DECL_CHAIN of ent->label_decl.  For C++29
+	and labels defined in expansion stmt body diagnose previous goto to it
+	and set LABEL_DECL_IN_TEMPLATE_FOR_P flag.
+	* cp-tree.def (RANGE_FOR_STMT): Add another operand - RANGE_FOR_NAME.
+	(TEMPLATE_FOR_STMT): Add another operand - TEMPLATE_FOR_NAME.
+	* constexpr.cc (cxx_eval_loop_expr): For breaks in named loops, check
+	if BREAK_STMT argument matches it.  Similarly for continues in named
+	loops, though in those cases also don't clear *jump_target for
+	LABEL_DECLs.  In cleanup_cond evaluate cleanup into separate jmp_target
+	and merge_jump_target afterwards.
+	(cxx_eval_switch_expr): For breaks in named switches, check if
+	BREAK_STMT argument matches it.
+	(check_for_return_continue): For CONTINUE_NAME or BREAK_NAME set
+	could_throw.
+	(potential_constant_expression_1): When trying to clear *jump_target
+	at the end of handling loops, don't clear it if it is BREAK_STMT or
+	CONTINUE_STMT referencing some outer named loop or switch.
+	* coroutines.cc (struct replace_continue_data): New type.
+	(replace_continue): Handle CONTINUE_STMT with NULL CONTINUE_NAME when
+	not nested inside of some other loop or CONTINUE_STMT with
+	CONTINUE_NAME matching the FOR_NAME of outermost FOR_STMT being
+	lowered.  For nested loops walk everything but their body and when
+	FOR_NAME on the loop being lowered is non-NULL, also on the bodies but
+	with a flag then.  Don't ignore subtrees of ASM_EXPR.
+	(await_statement_walker): Pass different argument to cp_walk_tree with
+	replace_continue.
+	* semantics.cc (begin_range_for_stmt): Adjust build_stmt call for
+	new RANGE_FOR_STMT operand.
+
+2026-12-01  Sendao Yan  <yansendao@126.com>
+
+	PR c++/129187
+	* decl.cc (duplicate_decls): Keep an imported variable template with
+	a deduced type when it is redeclared with an undeduced placeholder.
+
+2026-12-01  Joseph Myers  <josmyers@redhat.com>
+
+	PR c/96570
+	* cvt.cc (type_promotes_to): Preserve no_implicit_truncation
+	attribute.
+	* typeck.cc (cp_build_binary_op): Disable -Wconversion-attribute
+	for conversion in arithmetic.
+
+2026-11-30  Jakub Jelinek  <jakub@redhat.com>
+
+	* metafns.gperf (enum metafn_code): Add METAFN_IS_APPLICABLE_TYPE,
+	METAFN_IS_NOTHROW_APPLICABLE_TYPE and METAFN_APPLY_RESULT.
+	(enum metafn_kind): Add METAFN_KIND_INFO_TINFO_TINFO.
+	(is_applicable_type, is_nothrow_applicable_type, apply_result): New
+	metafunctions.
+	* reflect.cc (eval_is_applicable_type, eval_apply_result): New
+	functions.
+	(process_metafunction): Handle METAFN_IS_APPLICABLE_TYPE,
+	METAFN_IS_NOTHROW_APPLICABLE_TYPE and METAFN_APPLY_RESULT.
+	* metafns.h: Regenerate.
+
+2026-11-27  Mishmish Dev  <mishmish@mishmish.dev>
+
+	PR c++/124977
+	* pt.cc (tsubst_pack_expansion): Mark the underlying structured
+	binding declaration as read when expanding an empty pack.
+
+2026-11-27  Jakub Jelinek  <jakub@redhat.com>
+
+	P3861R1
+	* tree.cc: Implement C++26 P3861R1 - Pragmatic approach to standard
+	structural types.
+	(structural_type_p): Ignore TREE_PRIVATE or TREE_PROTECTED on bases
+	and members on class types with gnu::structural_type attribute.
+	(handle_structural_type_attribute): New function.
+	(cxx_gnu_attributes): Add entry for gnu::structural_type.
+
+2026-11-26  Ivan Lazaric  <ivan.lazaric1@gmail.com>
+
+	PR c++/128386
+	* cp-gimplify.cc (cp_genericize_r) <case BIND_EXPR>:
+	Remove consteval-only variables before sanitizer checks.
+
+2026-11-26  Jakub Jelinek  <jakub@redhat.com>
+
+	PR c++/128970
+	* cp-gimplify.cc (cp_fold) <case COND_EXPR>: If op1 and/or op2
+	are bit-fields, promote them to TREE_TYPE (x) before folding instead
+	of trying to fix it after folding.
+
+2026-11-26  Jakub Jelinek  <jakub@redhat.com>
+
+	PR middle-end/128459
+	* parser.cc (cp_parser_postfix_expression): Handle
+	RID_BUILTIN_BITCOMPRESSG and RID_BUILTIN_BITEXPANDG.
+	* typeck.cc (build_x_bitcompressg_bitexpandg): New function.
+	* cp-tree.h (build_x_bitcompressg_bitexpandg): Declare.
+	* pt.cc (tsubst_expr): Handle IFN_BITCOMPRESS and IFN_BITEXPAND.
+	* mangle.cc (write_expression): Likewise.
+	* cp-objcp-common.cc (names_builtin_p): Handle
+	RID_BUILTIN_BITCOMPRESSG and RID_BUILTIN_BITEXPANDG.
+	* cp-gimplify.cc (cp_gimplify_expr): Handle IFN_BITCOMPRESS and
+	IFN_BITEXPAND.
+	* constexpr.cc (cxx_eval_internal_function): Likewise.
+	(potential_constant_expression_1): Likewise.
+
+2026-11-25  Marek Polacek  <polacek@redhat.com>
+
+	PR c++/128941
+	* decl2.cc (maybe_make_one_only): Turn the consteval_only_p
+	assert into a condition and return early if it's true.
+	(mark_needed): Likewise.
+
+2026-11-22  Arsen Arsenović  <aarsenovic@baylibre.com>
+
+	PR target/128734
+	* cp-objcp-common.cc (cp_type_quals_as_set): Remove.
+	* cp-objcp-common.h (cp_type_quals_as_set): Remove.
+	(LANG_HOOKS_TREE_DUMP_TYPE_QUALS_FN): Leave as default.
+
+2026-11-20  Marek Polacek  <polacek@redhat.com>
+
+	PR c++/128855
+	* reflect.cc (eval_reflect_constant): Set *non_constant_p after
+	giving an error.  Guard the error_at call with
+	cxx_constexpr_quiet_p.
+	(eval_reflect_object): Likewise.  Print type rather than
+	TREE_TYPE (type) in the error.
+	(eval_reflect_function): Likewise.
+
+2026-11-20  Marek Polacek  <polacek@redhat.com>
+
+	* reflect.cc (get_meta_exception_object): Set *non_constant_p
+	after giving an error.
+
+2026-11-19  Jason Merrill  <jason@redhat.com>
+
+	* constexpr.cc (modifiable_tracker): Add push parm to ctor.
+	(cxx_eval_constant_expression): Pass it.
+	(is_within_lifetime, cxx_eval_store_expression): Always show
+	decl location.
+	(check_for_failed_contracts): Evaluate within ctx.
+	(cxx_eval_outermost_constant_expr): Reevaluation might succeed.
+
+2026-11-18  Marek Polacek  <polacek@redhat.com>
+
+	* reflect.cc (eval_data_member_spec): Free ostr.text.
+	(eval_exception__S_exception_cvt_tofrom_utf8): Don't add 1 to
+	TREE_STRING_LENGTH.
+
+2026-11-17  Jakub Jelinek  <jakub@redhat.com>
+
+	PR c++/128508
+	* method.cc (build_invoke): Handle ARRAY_TYPE like POINTER_TYPE
+	due to array to pointer decay.
+
+2026-11-13  Jason Merrill  <jason@redhat.com>
+
+	* decl2.cc (c_parse_final_cleanups): Build contract wrappers
+	after finish_module_processing.
+
+2026-11-12  Jason Merrill  <jason@redhat.com>
+
+	* contracts.cc (lookup_std_type): Set TREE_PUBLIC.
+	(lookup_std_contracts_type): Likewise.
+	* decl.cc (cxx_init_operator_new_delete_decls): Likewise.
+
+2026-11-12  Jason Merrill  <jason@redhat.com>
+
+	PR c++/119497
+	* constexpr.cc (check_for_failed_contracts): Add context.
+	(cxx_eval_constant_expression): Refactor contract handling.
+	Diagnose now if diagnosing.
+	(cxx_eval_outermost_constant_expr): Re-evaluate to diagnose
+	contract violations if otherwise constant.
+
+2026-11-12  Jason Merrill  <jason@redhat.com>
+
+	* g++spec.cc (lang_specific_driver): Also set need_experimental
+	for C++26 and C++29.
+
+2026-11-12  Jason Merrill  <jason@redhat.com>
+
+	* call.cc (splice_viable): Strict if -fdiagnostics-all-candidates.
+
+2026-11-12  Jason Merrill  <jason@redhat.com>
+
+	PR c++/128532
+	PR c++/127516
+	* decl.cc (reshape_init_r): Also treat a vector as aggregate.
+	(reshape_init): The old designated initializer extension
+	allows designators with brace elision.
+
+2026-11-11  Matt Turner  <mattst88@gmail.com>
+
+	PR c/125418
+	* decl.cc (duplicate_decls): Call weak_decl_tls_model for a weak
+	thread-local variable.
+
+2026-11-10  Arsen Arsenović  <aarsenovic@baylibre.com>
+
+	* call.cc (strip_top_quals): Use TYPE_UNQUALIFIED instead of 0.
+	(standard_conversion): Update to use qualifier_set APIs.
+	* class.cc (build_simple_base_path): Update to use qualifier_set
+	instead of int.
+	* cp-objcp-common.h (cp_type_quals_as_set): New.
+	(LANG_HOOKS_TREE_DUMP_TYPE_QUALS_FN): Use the above.
+	* cp-objcp-common.cc (cp_type_quals_as_set): New.  Wraps
+	cp_type_quals, to converting its cv_qualifier to qualifier_set.
+	* cp-tree.h (cp_cv_quals): Change to be cv_qualifier.
+	(build_stub_type): Update to receive cv_qualifier.
+	(cp_build_qualified_type): Ditto.
+	(cp_type_quals): Update to return cv_qualifier.
+	(type_memfn_quals): Ditto.
+	(cp_apply_type_quals_to_decl): Update to take cv_qualifier.
+	* decl.cc (get_type_quals): Update to use and return
+	cv_qualifier.
+	(cp_finish_decomp): Replace usages of TYPE_QUALS with
+	cp_type_quals.
+	(grokdeclarator): Update to use cv_qualifier.
+	(grokparms): Use TYPE_UNQUALIFIED instead of literal zero.
+	* error.cc (dump_lambda_function): Update to use qualifier_set
+	APIs.
+	* mangle.cc (write_CV_qualifiers_for_type): Ditto.
+	* method.cc (do_build_copy_constructor): Update to use
+	cv_qualifier instead of int.
+	(do_build_copy_assign): Ditto.
+	(build_stub_type): Update to receive cv_qualifier.
+	(get_copy_ctor): Update to use cv_qualifier instead of int.
+	(get_copy_assign): Ditto.
+	(walk_field_subobs): Update to receive cv_qualifier.
+	(synthesized_method_base_walk): Ditto.
+	(synthesized_method_walk): Ditto.
+	(implicitly_declare_fn): Update to use cv_qualifier.
+	* module.cc (trees_in::tree_node): Cast read-in qualifiers to
+	cv_qualifier.
+	* pt.cc (tsubst): Update to use cv_qualifier instead of int.
+	(resolve_typename_type): Ditto.
+	* reflect.cc (type_of): Ditto.
+	(eval_remove_volatile): Ditto.
+	(eval_add_const): Ditto.
+	(eval_add_volatile): Ditto.
+	(eval_add_cv): Ditto.
+	(eval_make_signed): Ditto.
+	* semantics.cc (finish_non_static_data_member): Ditto.
+	(finish_decltype_type): Ditto.
+	* tree.cc (c_build_qualified_type): Update to receive
+	qualifier_set, in line with original.
+	(cp_build_qualified_type): Update to receive qualifier_set.
+	(cp_check_qualified_type): Update to receive cv_qualifier.
+	(cv_unqualified): Update to use cv_qualifier.
+	(build_cp_fntype_variant): Ditto.
+	(maybe_dummy_object): Ditto.
+	* typeck.cc (original_type): Ditto.
+	(composite_pointer_type_r): Ditto.
+	(merge_types): Ditto.
+	(build_class_member_access_expr): Ditto.
+	(cp_type_quals): Update to return cv_qualifier.
+	(type_memfn_quals): Ditto.
+	(cp_apply_type_quals_to_decl): Update to receive cv_qualifier.
+	(casts_away_constness_r): Use cv_qualifier instead of int for
+	representing CV-qualification.
+
+2026-11-10  Waffl3x  <waffl3x@baylibre.com>
+
+	PR c/122892
+	* semantics.cc (finish_omp_allocate): Reject
+	omp_{cgroup,pteam,thread}_mem_alloc for static vars.
+
+2026-11-10  Waffl3x  <waffl3x@baylibre.com>
+
+	* parser.cc (cp_parser_omp_allocate): Add diagnostics, wrap a
+	location into allocator and alignment clause exprs.
+	* semantics.cc: Include gcc-rich-location.h.
+	(finish_omp_allocate): Improve and add diagnostics.
+
+2026-11-10  Waffl3x  <waffl3x@baylibre.com>
+
+	* constexpr.cc (cxx_eval_constant_expression)
+	<case OMP_ALLOCATE>: New.
+	(potential_constant_expression_1) <case OMP_ALLOCATE>: New.
+	* cp-tree.def (OMP_ALLOCATE): New tree code.
+	* cp-tree.h (OMP_ALLOCATE_VARS): Define.
+	(OMP_ALLOCATE_ALLOCATOR): Define.
+	(OMP_ALLOCATE_ALIGN): Define.
+	(finish_omp_allocate): New declaration.
+	* parser.cc (cp_parser_omp_allocate): Rework, remove sorry, call
+	finish_omp_allocate.
+	* pt.cc (tsubst_stmt) <case OMP_ALLOCATE>: New.
+	* semantics.cc (finish_omp_allocate): New definition.
+
+2026-11-10  Waffl3x  <waffl3x@baylibre.com>
+
+	* parser.cc (cp_parser_omp_construct)
+	<case PRAGMA_OMP_ALLOCATE>: Remove.
+	(cp_parser_pragma): Add comments.
+
 2026-11-07  Jakub Jelinek  <jakub@redhat.com>
 
 	PR middle-end/128111

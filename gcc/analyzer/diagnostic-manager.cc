@@ -323,21 +323,8 @@ private:
   const shortest_paths<eg_traits, exploded_path> &m_sep;
 };
 
-/* When we're building the exploded graph we want to simplify
-   overly-complicated symbolic values down to "UNKNOWN" to try to avoid
-   state explosions and unbounded chains of exploration.
-
-   However, when we're building the feasibility graph for a diagnostic
-   (actually a tree), we don't want UNKNOWN values, as conditions on them
-   are also unknown: we don't want to have a contradiction such as a path
-   where (VAL != 0) and then (VAL == 0) along the same path.
-
-   Hence this is an RAII class for temporarily disabling complexity-checking
-   in the region_model_manager, for use within
-   epath_finder::explore_feasible_paths.
-
-   We also disable the creation of unknown_svalue instances during feasibility
-   checking, instead creating unique svalues, to avoid paradoxes in paths.  */
+/* This is an RAII class for use within epath_finder::explore_feasible_paths.
+   to set/clear the checking_feasibility_p () flag in region_model_manager.  */
 
 class auto_checking_feasibility
 {
@@ -799,7 +786,8 @@ saved_diagnostic::dump_as_dot_node (pretty_printer *pp) const
 {
   dump_dot_id (pp);
   pp_printf (pp,
-	     " [shape=none,margin=0,style=filled,fillcolor=\"red\",label=\"");
+	     (" [shape=none,margin=0,style=filled,fillcolor=\"red\","
+	      "fontname=\"Monospace\",label=\""));
   pp_write_text_to_stream (pp);
 
   /* Node label.  */
@@ -820,7 +808,7 @@ saved_diagnostic::dump_as_dot_node (pretty_printer *pp) const
   if (m_sval)
     {
       pp_string (pp, "sval: ");
-      m_sval->dump_to_pp (pp, true);
+      m_sval->symbolic::node::dump_to_pp (pp);
       pp_newline (pp);
     }
   if (m_best_epath)
@@ -1376,6 +1364,13 @@ public:
     if (sd->m_ploc.m_fixer_for_epath)
       sd->m_ploc.m_fixer_for_epath->fixup_for_epath (*epath, sd->m_ploc);
 
+    /* If we still don't have a location for the diagnostic, walk backwards
+       along the exploded_path until we find the first suitable enode with
+       a usable location, and use that.  */
+    if (!useful_location_p (sd->m_ploc.m_event_loc_info.m_loc))
+      if (auto *enode = epath->get_final_enode_with_useful_location ())
+	sd->m_ploc.m_event_loc_info = event_loc_info (enode);
+
     dedupe_key *key = new dedupe_key (*sd);
     if (saved_diagnostic **slot = m_map.get (key))
       {
@@ -1695,10 +1690,10 @@ dump_to_logger (const T &obj,
 
   text_art::style::id_t tree_style_id (sm.get_or_create_id (tree_style));
 
-  text_art::dump_widget_info dwi (sm, *theme, tree_style_id);
-  if (auto w = obj.make_dump_widget (dwi))
+  symbolic::node_dump_state nds (sm, *theme, tree_style_id, true, true);
+  if (auto w = obj.make_dump_widget (nds))
     {
-      text_art::canvas c (w->to_canvas (dwi.m_sm));
+      text_art::canvas c (w->to_canvas (nds.m_sm));
       logger->log_canvas (c);
     }
 
@@ -1798,6 +1793,11 @@ make_raw_dst_region_model (logger *logger,
 			   const supergraph &sg)
 {
   LOG_SCOPE (logger);
+
+  /* Update cfun and input_location in case of an ICE: make it easier to
+     track down which source construct we're failing to handle.  */
+  auto_cfun sentinel (eedge->m_src->get_function ());
+  input_location = eedge->m_src->get_location ();
 
   region_model_context *const ctxt = nullptr;
 
@@ -1910,15 +1910,15 @@ diagnostic_manager::annotate_exploded_path (const path_builder &pb,
      rewind state.  */
   std::vector<region_model> src_models;
   std::vector<region_model> dst_models;
-  for (int idx = 0; idx < epath.m_elements.size (); ++idx)
+  for (unsigned int idx = 0; idx < epath.m_elements.size (); ++idx)
     {
       auto eedge = epath.m_elements[idx].m_eedge;
       if (logger)
-	logger->log ("edge[%i]: considering EN %i -> EN %i",
+	logger->log ("edge[%u]: considering EN %i -> EN %i",
 		     idx,
 		     eedge->m_src->m_index,
 		     eedge->m_dest->m_index);
-      region_model src_model (pb.get_ext_state ().get_model_manager ());
+      region_model src_model (pb.get_ext_state ().get_node_manager ());
       if (idx > 0)
 	src_model = dst_models[idx - 1];
       src_models.push_back (src_model);
@@ -2019,12 +2019,12 @@ diagnostic_manager::build_emission_path (const path_builder &pb,
 	{
 	default:
 	  continue;
-	case MEMSPACE_CODE:
-	case MEMSPACE_GLOBALS:
-	case MEMSPACE_READONLY_DATA:
+	case memory_space::code:
+	case memory_space::globals:
+	case memory_space::read_only_data:
 	  {
-	    const region *base_reg = reg->get_base_region ();
-	    if (tree decl = base_reg->maybe_get_decl ())
+	    const cluster_region *cluster_reg = reg->get_cluster_region ();
+	    if (tree decl = cluster_reg->maybe_get_decl ())
 	      if (DECL_P (decl)
 		  && useful_location_p (DECL_SOURCE_LOCATION (decl)))
 		{
@@ -2086,13 +2086,13 @@ diagnostic_manager::add_event_on_final_node (const path_builder &pb,
 	bool emitted = false;
 	FOR_EACH_VEC_ELT (interest->m_region_creation, i, reg)
 	  {
-	    const region *base_reg = reg->get_base_region ();
+	    const cluster_region *cluster_reg = reg->get_cluster_region ();
 	    const svalue *old_extents
-	= src_model->get_dynamic_extents (base_reg);
+	      = src_model->get_dynamic_extents (cluster_reg);
 	    const svalue *new_extents
-	= dst_model->get_dynamic_extents (base_reg);
+	      = dst_model->get_dynamic_extents (cluster_reg);
 	    if (old_extents == nullptr && new_extents != nullptr)
-	      switch (base_reg->get_kind ())
+	      switch (cluster_reg->get_kind ())
 		{
 		default:
 		  break;
@@ -2350,8 +2350,9 @@ diagnostic_manager::add_events_for_eedge (const path_builder &pb,
 	    if (const frame_region *frame = reg->maybe_get_frame_region ())
 	      if (frame->get_fndecl () == dst_point.get_fndecl ())
 		{
-		  const region *base_reg = reg->get_base_region ();
-		  if (tree decl = base_reg->maybe_get_decl ())
+		  const cluster_region *cluster_reg
+		    = reg->get_cluster_region ();
+		  if (tree decl = cluster_reg->maybe_get_decl ())
 		    if (DECL_P (decl)
 			&& useful_location_p (DECL_SOURCE_LOCATION (decl)))
 		      {
@@ -2380,13 +2381,13 @@ diagnostic_manager::add_events_for_eedge (const path_builder &pb,
 	  const region *reg;
 	  FOR_EACH_VEC_ELT (interest->m_region_creation, i, reg)
 	    {
-	      const region *base_reg = reg->get_base_region ();
+	      const cluster_region *cluster_reg = reg->get_cluster_region ();
 	      const svalue *old_extents
-		= src_model->get_dynamic_extents (base_reg);
+		= src_model->get_dynamic_extents (cluster_reg);
 	      const svalue *new_extents
-		= dst_model->get_dynamic_extents (base_reg);
+		= dst_model->get_dynamic_extents (cluster_reg);
 	      if (old_extents == nullptr && new_extents != nullptr)
-		switch (base_reg->get_kind ())
+		switch (cluster_reg->get_kind ())
 		  {
 		  default:
 		    break;
@@ -2568,9 +2569,13 @@ can_be_expr_of_interest_p (tree expr)
 void
 diagnostic_manager::prune_for_sm_diagnostic (checker_path *path,
 					     const state_machine *sm,
-					     const svalue *sval,
+					     const svalue *uncanonicalized_sval,
 					     state_machine::state_t state) const
 {
+  auto &ext_state = path->get_ext_state ();
+  const svalue *canonicalized_sval
+    = sm_state_map::canonicalize_svalue (uncanonicalized_sval, ext_state);
+
   int idx = path->num_events () - 1;
   while (idx >= 0 && idx < (signed)path->num_events ())
     {
@@ -2579,9 +2584,9 @@ diagnostic_manager::prune_for_sm_diagnostic (checker_path *path,
 	{
 	  if (sm)
 	    {
-	      if (sval)
+	      if (uncanonicalized_sval)
 		{
-		  label_text sval_desc = sval->get_desc ();
+		  label_text sval_desc = uncanonicalized_sval->get_desc ();
 		  log ("considering event %i (%s), with sval: %qs, state: %qs",
 		       idx, event_kind_to_string (base_event->get_kind ()),
 		       sval_desc.get (), state->get_name ());
@@ -2654,13 +2659,15 @@ diagnostic_manager::prune_for_sm_diagnostic (checker_path *path,
 	    state_change_event *state_change = (state_change_event *)base_event;
 	    gcc_assert (state_change->m_dst_state.m_region_model);
 
-	    if (state_change->m_sval == sval)
+	    if (canonicalized_sval
+		== sm_state_map::canonicalize_svalue (state_change->m_sval,
+						      ext_state))
 	      {
 		if (state_change->m_origin)
 		  {
 		    if (get_logger ())
 		      {
-			label_text sval_desc = sval->get_desc ();
+			label_text sval_desc = uncanonicalized_sval->get_desc ();
 			label_text origin_sval_desc
 			  = state_change->m_origin->get_desc ();
 			log ("event %i:"
@@ -2668,7 +2675,11 @@ diagnostic_manager::prune_for_sm_diagnostic (checker_path *path,
 			     idx, sval_desc.get (),
 			     origin_sval_desc.get ());
 		      }
-		    sval = state_change->m_origin;
+		    uncanonicalized_sval = state_change->m_origin;
+		    canonicalized_sval
+		      = sm_state_map::canonicalize_svalue (uncanonicalized_sval,
+							   ext_state);
+
 		  }
 		log ("event %i: switching state of interest from %qs to %qs",
 		     idx, state_change->m_to->get_name (),
@@ -2683,9 +2694,9 @@ diagnostic_manager::prune_for_sm_diagnostic (checker_path *path,
 		      {
 			label_text change_sval_desc
 			  = state_change->m_sval->get_desc ();
-			if (sval)
+			if (uncanonicalized_sval)
 			  {
-			    label_text sval_desc = sval->get_desc ();
+			    label_text sval_desc = uncanonicalized_sval->get_desc ();
 			    log ("filtering event %i:"
 				 " state change to %qs unrelated to %qs",
 				 idx, change_sval_desc.get (),
@@ -2742,7 +2753,8 @@ diagnostic_manager::prune_for_sm_diagnostic (checker_path *path,
 	      = event->m_eedge.m_dest->get_state ().m_region_model;
 	    const region_model *caller_model
 	      = event->m_eedge.m_src->get_state ().m_region_model;
-	    tree callee_var = callee_model->get_representative_tree (sval);
+	    tree callee_var
+	      = callee_model->get_representative_tree (uncanonicalized_sval);
 	    callsite_expr expr;
 
 	    tree caller_var;
@@ -2756,13 +2768,14 @@ diagnostic_manager::prune_for_sm_diagnostic (checker_path *path,
 							&expr);
 	      }
 	    else
-	      caller_var = caller_model->get_representative_tree (sval);
+	      caller_var
+		= caller_model->get_representative_tree (uncanonicalized_sval);
 
 	    if (caller_var)
 	      {
 		if (get_logger ())
 		  {
-		    label_text sval_desc = sval->get_desc ();
+		    label_text sval_desc = uncanonicalized_sval->get_desc ();
 		    log ("event %i:"
 			 " recording critical state for %qs at call"
 			 " from %qE in callee to %qE in caller",
@@ -2776,12 +2789,13 @@ diagnostic_manager::prune_for_sm_diagnostic (checker_path *path,
 
 	case event_kind::return_:
 	  {
-	    if (sval)
+	    if (uncanonicalized_sval)
 	      {
 		return_event *event = (return_event *)base_event;
                 const region_model *caller_model
                   = event->m_eedge.m_dest->get_state ().m_region_model;
-                tree caller_var = caller_model->get_representative_tree (sval);
+                tree caller_var
+		  = caller_model->get_representative_tree (uncanonicalized_sval);
                 const region_model *callee_model
                   = event->m_eedge.m_src->get_state ().m_region_model;
 		callsite_expr expr;
@@ -2798,13 +2812,15 @@ diagnostic_manager::prune_for_sm_diagnostic (checker_path *path,
 							    &expr);
 		  }
 		else
-		  callee_var = callee_model->get_representative_tree (sval);
+		  callee_var
+		    = callee_model->get_representative_tree (uncanonicalized_sval);
 
 		if (callee_var)
 		  {
 		    if (get_logger ())
 		      {
-			label_text sval_desc = sval->get_desc ();
+			label_text sval_desc
+			  = uncanonicalized_sval->get_desc ();
 			log ("event %i:"
 			     " recording critical state for %qs at return"
 			     " from %qE in caller to %qE in callee",

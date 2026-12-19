@@ -20,6 +20,13 @@ AM_CPPFLAGS = $(addprefix -I, $(search_path))
 AM_CFLAGS = $(XCFLAGS)
 AM_LDFLAGS = $(XLDFLAGS) $(SECTION_LDFLAGS) $(OPT_LDFLAGS)
 
+# Towards C++.
+AM_CFLAGS += -Wc++-compat
+# Additional diagnostics that compilation with 'g++' would enable.
+AM_CFLAGS += -Wpointer-arith
+AM_CFLAGS += -Wsign-compare
+AM_CFLAGS += -Wwrite-strings
+
 toolexeclib_LTLIBRARIES = libgomp.la
 nodist_toolexeclib_HEADERS = libgomp.spec
 

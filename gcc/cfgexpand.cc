@@ -2219,10 +2219,11 @@ stack_protect_classify_type (tree type)
   switch (TREE_CODE (type))
     {
     case ARRAY_TYPE:
-      t = TYPE_MAIN_VARIANT (TREE_TYPE (type));
-      if (t == char_type_node
-	  || t == signed_char_type_node
-	  || t == unsigned_char_type_node)
+      t = strip_array_types (type);
+      /* Test INTEGER_TYPE, not INTEGRAL_TYPE_P: arrays of enums (such as
+	 std::byte), booleans and _BitInt types are not character arrays.  */
+      if (TREE_CODE (t) == INTEGER_TYPE
+	  && TYPE_PRECISION (t) == TYPE_PRECISION (char_type_node))
 	{
 	  unsigned HOST_WIDE_INT max = param_ssp_buffer_size;
 	  unsigned HOST_WIDE_INT len;
@@ -2239,7 +2240,7 @@ stack_protect_classify_type (tree type)
 	    ret = SPCT_HAS_LARGE_CHAR_ARRAY | SPCT_HAS_ARRAY;
 	}
       else
-	ret = SPCT_HAS_ARRAY;
+	ret = SPCT_HAS_ARRAY | stack_protect_classify_type (t);
       break;
 
     case UNION_TYPE:
@@ -3015,20 +3016,7 @@ expand_gimple_cond (basic_block bb, gcond *stmt)
 	}
     }
 
-  /* Optimize (x % C1) == C2 or (x % C1) != C2 if it is beneficial
-     into (x - C2) * C3 < C4.  */
-  if ((code == EQ_EXPR || code == NE_EXPR)
-      && TREE_CODE (op0) == SSA_NAME
-      && TREE_CODE (op1) == INTEGER_CST)
-    code = maybe_optimize_mod_cmp (code, &op0, &op1);
-
-  /* Optimize (x - y) < 0 into x < y if x - y has undefined overflow.  */
-  if (!TYPE_UNSIGNED (TREE_TYPE (op0))
-      && (code == LT_EXPR || code == LE_EXPR
-	  || code == GT_EXPR || code == GE_EXPR)
-      && integer_zerop (op1)
-      && TREE_CODE (op0) == SSA_NAME)
-    maybe_optimize_sub_cmp_0 (code, &op0, &op1);
+  code = maybe_optimize_cmp (code, &op0, &op1);
 
   last2 = last = get_last_insn ();
 
@@ -4495,7 +4483,7 @@ expand_gimple_tailcall (basic_block bb, gcall *stmt, bool *can_fallthru,
       /* We need to emit a copy of the asan_epilog_seq before
 	 the insns emitted by expand_gimple_stmt above.  The sequence
 	 can contain labels, which need to be remapped.  */
-      hash_map<rtx, rtx> label_map;
+      hash_map<rtx, rtx_code_label *> label_map;
       start_sequence ();
       emit_note (NOTE_INSN_DELETED);
       for (rtx_insn *insn = asan_epilog_seq; insn; insn = NEXT_INSN (insn))
@@ -4507,7 +4495,7 @@ expand_gimple_tailcall (basic_block bb, gcall *stmt, bool *can_fallthru,
 	    emit_copy_of_insn_after (insn, get_last_insn ());
 	    break;
 	  case CODE_LABEL:
-	    label_map.put ((rtx) insn, (rtx) emit_label (gen_label_rtx ()));
+	    label_map.put ((rtx) insn, emit_label (gen_label_rtx ()));
 	    break;
 	  case BARRIER:
 	    emit_barrier ();
@@ -4524,14 +4512,15 @@ expand_gimple_tailcall (basic_block bb, gcall *stmt, bool *can_fallthru,
 		rtx *loc = *iter;
 		if (LABEL_REF_P (*loc))
 		  {
-		    rtx *lab = label_map.get ((rtx) label_ref_label (*loc));
+		    rtx_code_label **lab
+		      = label_map.get ((rtx) label_ref_label (*loc));
 		    gcc_assert (lab);
-		    set_label_ref_label (*loc, as_a <rtx_insn *> (*lab));
+		    set_label_ref_label (*loc, *lab);
 		  }
 	      }
 	    if (JUMP_LABEL (insn))
 	      {
-		rtx *lab = label_map.get (JUMP_LABEL (insn));
+		rtx_code_label **lab = label_map.get (JUMP_LABEL (insn));
 		gcc_assert (lab);
 		JUMP_LABEL (insn) = *lab;
 	      }
@@ -5756,8 +5745,8 @@ expand_debug_expr (tree exp)
 	      }
 	    if (t == NULL_TREE)
 	      {
-		if (is_gimple_assign (g))
-		  t = gimple_assign_rhs_to_tree (g);
+		if (gassign *ga = dyn_cast<gassign *> (g))
+		  t = gimple_assign_rhs_to_tree (ga);
 		else
 		  /* expand_debug_expr doesn't handle CALL_EXPR right now.  */
 		  return NULL;
@@ -6333,9 +6322,10 @@ expand_gimple_basic_block (basic_block bb, rtx_insn *asan_epilog_seq)
 
 	  /* Look for SSA names that have their last use here (TERed
 	     names always have only one real use).  */
+	  gassign *as_def;
 	  FOR_EACH_SSA_TREE_OPERAND (op, stmt, iter, SSA_OP_USE)
 	    if ((def = get_gimple_for_ssa_name (op))
-		&& is_gimple_assign (def))
+		&& (as_def = dyn_cast<gassign *> (def)))
 	      {
 		imm_use_iterator imm_iter;
 		use_operand_p use_p;
@@ -6358,7 +6348,7 @@ expand_gimple_basic_block (basic_block bb, rtx_insn *asan_epilog_seq)
 		       replace all uses of OP in debug insns with that
 		       temporary.  */
 		    gimple *debugstmt;
-		    tree value = gimple_assign_rhs_to_tree (def);
+		    tree value = gimple_assign_rhs_to_tree (as_def);
 		    tree vexpr = build_debug_expr_decl (TREE_TYPE (value));
 		    rtx val;
 		    machine_mode mode;
@@ -7466,10 +7456,9 @@ pass_expand::execute (function *fun)
 
   if (patch_area_entry > patch_area_size)
     {
-      if (patch_area_size > 0)
-	warning (OPT_Wattributes,
-		 "patchable function entry %wu exceeds size %wu",
-		 patch_area_entry, patch_area_size);
+      warning (OPT_Wattributes,
+	       "patchable function entry %wu exceeds size %wu",
+	       patch_area_entry, patch_area_size);
       patch_area_entry = 0;
     }
 

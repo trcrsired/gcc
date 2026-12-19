@@ -38,21 +38,15 @@ particular CPU name.  Permissible values for this option are:
 
 @samp{tt-ascalon-xg},
 
-@samp{thead-c906},
+@samp{xt-c9061},
 
-@samp{xt-c908},
+@samp{xt-c9081},
 
-@samp{xt-c908v},
+@samp{xt-c9101},
 
-@samp{xt-c910},
+@samp{xt-c9202},
 
-@samp{xt-c910v2},
-
-@samp{xt-c920},
-
-@samp{xt-c920v2},
-
-@samp{xt-c9501fdvt},
+@samp{xt-c9501},
 
 @samp{xiangshan-nanhu},
 
@@ -74,6 +68,8 @@ particular CPU name.  Permissible values for this option are:
 
 @samp{mips-p8700},
 
+@samp{mips-i8500},
+
 @samp{andes-25-series},
 
 @samp{andes-23-series},
@@ -81,5 +77,7 @@ particular CPU name.  Permissible values for this option are:
 @samp{andes-45-series},
 
 @samp{arc-v-rmx-100-series},
+
+@samp{gaisler-gr765},
 
 and all valid options for @option{-mcpu=}.

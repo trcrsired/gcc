@@ -9,7 +9,6 @@
  *   notice, this list of conditions and the following disclaimer.
  * * Redistributions in binary form must reproduce the above
  *   copyright notice, this list of conditions and the following disclaimer
- *   copyright notice, this list of conditions and the following disclaimer
  *   in the documentation and/or other materials provided with the
  *   distribution.
  * * Neither the name of the Symas Corporation nor the names of its
@@ -6159,9 +6158,26 @@ add_body:       sum TO rnames
                 }
         |       CORRESPONDING sum TO rnames
                 {
+                  bool valid = true;
+                  const auto& src = $sum->refers.front();
+                  const auto& tgt = rhs.front().refer;
+                  if( is_literal(src.field) ) {
+                    error_msg(src.loc, "syntax error, unexpected numeric literal");
+                    valid = false;
+                  } else if( src.field->type != FldGroup ) {
+                    error_msg(src.loc, "%s does not name a group", src.name());
+                    valid = false;
+                  }
+                  if( tgt.field->type != FldGroup ) {
+                    error_msg(tgt.loc, "%s does not name a group", tgt.name());
+                    valid = false;
+                  }
+                  if( !valid ) {
+                    rhs.clear();
+                    YYERROR;
+                  }
                   corresponding_fields_t pairs =
-                    corresponding_arith_fields( $sum->refers.front().field,
-                                                rhs.front().refer.field );
+                    corresponding_arith_fields( src.field, tgt.field );
                     if( pairs.empty() ) {
                       cbl_message( @$, ParNoCorrespondingW,
                                    "%s and %s have no corresponding fields",
@@ -6173,6 +6189,10 @@ add_body:       sum TO rnames
                   $$ = new arith_t(@sum, corresponding_e, *$sum);
                   $$->tgts.push_front(rhs.front());
                   $$->locs.tgts = @rnames;
+                  if( !pairs.empty() ) {
+                    save_subscripts($$->A.front());
+                    save_subscripts($$->tgts.front().refer);
+                  }
                   // use arith_t functor to populate A and tgts
                   *$$ = std::for_each( pairs.begin(), pairs.end(), *$$ );
                   $$->A.pop_front();
@@ -6353,6 +6373,20 @@ compute_expr:   _EQ expr {
                   if( $1[0] == 'E' ) { // lexer found EQUALS keyword
                     dialect_ok(@1, IbmEqualAssignE,
                                "EQUAL as assignment operator" );
+                  }
+                  bool valid = true;
+                  for( const auto& op : $expr->as_deque() ) {
+                    if( op.term.field && !is_numeric(op.term.field) ) {
+                      error_msg(op.term.loc, "%qs (%s) is not numeric",
+                                nice_name_of(op.term.field),
+                                cbl_field_type_name(op.term.field->type));
+                      valid = false;
+                    }
+                  }
+                  if( !valid ) {
+                    $expr->reset();
+                    rhs.clear();
+                    YYERROR;
                   }
                   current.compute_begin();
                   $$ = $expr;
@@ -6852,10 +6886,7 @@ simple_cond:    kind_of_name
                   $$ = new_reference(new_temporary(FldConditional));
                   relop_t op = static_cast<relop_t>($op);
                   cbl_field_t *zero = constant_of(constant_index(ZERO));
-                  if( $1->field->type == FldPointer ) {
-                    error_msg(@cexpr, "cannot compare %qs (%s) to zero",
-                              nice_name_of($1->field),
-                              cbl_field_type_name($1->field->type));
+                  if( !valid_sign_condition(@cexpr, *$cexpr) ) {
                     YYERROR;
                   }
                   ast_relop(@$, $$->cond(), *$1, op, zero);
@@ -6880,7 +6911,12 @@ kind_of_name:   cexpr might_be variable_type
                   enum classify_t type = classify_of($3);
                   assert(type != ClassInvalidType );
 
-                  parser_classify( $$, *$1, type );
+                  auto operand = $1;
+                  if( !valid_class_condition(@1, *operand, type) ) {
+                    YYERROR;
+                  }
+
+                  parser_classify( $$, *operand, type );
                   if( $2 == NOT ) {
                     parser_logop($$, NULL, not_op, $$);
                   }
@@ -7119,7 +7155,10 @@ value:          value POW factor
                   $$ = &$1->push_op('^', *$3);
                 }
         |       '-' value[operand]  %prec NEG { $$ = &$operand->push_op('!'); }
-        |       '+' factor          %prec NEG { $$ = $2;}
+        |       '+' factor          %prec NEG {
+                  $$ = $2;
+                  $$->mark_arithmetic_expression();
+                }
         |       factor
                 ;
 
@@ -7297,6 +7336,9 @@ eval_obj_col:    ANY {
 			     relop_str(op), ev.subject_count());
 		    YYERROR;
 		  }
+                  if( !valid_sign_condition(@1, *ev.subject_reference()) ) {
+                    YYERROR;
+                  }
 		  ev.decide(op, zero, false);
                 }
 	|	bool_expr {
@@ -8049,7 +8091,10 @@ sum:                num_operand     { $$ = new refer_list_t($num_operand); }
                 ;
 
 num_operand:    scalar
-        |       signed_literal { $$ = new_reference($1); }
+        |       signed_literal {
+                  $$ = new_reference($1);
+                  $$->loc = @1;
+                }
         |       function_call
                 ;
 
@@ -8844,9 +8889,26 @@ subtract_body:  sum FROM rnames
                 }
         |       CORRESPONDING sum FROM rnames
                 {
+                  bool valid = true;
+                  const auto& src = $sum->refers.front();
+                  const auto& tgt = rhs.front().refer;
+                  if( is_literal(src.field) ) {
+                    error_msg(src.loc, "syntax error, unexpected numeric literal");
+                    valid = false;
+                  } else if( src.field->type != FldGroup ) {
+                    error_msg(src.loc, "%s does not name a group", src.name());
+                    valid = false;
+                  }
+                  if( tgt.field->type != FldGroup ) {
+                    error_msg(tgt.loc, "%s does not name a group", tgt.name());
+                    valid = false;
+                  }
+                  if( !valid ) {
+                    rhs.clear();
+                    YYERROR;
+                  }
                   corresponding_fields_t pairs =
-                    corresponding_arith_fields( $sum->refers.front().field,
-                                                rhs.front().refer.field );
+                    corresponding_arith_fields( src.field, tgt.field );
                     if( pairs.empty() ) {
                       cbl_message(@$, ParNoCorrespondingW,
                                   "%qs and %qs have no corresponding fields",
@@ -8858,6 +8920,10 @@ subtract_body:  sum FROM rnames
                   $$ = new arith_t(@sum, corresponding_e, *$sum);
                   $$->tgts.push_front(rhs.front());
                   $$->locs.tgts = @rnames;
+                  if( !pairs.empty() ) {
+                    save_subscripts($$->A.front());
+                    save_subscripts($$->tgts.front().refer);
+                  }
                   // use arith_t functor to populate A and tgts
                   *$$ = std::for_each( pairs.begin(), pairs.end(), *$$ );
                   $$->A.pop_front();
@@ -9734,9 +9800,7 @@ set:            SET set_tgts[tgts] TO set_operand[src]
                   statement_begin(@1, SET);
                   list<cbl_num_result_t>& tgts = $tgts->targets;
 
-                  for( auto p = tgts.begin(); p != tgts.end(); p++ ) {
-                    parser_add2( *p, *$src );
-                  }
+                  parser_adjust_indices(tgts, *$src, false);
                   delete $tgts;
                 }
         |       SET set_tgts[tgts] DOWN BY num_operand[src]
@@ -9744,9 +9808,7 @@ set:            SET set_tgts[tgts] TO set_operand[src]
                   statement_begin(@1, SET);
                   list<cbl_num_result_t>& tgts = $tgts->targets;
 
-                  for( auto p = tgts.begin(); p != tgts.end(); p++ ) {
-                    parser_subtract2( *p, *$src );
-                  }
+                  parser_adjust_indices(tgts, *$src, true);
                   delete $tgts;
                 }
         |       SET ENVIRONMENT envar TO alpha_val[scalar]
@@ -9896,7 +9958,18 @@ search_1_body:  name[table] search_varying[varying]
                   cbl_label_t *name = label_add( LblSearch,
                                                  label_name, @1.first_line );
 		  auto varying($varying);
-                  if( index == varying ) varying = NULL;
+                  // An associated VARYING index selects the search index.
+                  // Other VARYING items advance alongside the primary index.
+                  if( varying ) {
+                    const auto& indexes = $table->occurs.indexes;
+                    for( size_t i = 0; i < indexes.nfield; ++i ) {
+                      if( varying == cbl_field_of(symbol_at(indexes.fields[i])) ) {
+                        index = varying;
+                        varying = NULL;
+                        break;
+                      }
+                    }
+                  }
                   parser_lsearch_start( name, $table, index, varying );
                   search_alloc(name);
                 }
@@ -11109,15 +11182,23 @@ string:         string_impl end_string
                 ;
 string_impl:    STRING_kw string_body[body]
                 {
-                  stringify($body.inputs, *$body.into.first, *$body.into.second);
+                  bool ok = stringify($body.inputs,
+                                      *$body.into.first, *$body.into.second);
                   current.declaratives_evaluate();
+                  if( ! ok ) {
+                    error_msg(@body, "all elements must use one encoding");
+                  }
                 }
                 ;
 string_cond:    STRING_kw string_body[body] on_overflows[over]
                 {
-                  stringify($body.inputs, *$body.into.first, *$body.into.second,
-                            $over.on_error, $over.not_error);
+                  bool ok = stringify($body.inputs,
+                                      *$body.into.first, *$body.into.second,
+                                      $over.on_error, $over.not_error);
                   current.declaratives_evaluate();
+                  if( ! ok ) {
+                    error_msg(@body, "all elements must use one encoding");
+                  }
                 }
                 ;
 end_string:     %empty %prec LITERAL
@@ -11127,8 +11208,25 @@ end_string:     %empty %prec LITERAL
 string_body:    str_delimiteds[inputs] str_into[into]
                 {
                   statement_begin(@$, STRING_kw);
+                  if( $into.first->is_refmod_reference() ) {
+                    dialect_ok($into.first->loc, IbmRefmod,
+                               "reference-modified target");
+                  }
                   $$.inputs = $inputs;
                   $$.into = $into;
+                  const cbl_field_t *field = $into.first->field;
+                  if( ! is_stringworthy(field, false) ) {
+                    error_msg(@into, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
+                  // 14.9.43.3 Syntax rules
+                  if( $into.first->is_refmod_reference() ) {
+                    error_msg(@into, "%qs must not be reference-modified",
+                              nice_name_of(field));
+                  }
+                  if( field->has_attr(ljust_e) || field->has_attr(rjust_e) ) {
+                    error_msg(@into, "%qs must not be JUSTIFIED",
+                              nice_name_of(field));
+                  }
                 }
                 ;
 
@@ -11154,11 +11252,19 @@ str_delimited:  str_input DELIMITED by str_size
                 {
                   $$.input = $str_input;
                   $$.delimiter = $str_size;
+                  const cbl_field_t *field = $1->field;
+                  if( ! is_stringworthy(field, true) ) {
+                    error_msg(@1, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
                 }
         |       str_input
                 {
                   $$.input = $str_input;
                   $$.delimiter = NULL;
+                  const cbl_field_t *field = $1->field;
+                  if( ! is_stringworthy(field, true) ) {
+                    error_msg(@1, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
                 }
                 ;
 
@@ -11255,21 +11361,30 @@ end_unstring:   %empty %prec UNSTRING
 
 unstring_impl:  UNSTRING unstring_body[body]
                 {
-                  unstringify( *$body.input, $body.delimited, $body.into );
+                  bool ok = unstringify( *$body.input, $body.delimited, $body.into );
                   current.declaratives_evaluate();
+                  if( ! ok ) {
+                    error_msg(@body, "all elements must use one encoding");
+                  }
                 }
                 ;
 unstring_cond:  UNSTRING unstring_body[body] on_overflows[over]
                 {
-                  unstringify( *$body.input, $body.delimited, $body.into,
-                               $over.on_error, $over.not_error );
+                  bool ok = unstringify( *$body.input, $body.delimited, $body.into,
+                                         $over.on_error, $over.not_error );
                   current.declaratives_evaluate();
+                  if( ! ok ) {
+                    error_msg(@body, "all elements must use one encoding");
+                  }
                 }
                 ;
 
 unstring_body:  unstring_src[src] uns_delimited INTO uns_into[into]
                 {
                   statement_begin(@$, UNSTRING);
+                  if( ! is_stringworthy($src->field, true) ) {
+                    error_msg(@src, "%qs must be USAGE DISPLAY", $src->name());
+                  }
                   $$.input = $src;
                   $$.delimited = $uns_delimited;
                   $$.into = $into;
@@ -11310,6 +11425,11 @@ uns_into:       uns_tgts %prec NAME
                 }
         |       uns_tgts                          TALLYING in scalar[tally]
                 {
+                  // 14.9.43.3 Syntax rules
+                  auto field = $tally->field;
+                  if( field->has_attr(scaled_e) ) {
+                    error_msg(@tally, "%qs must not be P-scaled", nice_name_of(field));
+                  }
                   $$ = new unstring_into_t($1, NULL, $tally);
                 }
         |       uns_tgts with POINTER scalar[ptr] TALLYING in scalar[tally]
@@ -11318,8 +11438,21 @@ uns_into:       uns_tgts %prec NAME
                 }
                 ;
 
-uns_tgts:       uns_tgt          { $$ = new unstring_tgt_list_t($1); }
-        |       uns_tgts uns_tgt { $$ = $1; $$->push_back($2); }
+uns_tgts:       uns_tgt {
+                  const cbl_field_t *field = $1->tgt->field;
+                  if( ! is_stringworthy(field, false) ) {
+                    error_msg(@1, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
+                  $$ = new unstring_tgt_list_t($1);
+                }
+        |       uns_tgts uns_tgt
+                {
+                  const cbl_field_t *field = $2->tgt->field;
+                  if( ! is_stringworthy(field, false) ) {
+                    error_msg(@2, "%qs must be USAGE DISPLAY", nice_name_of(field));
+                  }
+                  $$ = $1; $$->push_back($2);
+                }
                 ;
 uns_tgt:        scalar[tgt]
                 {
@@ -11514,6 +11647,11 @@ intrinsic:      function_udf
         |       CHAR  '(' cexpr[r1] ')' {
                   location_set(@1);
                   $$ = new_alphanumeric("CHAR");
+                  if( ! intrinsic_call_1($$, CHAR, $r1, @r1)) YYERROR;
+                }
+        |       CHAR_NATIONAL  '(' cexpr[r1] ')' {
+                  location_set(@1);
+                  $$ = new_alphanumeric("CHAR_NATIONAL", current_encoding('N'));
                   if( ! intrinsic_call_1($$, CHAR, $r1, @r1)) YYERROR;
                 }
                 /* convert formulations:
@@ -11882,10 +12020,9 @@ intrinsic:      function_udf
 		    }
                   }
                   if( $1 == NUMVAL_F ) {
-		    if( is_literal($r1->field) && ! is_numeric($r1->field->type) ) {
-		      // The parameter might be literal, but could be "hello".
-                      auto input = $r1->field->data.initial;
-		      error_msg(@r1, "'%s' is not a numeric literal", input);
+		    if(    $r1->field->type != FldAlphanumeric
+			&& $r1->field->type != FldLiteralA ) {
+		      error_msg(@r1, "The parameter is not alphanumeric");
                     }
                   }
                   if( ! intrinsic_call_1($$, $1, $r1, @r1)) YYERROR;
@@ -12263,7 +12400,7 @@ intrinsic0:     CURRENT_DATE {
 intrinsic_I:    BOOLEAN_OF_INTEGER     { $$ = BOOLEAN_OF_INTEGER;
 		  cbl_unimplemented("BOOLEAN-OF-INTEGER");
 		}
-        |       CHAR_NATIONAL          { $$ = CHAR_NATIONAL; }
+//        |       CHAR_NATIONAL          { $$ = CHAR_NATIONAL; }
         |       DATE_OF_INTEGER        { $$ = DATE_OF_INTEGER; }
         |       DAY_OF_INTEGER         { $$ = DAY_OF_INTEGER; }
         |       FACTORIAL              { $$ = FACTORIAL; }
@@ -13903,7 +14040,8 @@ ast_op_t:: op_ok( const cbl_loc_t& loc, char op, const ast_op_t *rhstack )
       }
     }
 
-    error_msg(loc, "%qs is not numeric", rhs.field->name);
+    error_msg(loc, "%qs (%s) is not numeric",
+              nice_name_of(rhs.field), cbl_field_type_name(rhs.field->type));
     return false;
   }
   return true;
@@ -13937,7 +14075,7 @@ ast_relop( const cbl_loc_t& loc, cbl_field_t *tgt,
 
 static void
 ast_add( arith_t *arith ) {
-  arith->numeric_ok(true);
+  if( !arith->numeric_ok(true) ) return;
   size_t nC = arith->tgts.size(), nA = arith->A.size();
   std::vector <cbl_num_result_t> C(nC);
   cbl_num_result_t *pC;
@@ -13955,7 +14093,7 @@ ast_add( arith_t *arith ) {
 
 static bool
 ast_subtract( arith_t *arith ) {
-  arith->numeric_ok(true);
+  if( !arith->numeric_ok(true) ) return false;
   size_t nC = arith->tgts.size(), nA = arith->A.size(), nB = arith->B.size();
   std::vector <cbl_refer_t> A(nA);
   std::vector <cbl_refer_t> B(nB);
@@ -13974,7 +14112,7 @@ ast_subtract( arith_t *arith ) {
 
 static bool
 ast_multiply( arith_t *arith ) {
-  arith->numeric_ok();
+  if( !arith->numeric_ok() ) return false;
   size_t nC = arith->tgts.size(), nA = arith->A.size(), nB = arith->B.size();
   std::vector <cbl_refer_t> A(nA);
   std::vector <cbl_refer_t> B(nB);
@@ -13993,7 +14131,7 @@ ast_multiply( arith_t *arith ) {
 
 static bool
 ast_divide( arith_t *arith ) {
-  arith->numeric_ok();
+  if( !arith->numeric_ok() ) return false;
   size_t nC = arith->tgts.size(), nA = arith->A.size(), nB = arith->B.size();
   std::vector <cbl_refer_t> A(nA);
   std::vector <cbl_refer_t> B(nB);
@@ -14003,7 +14141,6 @@ ast_divide( arith_t *arith ) {
   cbl_refer_t *pB = use_any(arith->B, B);
   cbl_num_result_t *pC = use_any(arith->tgts, C);
 
-  arith->numeric_ok();
   parser_divide( nC, pC, nA, pA, nB, pB, arith->remainder,
                  arith->on_error, arith->not_error );
 
@@ -14037,12 +14174,29 @@ struct stringify_src_t : public cbl_string_src_t {
   }
 };
 
-void
+static bool
+uniform_encoding( cbl_encoding_t encoding, const refer_list_t& inputs ) {
+  const auto& refers = inputs.refers;
+  return std::all_of( refers.begin(), refers.end(),
+                      [encoding]( const auto& refer ) {
+                        if( is_figconst(refer.field) ) return true;
+                        return refer.field->codeset.encoding == encoding;
+                      } );
+}
+
+bool
 stringify( refer_collection_t *inputs,
            const cbl_refer_t& into, const cbl_refer_t& pointer,
            cbl_label_t  *on_error,
            cbl_label_t *not_error )
 {
+  const auto& marked = inputs->lists;
+  bool ok = std::all_of( marked.begin(), marked.end(),
+                         [encoding = into.field->codeset.encoding]( const auto& inputs ) {
+                           return uniform_encoding(encoding, inputs);
+                         } );
+  if( ! ok ) return ok;
+
   if( inputs->lists.back().marker == NULL ) {
     inputs->lists.back().marker = cbl_refer_t::empty();
   }
@@ -14051,15 +14205,26 @@ stringify( refer_collection_t *inputs,
   std::vector <stringify_src_t> sources(inputs->lists.begin(), inputs->lists.end());
 
   parser_string( into, pointer, sources.size(), sources.data(), on_error, not_error );
+  return true;
 }
 
-void
+bool
 unstringify( const cbl_refer_t& src,
              refer_list_t *delimited,
              unstring_into_t * into,
              cbl_label_t  *on_error,
              cbl_label_t *not_error )
 {
+  const auto& refers = into->unstring_tgts;
+  bool ok = std::all_of( refers.begin(), refers.end(),
+                         [encoding = src.field->codeset.encoding]( const auto& elem ) {
+                           const cbl_refer_t *refer = elem.tgt;
+                           gcc_assert(refer != nullptr);
+                           if( is_figconst(refer->field) ) return true;
+                           return refer->field->codeset.encoding == encoding;
+                         } );
+  if( ! ok ) return ok;
+
   size_t ndelimited = delimited? delimited->size() : 0;
   cbl_refer_t *pdelimited = NULL;
   // cppcheck-suppress [variableScope] pdelimited points to delimiteds.data()
@@ -14085,6 +14250,7 @@ unstringify( const cbl_refer_t& src,
                    into->pointer, into->tally,
                    on_error, not_error );
   delete into;
+  return ok;
 }
 
 static const char *

@@ -712,13 +712,14 @@ simplify_context::simplify_truncation (machine_mode mode, rtx op,
       rtx shift_op = XEXP (XEXP (op, 0), 1);
       rtx mask_op = XEXP (op, 1);
       unsigned HOST_WIDE_INT shift = UINTVAL (shift_op);
-      unsigned HOST_WIDE_INT mask = UINTVAL (mask_op);
+      unsigned HOST_WIDE_INT mask
+	= UINTVAL (mask_op) & GET_MODE_MASK (op_mode);
 
       if (shift < precision
-	  /* If doing this transform works for an X with all bits set,
-	     it works for any X.  */
-	  && ((GET_MODE_MASK (mode) >> shift) & mask)
-	     == ((GET_MODE_MASK (op_mode) >> shift) & mask)
+	  && HWI_COMPUTABLE_MODE_P (mode)
+	  /* Every bit selected by the mask must be produced by the narrowed
+	     shift, not by bits of X above the truncated mode.  */
+	  && (mask & ~(GET_MODE_MASK (mode) >> shift)) == 0
 	  && (op0 = simplify_gen_unary (TRUNCATE, mode, op0, op_mode))
 	  && (op0 = simplify_gen_binary (LSHIFTRT, mode, op0, shift_op)))
 	{
@@ -3168,6 +3169,43 @@ simplify_rotate_op (rtx op0, rtx op1, machine_mode mode)
   return NULL_RTX;
 }
 
+/* Try to combine two unsigned comparisons against the same value, OP0 and
+   OP1, joined by CODE (IOR or AND), into one comparison of a UMIN/UMAX:
+
+     (A <=u C) | (B <=u C)  ->  umin (A, B) <=u C
+     (A <=u C) & (B <=u C)  ->  umax (A, B) <=u C
+     (A >u C) | (B >u C)    ->  umax (A, B) >u C
+     (A >u C) & (B >u C)    ->  umin (A, B) >u C
+
+   and likewise for LTU and GEU.
+
+   Return the combined RTX or NULL_RTX otherwise.  */
+
+static rtx
+simplify_unsigned_cmp_minmax (rtx_code code, machine_mode mode,
+			      rtx op0, rtx op1)
+{
+  rtx_code cmp = GET_CODE (op0);
+  if (STORE_FLAG_VALUE != 1
+      || GET_CODE (op1) != cmp
+      || (cmp != LEU && cmp != LTU && cmp != GEU && cmp != GTU)
+      || !SCALAR_INT_MODE_P (mode)
+      || !rtx_equal_p (XEXP (op0, 1), XEXP (op1, 1))
+      || side_effects_p (op0)
+      || side_effects_p (op1))
+    return NULL_RTX;
+
+  machine_mode cmp_mode = GET_MODE (XEXP (op0, 0));
+  if (!SCALAR_INT_MODE_P (cmp_mode) || GET_MODE (XEXP (op1, 0)) != cmp_mode)
+    return NULL_RTX;
+
+  bool less = cmp == LEU || cmp == LTU;
+  rtx_code minmax = (less == (code == IOR)) ? UMIN : UMAX;
+  rtx m = simplify_gen_binary (minmax, cmp_mode,
+			       XEXP (op0, 0), XEXP (op1, 0));
+  return simplify_gen_relational (cmp, mode, cmp_mode, m, XEXP (op0, 1));
+}
+
 /* Returns true if OP0 and OP1 match the pattern (OP (plus (A - 1)) (neg A)),
    and the pattern can be simplified (there are no side effects).  */
 
@@ -3877,6 +3915,35 @@ simplify_context::simplify_binary_operation_1 (rtx_code code,
 	  && GET_MODE_CLASS (mode) != MODE_CC)
 	return CONSTM1_RTX (mode);
 
+      if (rtx tem = simplify_unsigned_cmp_minmax (IOR, mode, op0, op1))
+	return tem;
+
+      if (HWI_COMPUTABLE_MODE_P (mode))
+	{
+	  /* When WORD_REGISTER_OPERATIONS is true, we need to know the
+	     nonzero bits in WORD_MODE rather than MODE.  */
+	  scalar_int_mode tmode = as_a <scalar_int_mode> (mode);
+	  if (WORD_REGISTER_OPERATIONS
+	      && GET_MODE_BITSIZE (tmode) < BITS_PER_WORD)
+	    tmode = word_mode;
+
+	  /* Convert (ior (xor A 1) (xor B 1)) to (xor (and A B) 1) when A and B
+	     are both known to be 0 or 1.  */
+	  if (is_a <scalar_int_mode> (mode, &int_mode)
+	      && HWI_COMPUTABLE_MODE_P (int_mode)
+	      && GET_CODE (op0) == XOR
+	      && GET_CODE (op1) == XOR
+	      && XEXP (op0, 1) == CONST1_RTX (mode)
+	      && XEXP (op1, 1) == CONST1_RTX (mode)
+	      && (nonzero_bits (XEXP (op0, 0), tmode) & ~HOST_WIDE_INT_1U) == 0
+	      && (nonzero_bits (XEXP (op1, 0), tmode) & ~HOST_WIDE_INT_1U) == 0)
+	    return simplify_gen_binary (XOR, mode,
+					simplify_gen_binary (AND, mode,
+							     XEXP (op0, 0),
+							     XEXP (op1, 0)),
+					CONST1_RTX (mode));
+	  }
+
       /* IOR of two single bit bitfields extracted from the same object.
 	 Bitfields are represented as an AND based extraction */
       if (GET_CODE (op0) == AND
@@ -3922,7 +3989,8 @@ simplify_context::simplify_binary_operation_1 (rtx_code code,
 	  && XEXP (op0, 1) == CONST1_RTX (mode)
 	  && XEXP (op1, 1) == CONST0_RTX (mode)
 	  /* Verify bit position. */
-	  && CONST_INT_P (XEXP (XEXP (op0, 0), 1)))
+	  && CONST_INT_P (XEXP (XEXP (op0, 0), 1))
+	  && CONST_INT_P (XEXP (XEXP (op1, 0), 1)))
 	{
 	  unsigned HOST_WIDE_INT bitpos1 = INTVAL (XEXP (XEXP (op0, 0), 1));
 	  unsigned HOST_WIDE_INT mask
@@ -4484,6 +4552,36 @@ simplify_context::simplify_binary_operation_1 (rtx_code code,
 	  && GET_MODE_CLASS (mode) != MODE_CC)
 	return CONST0_RTX (mode);
 
+      if (rtx tem = simplify_unsigned_cmp_minmax (AND, mode, op0, op1))
+	return tem;
+
+      /* Convert (and (xor A 1) B) to (and (not A) B) when B is known to be
+	 0 or 1.  Only bit 0 of the XOR matters, and the NOT may be folded
+	 into an and-not instruction.  */
+      if (HWI_COMPUTABLE_MODE_P (mode)
+	  && is_a <scalar_int_mode> (mode, &int_mode))
+	for (int i = 0; i < 2; i++)
+	  {
+	    rtx x = i ? op1 : op0;
+	    rtx y = i ? op0 : op1;
+
+	    /* When WORD_REGISTER_OPERATIONS is true, we need to know the
+	       nonzero bits in WORD_MODE rather than MODE.  */
+	    scalar_int_mode tmode = as_a <scalar_int_mode> (int_mode);
+	    if (WORD_REGISTER_OPERATIONS
+		&& GET_MODE_BITSIZE (tmode) < BITS_PER_WORD)
+	      tmode = word_mode;
+
+	    if (GET_CODE (x) == XOR
+		&& XEXP (x, 1) == CONST1_RTX (mode)
+		&& (nonzero_bits (y, tmode) & ~HOST_WIDE_INT_1U) == 0)
+	      return simplify_gen_binary (AND, mode,
+					  simplify_gen_unary (NOT, mode,
+							      XEXP (x, 0),
+							      mode),
+					  y);
+	  }
+
       /* Convert (and (plus (A - 1)) (neg A)) to 0.  */
       if (match_plus_neg_pattern (op0, op1, mode))
 	return CONST0_RTX (mode);
@@ -4849,6 +4947,44 @@ simplify_context::simplify_binary_operation_1 (rtx_code code,
     case ROTATE:
       if (trueop1 == CONST0_RTX (mode))
 	return op0;
+
+      /* Reversing the direction removes a negated count modulo the
+	 precision.  Keep the mask so that the new count is in range even
+	 on targets that do not truncate rotate counts.  */
+      if (is_a <scalar_int_mode> (mode, &int_mode)
+	  && exact_log2 (GET_MODE_PRECISION (int_mode)) >= 0)
+	{
+	  rtx count = op1;
+	  if ((SUBREG_P (count)
+	       && subreg_lowpart_p (count)
+	       && !paradoxical_subreg_p (count))
+	      || GET_CODE (count) == TRUNCATE)
+	    count = XEXP (count, 0);
+
+	  scalar_int_mode count_mode;
+	  if (GET_CODE (count) == AND
+	      && GET_CODE (XEXP (count, 0)) == NEG
+	      && CONST_INT_P (XEXP (count, 1))
+	      && INTVAL (XEXP (count, 1))
+		 == GET_MODE_PRECISION (int_mode) - 1
+	      && is_a <scalar_int_mode> (GET_MODE (count), &inner_mode)
+	      && is_a <scalar_int_mode> (GET_MODE (op1), &count_mode)
+	      && GET_MODE_PRECISION (count_mode)
+		 > exact_log2 (GET_MODE_PRECISION (int_mode))
+	      && GET_MODE_PRECISION (inner_mode)
+		 >= GET_MODE_PRECISION (count_mode))
+	    {
+	      tem = simplify_gen_binary (AND, inner_mode,
+					 XEXP (XEXP (count, 0), 0),
+					 XEXP (count, 1));
+	      if (count != op1)
+		tem = simplify_gen_unary (TRUNCATE, count_mode, tem,
+					  inner_mode);
+	      return simplify_gen_binary (code == ROTATE ? ROTATERT : ROTATE,
+					  mode, op0, tem);
+	    }
+	}
+
       /* Canonicalize rotates by constant amount.  If the condition of
 	 reversing direction is met, then reverse the direction. */
 #if defined(HAVE_rotate) && defined(HAVE_rotatert)
@@ -5108,9 +5244,11 @@ simplify_ashift:
 	return op0;
       if (INTEGRAL_MODE_P (mode))
 	{
-	  if (GET_CODE (op0) == NEG && rtx_equal_p (XEXP (op0, 0), op1))
+	  if (GET_CODE (op0) == NEG && rtx_equal_p (XEXP (op0, 0), op1)
+	      && !side_effects_p (op0))
 	    return simplify_gen_unary (ABS, mode, op1, mode);
-	  else if (GET_CODE (op1) == NEG && rtx_equal_p (XEXP (op1, 0), op0))
+	  else if (GET_CODE (op1) == NEG && rtx_equal_p (XEXP (op1, 0), op0)
+		   && !side_effects_p (op1))
 	    return simplify_gen_unary (ABS, mode, op0, mode);
 	}
       tem = simplify_associative_operation (code, mode, op0, op1);
@@ -5193,7 +5331,7 @@ simplify_ashift:
 	return op1;
       /* Simplify x h* 1 to 0.  */
       if (trueop1 == CONST1_RTX (mode)
-	  && !side_effects_p (op1))
+	  && !side_effects_p (op0))
 	return CONST0_RTX (mode);
       /* Simplify UMUL_HIGHPART by power of two as LSHIFRT.  */
       if (CONST_INT_P (trueop1)
@@ -5730,7 +5868,7 @@ simplify_ashift:
 	     (subreg:N/2 OP 0)
 	     (subreg:N/2 OP N/2)) --> OP
 	   i.e. where concatenating the first and second halves of the
-	   same object OP.  */
+	   same object OP, if the target allows accessing OP in MODE.  */
 	{
 	  poly_uint64 offset = 0u;
 	  rtx base0 = get_ref_base_and_offset (trueop0, &offset);
@@ -5741,6 +5879,8 @@ simplify_ashift:
 	      rtx base1 = get_ref_base_and_offset (trueop1, &offset);
 	      if (rtx_equal_p (base0, base1)
 		  && known_eq (offset, GET_MODE_SIZE (op0_mode))
+		  && (!REG_P (base0)
+		      || targetm.modes_tieable_p (GET_MODE (base0), mode))
 		  && !side_effects_p (trueop0)
 		  && !side_effects_p (trueop1))
 		{
@@ -9341,6 +9481,65 @@ make_test_reg (machine_mode mode)
   return gen_rtx_REG (mode, test_reg_num++);
 }
 
+/* Test reversing rotations with a masked negative count.  */
+
+static void
+test_masked_negative_rotate (machine_mode mode)
+{
+  rtx value = make_test_reg (mode);
+  unsigned int precision = GET_MODE_PRECISION (mode).to_constant ();
+  int count_bits = exact_log2 (precision);
+  static const machine_mode count_modes[] = { QImode, SImode, DImode };
+  static const rtx_code codes[] = { ROTATE, ROTATERT };
+
+  for (auto count_mode : count_modes)
+    {
+      rtx reg = make_test_reg (count_mode);
+      rtx neg = gen_rtx_NEG (count_mode, reg);
+      rtx mask = gen_int_mode (precision - 1, count_mode);
+      rtx count = gen_rtx_AND (count_mode, neg, mask);
+      rtx positive = simplify_gen_binary (AND, count_mode, reg, mask);
+
+      for (auto code : codes)
+	{
+	  rtx_code reverse = code == ROTATE ? ROTATERT : ROTATE;
+	  rtx expected = NULL_RTX;
+	  if (count_bits >= 0
+	      && GET_MODE_PRECISION (count_mode).to_constant () > count_bits)
+	    expected = simplify_gen_binary (reverse, mode, value, positive);
+	  ASSERT_RTX_EQ (expected,
+			 simplify_binary_operation (code, mode, value, count));
+
+	  /* A bare negative count or a narrower mask must not be folded.  */
+	  ASSERT_FALSE (simplify_binary_operation (code, mode, value, neg));
+	  rtx narrow = gen_rtx_AND (count_mode, neg,
+				   gen_int_mode (precision / 2 - 1, count_mode));
+	  ASSERT_FALSE (simplify_binary_operation (code, mode, value, narrow));
+
+	  if (count_mode == QImode)
+	    continue;
+	  expected = NULL_RTX;
+	  if (count_bits >= 0 && GET_MODE_PRECISION (QImode) > count_bits)
+	    expected = simplify_gen_binary
+	      (reverse, mode, value,
+	       simplify_gen_unary (TRUNCATE, QImode, positive, count_mode));
+	  rtx low = gen_rtx_SUBREG (QImode, count,
+				   subreg_lowpart_offset (QImode, count_mode));
+	  ASSERT_RTX_EQ (expected,
+			 simplify_binary_operation (code, mode, value, low));
+	  rtx trunc = gen_rtx_TRUNCATE (QImode, count);
+	  ASSERT_RTX_EQ (expected,
+			 simplify_binary_operation (code, mode, value, trunc));
+	  poly_uint64 offset = subreg_highpart_offset (QImode, count_mode);
+	  if (validate_subreg (QImode, count_mode, count, offset))
+	    {
+	      rtx high = gen_rtx_SUBREG (QImode, count, offset);
+	      ASSERT_FALSE (simplify_binary_operation (code, mode, value, high));
+	    }
+	}
+    }
+}
+
 static void
 test_scalar_int_ops (machine_mode mode)
 {
@@ -9407,6 +9606,8 @@ test_scalar_int_ops (machine_mode mode)
   ASSERT_RTX_EQ (op0, simplify_gen_unary (ZERO_EXTEND, mode, op0, mode));
   ASSERT_RTX_EQ (op0, simplify_gen_unary (SIGN_EXTEND, mode, op0, mode));
   ASSERT_RTX_EQ (op0, lowpart_subreg (mode, op0, mode));
+
+  test_masked_negative_rotate (mode);
 }
 
 /* Verify some simplifications of integer extension/truncation.

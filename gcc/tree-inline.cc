@@ -241,6 +241,9 @@ remap_ssa_name (tree name, copy_body_data *id)
       insert_decl_map (id, name, new_tree);
       SSA_NAME_OCCURS_IN_ABNORMAL_PHI (new_tree)
 	= SSA_NAME_OCCURS_IN_ABNORMAL_PHI (name);
+      /* Range info can be transferred, if local addresses are removed.  */
+      if (SSA_NAME_RANGE_INFO (name))
+	duplicate_ssa_name_range_info (new_tree, name, true);
       /* At least IPA points-to info can be directly transferred.  */
       if (id->src_cfun->gimple_df
 	  && id->src_cfun->gimple_df->ipa_pta
@@ -248,10 +251,6 @@ remap_ssa_name (tree name, copy_body_data *id)
 	  && (pt = ssa_name_pt_solution (name))
 	  && !pt->anything)
 	set_ssa_name_pt_solution (new_tree, *pt);
-      /* So can range-info.  */
-      if (!POINTER_TYPE_P (TREE_TYPE (name))
-	  && SSA_NAME_RANGE_INFO (name))
-	duplicate_ssa_name_range_info (new_tree, name);
       return new_tree;
     }
 
@@ -275,17 +274,8 @@ remap_ssa_name (tree name, copy_body_data *id)
       insert_decl_map (id, name, new_tree);
       SSA_NAME_OCCURS_IN_ABNORMAL_PHI (new_tree)
 	= SSA_NAME_OCCURS_IN_ABNORMAL_PHI (name);
-      /* At least IPA points-to info can be directly transferred.  */
-      if (id->src_cfun->gimple_df
-	  && id->src_cfun->gimple_df->ipa_pta
-	  && POINTER_TYPE_P (TREE_TYPE (name))
-	  && (pt = ssa_name_pt_solution (name))
-	  && !pt->anything)
-	set_ssa_name_pt_solution (new_tree, *pt);
-      /* So can range-info.  */
-      if (!POINTER_TYPE_P (TREE_TYPE (name))
-	  && SSA_NAME_RANGE_INFO (name))
-	duplicate_ssa_name_range_info (new_tree, name);
+
+      tree zero = NULL_TREE;
       if (SSA_NAME_IS_DEFAULT_DEF (name))
 	{
 	  /* By inlining function having uninitialized variable, we might
@@ -307,7 +297,7 @@ remap_ssa_name (tree name, copy_body_data *id)
 	    {
 	      gimple_stmt_iterator gsi = gsi_last_bb (id->entry_bb);
 	      gimple *init_stmt;
-	      tree zero = build_zero_cst (TREE_TYPE (new_tree));
+	      zero = build_zero_cst (TREE_TYPE (new_tree));
 
 	      init_stmt = gimple_build_assign (new_tree, zero);
 	      gsi_insert_after (&gsi, init_stmt, GSI_NEW_STMT);
@@ -319,6 +309,17 @@ remap_ssa_name (tree name, copy_body_data *id)
 	      set_ssa_default_def (cfun, SSA_NAME_VAR (new_tree), new_tree);
 	    }
 	}
+      /* Range info can be transferred if local addresses are removed
+	 and no uninitialized name was processed and set to zero.  */
+      if (!zero && SSA_NAME_RANGE_INFO (name))
+	duplicate_ssa_name_range_info (new_tree, name, true);
+      /* At least IPA points-to info can be directly transferred.  */
+      if (id->src_cfun->gimple_df
+	  && id->src_cfun->gimple_df->ipa_pta
+	  && POINTER_TYPE_P (TREE_TYPE (name))
+	  && (pt = ssa_name_pt_solution (name))
+	  && !pt->anything)
+	set_ssa_name_pt_solution (new_tree, *pt);
     }
   else
     insert_decl_map (id, name, new_tree);
@@ -806,6 +807,7 @@ remap_block (tree *block, copy_body_data *id)
   new_block = make_node (BLOCK);
   TREE_USED (new_block) = TREE_USED (old_block);
   BLOCK_ABSTRACT_ORIGIN (new_block) = BLOCK_ORIGIN (old_block);
+  copy_debug_abstract_origin (new_block, old_block);
   BLOCK_SOURCE_LOCATION (new_block) = BLOCK_SOURCE_LOCATION (old_block);
   BLOCK_NONLOCALIZED_VARS (new_block)
     = vec_safe_copy (BLOCK_NONLOCALIZED_VARS (old_block));
@@ -2069,17 +2071,6 @@ copy_bb (copy_body_data *id, basic_block bb,
 
   copy_gsi = gsi_start_bb (copy_basic_block);
 
-  unsigned min_cond_uid = 0;
-  if (id->src_cfun->cond_uids)
-    {
-      if (!cfun->cond_uids)
-	cfun->cond_uids = new hash_map <gcond*, unsigned> ();
-
-      for (auto itr : *id->src_cfun->cond_uids)
-	if (itr.second >= min_cond_uid)
-	  min_cond_uid = itr.second + 1;
-    }
-
   for (gsi = gsi_start_bb (bb); !gsi_end_p (gsi); gsi_next (&gsi))
     {
       gimple_seq stmts;
@@ -2107,17 +2098,6 @@ copy_bb (copy_body_data *id, basic_block bb,
 	  if (gimple_nop_p (stmt))
 	      continue;
 
-	  /* If -fcondition-coverage is used, register the inlined conditions
-	     in the cond->expression mapping of the caller.  The expression tag
-	     is shifted conditions from the two bodies are not mixed.  */
-	  if (id->src_cfun->cond_uids && is_a <gcond*> (stmt))
-	    {
-	      gcond *orig_cond = as_a <gcond*> (orig_stmt);
-	      gcond *cond = as_a <gcond*> (stmt);
-	      unsigned *v = id->src_cfun->cond_uids->get (orig_cond);
-	      if (v)
-		cfun->cond_uids->put (cond, *v + min_cond_uid);
-	    }
 
 	  gimple_duplicate_stmt_histograms (cfun, stmt, id->src_cfun,
 					    orig_stmt);
@@ -3082,6 +3062,56 @@ redirect_all_calls (copy_body_data * id, basic_block bb)
     }
 }
 
+/* Find the next free conditional expression identifier for FN.  The identifier
+   will be higher than all other entries for FN.  This is used for condition
+   coverage (MC/DC).  If condition coverage is not used this is effectively a
+   no-op.  */
+static unsigned
+next_free_cond_uid (struct function *fn)
+{
+  unsigned val = 0;
+  if (fn->cond_uids)
+    for (auto itr : *fn->cond_uids)
+      if (itr.second >= val)
+	val = itr.second;
+  return val + 1;
+}
+
+/* Map the basic condition identifiers (uids) in for the SRC_BB in SRC_CFUN
+   to identifiers that can be used in COPY_BB in COPY_CFUN.  COPY_BB should be
+   a freshly-made copy of SRC_BB.  This really just shifts the uids of SRC_BB
+   by NEXT_UID.  NEXT_UID should be the same for all the basic blocks of a
+   single function as the uids associate individual gcond stmts with a Boolean
+   expression, so we cannot reassign or create new uids randomly.  We need to
+   shift (rebase) the uids as the inlined function can use the same range of
+   identifiers as the caller.
+
+   This is used for condition coverage (MC/DC).  */
+static void
+rebase_condition_uids (struct function *src_cfun, basic_block src_bb,
+		       struct function *dst_cfun, basic_block dst_bb,
+		       unsigned next_uid)
+{
+
+  gimple_stmt_iterator gsi_new = gsi_last_bb (dst_bb);
+  gimple_stmt_iterator gsi_old = gsi_last_bb (src_bb);
+  if (!gsi_end_p (gsi_new) && !gsi_end_p (gsi_old))
+    {
+      gimple *stmt_new = *gsi_new;
+      gimple *stmt_old = *gsi_old;
+      gcc_assert (is_a <gcond*> (stmt_new) == is_a <gcond*> (stmt_old));
+      if (is_a <gcond*> (stmt_new))
+	{
+	  gcond *cond_new = as_a <gcond*> (stmt_new);
+	  gcond *cond_old = as_a <gcond*> (stmt_old);
+	  unsigned *v = src_cfun->cond_uids->get (cond_old);
+	  if (v)
+	    gimple_associate_condition_with_expr (dst_cfun, cond_new,
+						  *v + next_uid);
+	}
+    }
+}
+
 /* Make a copy of the body of FN so that it can be inserted inline in
    another function.  Walks FN via CFG, returns new fndecl.  */
 
@@ -3142,6 +3172,12 @@ copy_cfg_body (copy_body_data * id,
     id->eh_map = duplicate_eh_regions (cfun_to_copy, NULL, id->eh_lp_nr,
 				       remap_decl_1, id);
 
+  /* Find the conditional uid base for the inlined function, but only when
+     there are conds to inline.  */
+  unsigned next_uid_base = 0;
+  if (src_cfun->cond_uids)
+    next_uid_base = next_free_cond_uid (cfun);
+
   /* Use aux pointers to map the original blocks to copy.  */
   FOR_EACH_BB_FN (bb, cfun_to_copy)
     if (!id->blocks_to_copy || bitmap_bit_p (id->blocks_to_copy, bb->index))
@@ -3150,6 +3186,8 @@ copy_cfg_body (copy_body_data * id,
 	bb->aux = new_bb;
 	new_bb->aux = bb;
 	new_bb->loop_father = entry_block_map->loop_father;
+	if (src_cfun->cond_uids)
+	  rebase_condition_uids (src_cfun, bb, cfun, new_bb, next_uid_base);
       }
 
   last = last_basic_block_for_fn (cfun);
@@ -4217,6 +4255,12 @@ tree_inlinable_function_p (tree fn)
   bool do_warning;
   tree always_inline;
 
+  /* Do not inline a target_clones function before its versions have been
+     expanded.  This restriction is temporary: unlike the other reasons below,
+     it must not be cached in DECL_UNINLINABLE and inherited by the clones.  */
+  if (lookup_attribute ("target_clones", DECL_ATTRIBUTES (fn)))
+    return false;
+
   /* If we've already decided this function shouldn't be inlined,
      there's no need to check again.  */
   if (DECL_UNINLINABLE (fn))
@@ -5092,6 +5136,7 @@ expand_call_inline (basic_block bb, gimple *stmt, copy_body_data *id,
 		(loc, get_discriminator_from_loc (gimple_location (stmt)));
       id->block = make_node (BLOCK);
       BLOCK_ABSTRACT_ORIGIN (id->block) = DECL_ORIGIN (fn);
+      copy_debug_abstract_origin (id->block, fn);
       BLOCK_SOURCE_LOCATION (id->block) = loc;
       prepend_lexical_block (block, id->block);
     }
@@ -5431,8 +5476,8 @@ expand_call_inline (basic_block bb, gimple *stmt, copy_body_data *id,
 	{
 	  /* If both lhs and use_retvar aren't gimple regs, yet have
 	     gimple reg type, copy through a temporary SSA_NAME.  */
-	  gimple *g = gimple_build_assign (make_ssa_name (TREE_TYPE (lhs)),
-					   use_retvar);
+	  gassign *g = gimple_build_assign (make_ssa_name (TREE_TYPE (lhs)),
+					    use_retvar);
 	  gimple_set_location (g, gimple_location (old_stmt));
 	  gsi_insert_before (&stmt_gsi, g, GSI_SAME_STMT);
 	  use_retvar = gimple_assign_lhs (g);
@@ -5556,11 +5601,11 @@ expand_call_inline (basic_block bb, gimple *stmt, copy_body_data *id,
   /* If the value of the new expression is ignored, that's OK.  We
      don't warn about this for CALL_EXPRs, so we shouldn't warn about
      the equivalent inlined version either.  */
-  if (is_gimple_assign (stmt))
+  if (auto assign = dyn_cast<gassign *> (stmt))
     {
-      gcc_assert (gimple_assign_single_p (stmt)
-		  || CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (stmt)));
-      TREE_USED (gimple_assign_rhs1 (stmt)) = 1;
+      gcc_assert (gimple_assign_single_p (assign)
+		  || CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (assign)));
+      TREE_USED (gimple_assign_rhs1 (assign)) = 1;
     }
 
   id->add_clobbers_to_eh_landing_pads = 0;
@@ -6505,6 +6550,7 @@ tree_function_versioning (tree old_decl, tree new_decl,
 
   DECL_ARTIFICIAL (new_decl) = 1;
   DECL_ABSTRACT_ORIGIN (new_decl) = DECL_ORIGIN (old_decl);
+  copy_debug_abstract_origin (new_decl, old_decl);
   if (DECL_ORIGIN (old_decl) == old_decl)
     old_version_node->used_as_abstract_origin = true;
   DECL_FUNCTION_PERSONALITY (new_decl) = DECL_FUNCTION_PERSONALITY (old_decl);

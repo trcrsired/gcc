@@ -1282,6 +1282,25 @@ real_isfinite (const REAL_VALUE_TYPE *r)
   return (r->cl != rvc_nan) && (r->cl != rvc_inf);
 }
 
+/* Determine whether a floating-point value X is normal.  */
+bool
+real_isnormal (const REAL_VALUE_TYPE *r, format_helper fmt)
+{
+  if (r->cl != rvc_normal)
+    return false;
+  if (!r->decimal)
+    return REAL_EXP (r) >= fmt->emin;
+
+  /* Confirm fabs(r) >= DBL_MIN, to exclude zero and subnormals.  */
+  char buf[128];
+  REAL_VALUE_TYPE absr;
+  REAL_VALUE_TYPE rmin;
+  decimal_real_arithmetic (&absr, ABS_EXPR, r, NULL);
+  sprintf (buf, "1E%d", fmt->emin - 1);
+  decimal_real_from_string (&rmin, buf);
+  return decimal_do_compare (&absr, &rmin, -1) >= 0;
+}
+
 /* Determine whether a floating-point value X is negative.  */
 
 bool
@@ -1424,6 +1443,31 @@ real_can_shorten_arithmetic (machine_mode imode, machine_mode tmode)
 	  && !MODE_COMPOSITE_P (imode));
 }
 
+/* Return true if every value of scalar floating-point mode FROM is exactly
+   representable in scalar floating-point mode TO.  Return false if FROM
+   is a composite format (IBM extended), since its value set is not
+   described by the exponent range and precision of the format.  */
+
+bool
+real_exact_conversion_p (machine_mode to, machine_mode from)
+{
+  gcc_checking_assert (SCALAR_FLOAT_MODE_P (from)
+		       && SCALAR_FLOAT_MODE_P (to));
+  if (from == to)
+    return true;
+  const struct real_format *ffmt = REAL_MODE_FORMAT (from);
+  const struct real_format *tfmt = REAL_MODE_FORMAT (to);
+  return (tfmt->b == ffmt->b
+	  && tfmt->p >= ffmt->p
+	  && tfmt->emin <= ffmt->emin
+	  && tfmt->emax >= ffmt->emax
+	  && tfmt->has_nans >= ffmt->has_nans
+	  && tfmt->has_inf >= ffmt->has_inf
+	  && tfmt->has_signed_zero >= ffmt->has_signed_zero
+	  && tfmt->has_denorm >= ffmt->has_denorm
+	  && !MODE_COMPOSITE_P (from));
+}
+
 /* Render R as an integer.  */
 
 HOST_WIDE_INT
@@ -2231,13 +2275,44 @@ real_from_string3 (REAL_VALUE_TYPE *r, const char *s, format_helper fmt)
 }
 
 /* Initialize R from the wide_int VAL_IN.  Round it to format FMT if
-   FMT is nonnull.  */
+   FMT is nonnull according to RND mode.  If FMT is null, RND must
+   be rnd_even.  */
 
 void
 real_from_integer (REAL_VALUE_TYPE *r, format_helper fmt,
-		   const wide_int_ref &val_in, signop sgn)
+		   const wide_int_ref &val_in, signop sgn,
+		   real_round_kind rnd /* = rnd_even */)
 {
-  if (val_in == 0)
+  if (rnd != rnd_even)
+    {
+      gcc_assert (fmt);
+      REAL_VALUE_TYPE tem;
+      real_from_integer (&tem, VOIDmode, val_in, sgn);
+      real_convert (r, fmt, &tem);
+      if (!real_identical (r, &tem))
+	{
+	  if (rnd == rnd_zero)
+	    rnd = r->sign ? rnd_inf : rnd_ninf;
+	  if (rnd == rnd_inf)
+	    {
+	      if (real_less (r, &tem))
+		{
+		  real_nextafter (&tem, fmt, r, &dconstinf);
+		  *r = tem;
+		}
+	    }
+	  else if (rnd == rnd_ninf)
+	    {
+	      if (real_less (&tem, r))
+		{
+		  real_nextafter (&tem, fmt, r, &dconstninf);
+		  *r = tem;
+		}
+	    }
+	}
+      return;
+    }
+  else if (val_in == 0)
     get_zero (r, 0);
   else
     {

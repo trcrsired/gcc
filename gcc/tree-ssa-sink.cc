@@ -324,6 +324,10 @@ statement_sink_location (gimple *stmt, basic_block frombb,
 
      We can't sink statements that have volatile operands.
 
+     We can't sink statements that may throw when dead exceptions must be
+     preserved, since sinking into a conditional block drops the exception
+     on the paths that bypass it.
+
      We don't want to sink dead code, so anything with 0 immediate uses is not
      sunk.
 
@@ -335,6 +339,8 @@ statement_sink_location (gimple *stmt, basic_block frombb,
   */
   if (stmt_ends_bb_p (stmt)
       || gimple_has_side_effects (stmt)
+      || (!cfun->can_delete_dead_exceptions
+	  && stmt_could_throw_p (cfun, stmt))
       || (cfun->has_local_explicit_reg_vars
 	  && TYPE_MODE (TREE_TYPE (gimple_get_lhs (stmt))) == BLKmode))
     return false;
@@ -531,7 +537,7 @@ sink_common_stores_to_bb (basic_block bb)
       /* Repeat until no more common stores are found.  */
       while (1)
 	{
-	  gimple *first_store = NULL;
+	  gassign *first_store = NULL;
 	  auto_vec <tree, 5> vdefs;
 	  gimple_stmt_iterator gsi;
 
@@ -544,8 +550,8 @@ sink_common_stores_to_bb (basic_block bb)
 	  for (unsigned i = 0; i < gimple_phi_num_args (phi); ++i)
 	    {
 	      tree arg = gimple_phi_arg_def (phi, i);
-	      gimple *def = SSA_NAME_DEF_STMT (arg);
-	      if (! is_gimple_assign (def)
+	      gassign *def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (arg));
+	      if (! def
 		  || stmt_can_throw_internal (cfun, def)
 		  || (gimple_phi_arg_edge (phi, i)->flags & EDGE_ABNORMAL)
 		  || stmt_references_abnormal_ssa_name (def))

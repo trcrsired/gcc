@@ -69,6 +69,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-ssa-strlen.h"
 #include "varasm.h"
 #include "internal-fn.h"
+#include "case-cfn-macros.h"
 #include "gimple-range.h"
 
 enum strlen_range_kind {
@@ -1035,7 +1036,7 @@ gimple_fold_builtin_memory_op (gimple_stmt_iterator *gsi,
 		    srcmem = NULL_TREE;
 		  if (srcmem)
 		    {
-		      gimple *new_stmt;
+		      gassign *new_stmt;
 		      if (is_gimple_reg_type (TREE_TYPE (srcmem)))
 			{
 			  new_stmt = gimple_build_assign (NULL_TREE, srcmem);
@@ -1300,7 +1301,7 @@ gimple_fold_builtin_memory_op (gimple_stmt_iterator *gsi,
 	if (warning != OPT_Wrestrict)
 	  return false;
 
-      gimple *new_stmt;
+      gassign *new_stmt;
       if (is_gimple_reg_type (TREE_TYPE (srcvar)))
 	{
 	  tree tem = fold_const_aggregate_ref (srcvar);
@@ -3633,136 +3634,6 @@ gimple_fold_builtin_sprintf_chk (gimple_stmt_iterator *gsi,
   return true;
 }
 
-/* Simplify a call to the sprintf builtin with arguments DEST, FMT, and ORIG.
-   ORIG may be null if this is a 2-argument call.  We don't attempt to
-   simplify calls with more than 3 arguments.
-
-   Return true if simplification was possible, otherwise false.  */
-
-bool
-gimple_fold_builtin_sprintf (gimple_stmt_iterator *gsi)
-{
-  gimple *stmt = gsi_stmt (*gsi);
-
-  /* Verify the required arguments in the original call.  We deal with two
-     types of sprintf() calls: 'sprintf (str, fmt)' and
-     'sprintf (dest, "%s", orig)'.  */
-  if (gimple_call_num_args (stmt) > 3)
-    return false;
-
-  tree orig = NULL_TREE;
-  if (gimple_call_num_args (stmt) == 3)
-    orig = gimple_call_arg (stmt, 2);
-
-  /* Check whether the format is a literal string constant.  */
-  tree fmt = gimple_call_arg (stmt, 1);
-  const char *fmt_str = c_getstr (fmt);
-  if (fmt_str == NULL)
-    return false;
-
-  tree dest = gimple_call_arg (stmt, 0);
-
-  if (!init_target_chars ())
-    return false;
-
-  tree fn = builtin_decl_implicit (BUILT_IN_STRCPY);
-  if (!fn || (!gimple_vdef (stmt) && gimple_in_ssa_p (cfun)))
-    return false;
-
-  /* If the format doesn't contain % args or %%, use strcpy.  */
-  if (strchr (fmt_str, target_percent) == NULL)
-    {
-      /* Don't optimize sprintf (buf, "abc", ptr++).  */
-      if (orig)
-	return false;
-
-      /* Convert sprintf (str, fmt) into strcpy (str, fmt) when
-	 'format' is known to contain no % formats.  */
-      gimple_seq stmts = NULL;
-      gimple *repl = gimple_build_call (fn, 2, dest, fmt);
-
-      /* Propagate the NO_WARNING bit to avoid issuing the same
-	 warning more than once.  */
-      copy_warning (repl, stmt);
-
-      gimple_seq_add_stmt_without_update (&stmts, repl);
-      if (tree lhs = gimple_call_lhs (stmt))
-	{
-	  repl = gimple_build_assign (lhs, build_int_cst (TREE_TYPE (lhs),
-							  strlen (fmt_str)));
-	  gimple_seq_add_stmt_without_update (&stmts, repl);
-	  gsi_replace_with_seq_vops (gsi, stmts);
-	  /* gsi now points at the assignment to the lhs, get a
-	     stmt iterator to the memcpy call.
-	     ???  We can't use gsi_for_stmt as that doesn't work when the
-	     CFG isn't built yet.  */
-	  gimple_stmt_iterator gsi2 = *gsi;
-	  gsi_prev (&gsi2);
-	  fold_stmt (&gsi2);
-	}
-      else
-	{
-	  gsi_replace_with_seq_vops (gsi, stmts);
-	  fold_stmt (gsi);
-	}
-      return true;
-    }
-
-  /* If the format is "%s", use strcpy if the result isn't used.  */
-  else if (fmt_str && strcmp (fmt_str, target_percent_s) == 0)
-    {
-      /* Don't crash on sprintf (str1, "%s").  */
-      if (!orig)
-	return false;
-
-      /* Don't fold calls with source arguments of invalid (nonpointer)
-	 types.  */
-      if (!POINTER_TYPE_P (TREE_TYPE (orig)))
-	return false;
-
-      tree orig_len = NULL_TREE;
-      if (gimple_call_lhs (stmt))
-	{
-	  orig_len = get_maxval_strlen (orig, SRK_STRLEN);
-	  if (!orig_len)
-	    return false;
-	}
-
-      /* Convert sprintf (str1, "%s", str2) into strcpy (str1, str2).  */
-      gimple_seq stmts = NULL;
-      gimple *repl = gimple_build_call (fn, 2, dest, orig);
-
-      /* Propagate the NO_WARNING bit to avoid issuing the same
-	 warning more than once.  */
-      copy_warning (repl, stmt);
-
-      gimple_seq_add_stmt_without_update (&stmts, repl);
-      if (tree lhs = gimple_call_lhs (stmt))
-	{
-	  if (!useless_type_conversion_p (TREE_TYPE (lhs),
-					  TREE_TYPE (orig_len)))
-	    orig_len = fold_convert (TREE_TYPE (lhs), orig_len);
-	  repl = gimple_build_assign (lhs, orig_len);
-	  gimple_seq_add_stmt_without_update (&stmts, repl);
-	  gsi_replace_with_seq_vops (gsi, stmts);
-	  /* gsi now points at the assignment to the lhs, get a
-	     stmt iterator to the memcpy call.
-	     ???  We can't use gsi_for_stmt as that doesn't work when the
-	     CFG isn't built yet.  */
-	  gimple_stmt_iterator gsi2 = *gsi;
-	  gsi_prev (&gsi2);
-	  fold_stmt (&gsi2);
-	}
-      else
-	{
-	  gsi_replace_with_seq_vops (gsi, stmts);
-	  fold_stmt (gsi);
-	}
-      return true;
-    }
-  return false;
-}
-
 /* Simplify a call to the snprintf builtin with arguments DEST, DESTSIZE,
    FMT, and ORIG.  ORIG may be null if this is a 3-argument call.  We don't
    attempt to simplify calls with more than 4 arguments.
@@ -4720,6 +4591,118 @@ clear_padding_add_padding (clear_padding_struct *buf,
 static void clear_padding_type (clear_padding_struct *, tree,
 				HOST_WIDE_INT, bool);
 
+/* Clear padding for a bit-field FIELD.  Helper function for
+   clear_padding_type (to handle bit-fields in RECORD_TYPE) and
+   clear_padding_union (to handle bit-fields in UNION_TYPE).  */
+
+static HOST_WIDE_INT
+clear_padding_bitfield (clear_padding_struct *buf, tree field,
+			HOST_WIDE_INT pos, HOST_WIDE_INT cur_pos,
+			bool reversep)
+{
+  HOST_WIDE_INT fldsz = TYPE_PRECISION (TREE_TYPE (field));
+  HOST_WIDE_INT bpos = tree_to_uhwi (DECL_FIELD_BIT_OFFSET (field));
+  bpos %= BITS_PER_UNIT;
+  HOST_WIDE_INT end = ROUND_UP (bpos + fldsz, BITS_PER_UNIT) / BITS_PER_UNIT;
+  if (pos + end > cur_pos)
+    {
+      if ((unsigned HOST_WIDE_INT) end
+	  > (unsigned HOST_WIDE_INT) clear_padding_buf_size / 2)
+	{
+	  if ((unsigned HOST_WIDE_INT) pos + clear_padding_unit
+	      > (unsigned HOST_WIDE_INT) cur_pos)
+	    {
+	      clear_padding_add_padding (buf,
+					 pos + clear_padding_unit - cur_pos);
+	      cur_pos = pos + clear_padding_unit;
+	    }
+	}
+      else
+	{
+	  clear_padding_add_padding (buf, pos + end - cur_pos);
+	  cur_pos = pos + end;
+	}
+    }
+  gcc_assert (cur_pos > pos
+	      && ((unsigned HOST_WIDE_INT) buf->size
+		  >= (unsigned HOST_WIDE_INT) cur_pos - pos));
+  unsigned char *p = buf->buf + buf->size - (cur_pos - pos);
+  HOST_WIDE_INT fldszu = 0;
+  auto bitfld_adjust = [&] {
+    memset (p, 0, buf->buf + buf->size - p);
+    fldszu -= buf->buf + buf->size - p;
+    clear_padding_flush (buf, false);
+    while ((unsigned HOST_WIDE_INT) fldszu
+	   > (unsigned HOST_WIDE_INT) 2 * clear_padding_unit)
+      {
+	HOST_WIDE_INT this_sz
+	  = MIN ((HOST_WIDE_INT) (clear_padding_buf_size - buf->size),
+		 (HOST_WIDE_INT) (fldszu - 2 * clear_padding_unit));
+	memset (buf->buf + buf->size, 0, this_sz);
+	fldszu -= this_sz;
+	cur_pos += this_sz;
+	buf->size += this_sz;
+	clear_padding_flush (buf, false);
+      }
+    clear_padding_add_padding (buf, pos + end - cur_pos);
+    cur_pos = pos + end;
+    pos = cur_pos - fldszu - ((fldsz % BITS_PER_UNIT) != 0);
+    gcc_assert (cur_pos > pos && ((unsigned HOST_WIDE_INT) buf->size
+				  >= (unsigned HOST_WIDE_INT) cur_pos - pos));
+    p = buf->buf + buf->size - (cur_pos - pos);
+  };
+  if (BYTES_BIG_ENDIAN != WORDS_BIG_ENDIAN)
+    sorry_at (buf->loc, "PDP11 bit-field handling unsupported"
+			" in %qs", "__builtin_clear_padding");
+  else if (reversep ? !BYTES_BIG_ENDIAN : BYTES_BIG_ENDIAN)
+    {
+      /* Big endian.  */
+      if (bpos + fldsz <= BITS_PER_UNIT)
+	*p &= ~(((1 << fldsz) - 1) << (BITS_PER_UNIT - bpos - fldsz));
+      else
+	{
+	  if (bpos)
+	    {
+	      *p &= ~(((1U << BITS_PER_UNIT) - 1) >> bpos);
+	      p++;
+	      fldsz -= BITS_PER_UNIT - bpos;
+	    }
+	  fldszu = fldsz / BITS_PER_UNIT;
+	  if (cur_pos < pos + end)
+	    bitfld_adjust ();
+	  memset (p, 0, fldszu);
+	  p += fldszu;
+	  fldsz %= BITS_PER_UNIT;
+	  if (fldsz)
+	    *p &= ((1U << BITS_PER_UNIT) - 1) >> fldsz;
+	}
+    }
+  else
+    {
+      /* Little endian.  */
+      if (bpos + fldsz <= BITS_PER_UNIT)
+	*p &= ~(((1 << fldsz) - 1) << bpos);
+      else
+	{
+	  if (bpos)
+	    {
+	      *p &= ~(((1 << BITS_PER_UNIT) - 1) << bpos);
+	      p++;
+	      fldsz -= BITS_PER_UNIT - bpos;
+	    }
+	  fldszu = fldsz / BITS_PER_UNIT;
+	  if (cur_pos < pos + end)
+	    bitfld_adjust ();
+	  memset (p, 0, fldszu);
+	  p += fldszu;
+	  fldsz %= BITS_PER_UNIT;
+	  if (fldsz)
+	    *p &= ~((1 << fldsz) - 1);
+	}
+    }
+  return cur_pos;
+}
+
 /* Clear padding bits of union type TYPE.  */
 
 static void
@@ -4780,7 +4763,16 @@ clear_padding_union (clear_padding_struct *buf, tree type,
 	union_buf->off = start_off;
 	union_buf->size = start_size;
 	memset (union_buf->buf, ~0, start_size);
-	clear_padding_type (union_buf, TREE_TYPE (field), fldsz, for_auto_init);
+	if (DECL_BIT_FIELD (field))
+	  {
+	    HOST_WIDE_INT cur_pos
+	      = clear_padding_bitfield (union_buf, field, 0, 0,
+					TYPE_REVERSE_STORAGE_ORDER (type));
+	    gcc_assert (cur_pos == fldsz);
+	  }
+	else
+	  clear_padding_type (union_buf, TREE_TYPE (field), fldsz,
+			      for_auto_init);
 	clear_padding_add_padding (union_buf, sz - fldsz);
 	clear_padding_flush (union_buf, true);
       }
@@ -4908,8 +4900,7 @@ type_has_padding_at_level_p (tree type)
       for (tree f = TYPE_FIELDS (type); f; f = DECL_CHAIN (f))
 	if (TREE_CODE (f) != FIELD_DECL || TREE_TYPE (f) == error_mark_node)
 	  continue;
-	else if (simple_cst_equal (TYPE_SIZE (TREE_TYPE (f)),
-				   TYPE_SIZE (type)) != 1)
+	else if (simple_cst_equal (DECL_SIZE (f), TYPE_SIZE (type)) != 1)
 	  return true;
 	else
 	  any_fields = true;
@@ -4999,64 +4990,14 @@ clear_padding_type (clear_padding_struct *buf, tree type,
 		HOST_WIDE_INT pos = int_byte_position (field);
 		if (pos >= sz)
 		  continue;
-		HOST_WIDE_INT bpos
-		  = tree_to_uhwi (DECL_FIELD_BIT_OFFSET (field));
-		bpos %= BITS_PER_UNIT;
-		HOST_WIDE_INT end
-		  = ROUND_UP (bpos + fldsz, BITS_PER_UNIT) / BITS_PER_UNIT;
-		if (pos + end > cur_pos)
+		if (pos > cur_pos)
 		  {
-		    clear_padding_add_padding (buf, pos + end - cur_pos);
-		    cur_pos = pos + end;
+		    clear_padding_add_padding (buf, pos - cur_pos);
+		    cur_pos = pos;
 		  }
-		gcc_assert (cur_pos > pos
-			    && ((unsigned HOST_WIDE_INT) buf->size
-				>= (unsigned HOST_WIDE_INT) cur_pos - pos));
-		unsigned char *p = buf->buf + buf->size - (cur_pos - pos);
-		if (BYTES_BIG_ENDIAN != WORDS_BIG_ENDIAN)
-		  sorry_at (buf->loc, "PDP11 bit-field handling unsupported"
-				      " in %qs", "__builtin_clear_padding");
-		else if (BYTES_BIG_ENDIAN)
-		  {
-		    /* Big endian.  */
-		    if (bpos + fldsz <= BITS_PER_UNIT)
-		      *p &= ~(((1 << fldsz) - 1)
-			      << (BITS_PER_UNIT - bpos - fldsz));
-		    else
-		      {
-			if (bpos)
-			  {
-			    *p &= ~(((1U << BITS_PER_UNIT) - 1) >> bpos);
-			    p++;
-			    fldsz -= BITS_PER_UNIT - bpos;
-			  }
-			memset (p, 0, fldsz / BITS_PER_UNIT);
-			p += fldsz / BITS_PER_UNIT;
-			fldsz %= BITS_PER_UNIT;
-			if (fldsz)
-			  *p &= ((1U << BITS_PER_UNIT) - 1) >> fldsz;
-		      }
-		  }
-		else
-		  {
-		    /* Little endian.  */
-		    if (bpos + fldsz <= BITS_PER_UNIT)
-		      *p &= ~(((1 << fldsz) - 1) << bpos);
-		    else
-		      {
-			if (bpos)
-			  {
-			    *p &= ~(((1 << BITS_PER_UNIT) - 1) << bpos);
-			    p++;
-			    fldsz -= BITS_PER_UNIT - bpos;
-			  }
-			memset (p, 0, fldsz / BITS_PER_UNIT);
-			p += fldsz / BITS_PER_UNIT;
-			fldsz %= BITS_PER_UNIT;
-			if (fldsz)
-			  *p &= ~((1 << fldsz) - 1);
-		      }
-		  }
+		cur_pos
+		  = clear_padding_bitfield (buf, field, pos, cur_pos,
+					    TYPE_REVERSE_STORAGE_ORDER (type));
 	      }
 	    else if (DECL_SIZE_UNIT (field) == NULL_TREE)
 	      {
@@ -5579,6 +5520,8 @@ gimple_fold_builtin (gimple_stmt_iterator *gsi)
     case BUILT_IN_MEMMOVE:
       return gimple_fold_builtin_memory_op (gsi, gimple_call_arg (stmt, 0),
 					    gimple_call_arg (stmt, 1), fcode);
+    /* We do not fold sprintf and snprintf here due to pr77671.  Instead, the
+       'strlen' pass will optimize these calls.  */
     case BUILT_IN_SPRINTF_CHK:
     case BUILT_IN_VSPRINTF_CHK:
       return gimple_fold_builtin_sprintf_chk (gsi, fcode);
@@ -5859,8 +5802,8 @@ fold_builtin_atomic_compare_exchange (gimple_stmt_iterator *gsi)
   tree expected = TREE_OPERAND (gimple_call_arg (stmt, 1), 0);
   bool throws = false;
   edge e = NULL;
-  gimple *g = gimple_build_assign (make_ssa_name (TREE_TYPE (expected)),
-				   expected);
+  gassign *g = gimple_build_assign (make_ssa_name (TREE_TYPE (expected)),
+				    expected);
   gsi_insert_before (gsi, g, GSI_SAME_STMT);
   gimple_stmt_iterator gsiret = gsi_for_stmt (g);
   if (!useless_type_conversion_p (itype, TREE_TYPE (expected)))
@@ -5872,26 +5815,27 @@ fold_builtin_atomic_compare_exchange (gimple_stmt_iterator *gsi)
     }
   int flag = (integer_onep (gimple_call_arg (stmt, 3)) ? 256 : 0)
 	     + int_size_in_bytes (itype);
-  g = gimple_build_call_internal (IFN_ATOMIC_COMPARE_EXCHANGE, 6,
-				  gimple_call_arg (stmt, 0),
-				  gimple_assign_lhs (g),
-				  gimple_call_arg (stmt, 2),
-				  build_int_cst (integer_type_node, flag),
-				  gimple_call_arg (stmt, 4),
-				  gimple_call_arg (stmt, 5));
+  gcall *c = gimple_build_call_internal (IFN_ATOMIC_COMPARE_EXCHANGE, 6,
+					 gimple_call_arg (stmt, 0),
+					 gimple_assign_lhs (g),
+					 gimple_call_arg (stmt, 2),
+					 build_int_cst (integer_type_node,
+							flag),
+					 gimple_call_arg (stmt, 4),
+					 gimple_call_arg (stmt, 5));
   tree lhs = make_ssa_name (ctype);
-  gimple_call_set_lhs (g, lhs);
-  gimple_move_vops (g, stmt);
+  gimple_call_set_lhs (c, lhs);
+  gimple_move_vops (c, stmt);
   tree oldlhs = gimple_call_lhs (stmt);
   if (stmt_can_throw_internal (cfun, stmt))
     {
       throws = true;
       e = find_fallthru_edge (gsi_bb (*gsi)->succs);
     }
-  gimple_call_set_nothrow (as_a <gcall *> (g),
+  gimple_call_set_nothrow (c,
 			   gimple_call_nothrow_p (as_a <gcall *> (stmt)));
   gimple_call_set_lhs (stmt, NULL_TREE);
-  gsi_replace (gsi, g, true);
+  gsi_replace (gsi, c, true);
   if (oldlhs)
     {
       g = gimple_build_assign (make_ssa_name (itype), IMAGPART_EXPR,
@@ -6065,15 +6009,20 @@ gimple_fold_partial_load_store_mem_ref (gcall *call, tree vectype)
   return fold_build2 (MEM_REF, vectype, ptr, offset);
 }
 
-/* Try to fold IFN_{MASK,LEN}_LOAD/STORE call CALL.  Return true on success.  */
+/* Try to fold IFN_{MASK,LEN}_LOAD/STORE call CALL. IS_LOAD tells if this was a
+   IFN_*_LOAD or IFN_*_STORE.  Return true on success.  */
 
 static bool
-gimple_fold_partial_load_store (gimple_stmt_iterator *gsi, gcall *call)
+gimple_fold_partial_load_store (gimple_stmt_iterator *gsi, gcall *call,
+				bool is_load)
 {
   internal_fn ifn = gimple_call_internal_fn (call);
   tree lhs = gimple_call_lhs (call);
-  bool is_load = (lhs != NULL_TREE);
   tree vectype;
+
+  /* A masked load with no lhs should be ignored.  */
+  if (is_load && !lhs)
+    return false;
 
   if (is_load)
     vectype = TREE_TYPE (lhs);
@@ -6380,6 +6329,8 @@ gimple_fold_call (gimple_stmt_iterator *gsi, bool inplace)
 	case IFN_MASK_LEN_GATHER_LOAD:
 	case IFN_MASK_LOAD_LANES:
 	case IFN_MASK_LEN_LOAD_LANES:
+	  changed |= gimple_fold_partial_load_store (gsi, stmt, true);
+	  break;
 	case IFN_LEN_STORE:
 	case IFN_MASK_STORE:
 	case IFN_MASK_LEN_STORE:
@@ -6387,7 +6338,7 @@ gimple_fold_call (gimple_stmt_iterator *gsi, bool inplace)
 	case IFN_MASK_LEN_SCATTER_STORE:
 	case IFN_MASK_STORE_LANES:
 	case IFN_MASK_LEN_STORE_LANES:
-	  changed |= gimple_fold_partial_load_store (gsi, stmt);
+	  changed |= gimple_fold_partial_load_store (gsi, stmt, false);
 	  break;
 	default:
 	  break;
@@ -7243,10 +7194,16 @@ canonicalize_bool (tree expr, bool invert)
 	return fold_build2 (EQ_EXPR, boolean_type_node, expr,
 			    build_int_cst (TREE_TYPE (expr), 0));
       else if (COMPARISON_CLASS_P (expr))
-	return fold_build2 (invert_tree_comparison (TREE_CODE (expr), false),
-			    boolean_type_node,
-			    TREE_OPERAND (expr, 0),
-			    TREE_OPERAND (expr, 1));
+	{
+	  tree_code code
+	    = invert_tree_comparison (TREE_CODE (expr),
+				      HONOR_NANS (TREE_OPERAND (expr, 0)));
+	  if (code == ERROR_MARK)
+	    return NULL_TREE;
+	  return fold_build2 (code, boolean_type_node,
+			      TREE_OPERAND (expr, 0),
+			      TREE_OPERAND (expr, 1));
+	}
       else
 	return NULL_TREE;
     }
@@ -7279,7 +7236,6 @@ static bool
 same_bool_comparison_p (const_tree expr, enum tree_code code,
 			const_tree op1, const_tree op2)
 {
-  gimple *s;
 
   /* The obvious case.  */
   if (TREE_CODE (expr) == code
@@ -7295,8 +7251,8 @@ same_bool_comparison_p (const_tree expr, enum tree_code code,
       if (operand_equal_p (expr, op1, 0))
 	return ((code == NE_EXPR && integer_zerop (op2))
 		|| (code == EQ_EXPR && integer_nonzerop (op2)));
-      s = SSA_NAME_DEF_STMT (expr);
-      if (is_gimple_assign (s)
+      auto s = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (expr));
+      if (s
 	  && gimple_assign_rhs_code (s) == code
 	  && operand_equal_p (gimple_assign_rhs1 (s), op1, 0)
 	  && operand_equal_p (gimple_assign_rhs2 (s), op2, 0))
@@ -7308,22 +7264,22 @@ same_bool_comparison_p (const_tree expr, enum tree_code code,
   if (TREE_CODE (op1) == SSA_NAME
       && TREE_CODE (TREE_TYPE (op1)) == BOOLEAN_TYPE)
     {
-      s = SSA_NAME_DEF_STMT (op1);
-      if (is_gimple_assign (s)
+      auto s = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (op1));
+      if (s
 	  && TREE_CODE_CLASS (gimple_assign_rhs_code (s)) == tcc_comparison)
 	{
 	  enum tree_code c = gimple_assign_rhs_code (s);
-	  if ((c == NE_EXPR && integer_zerop (op2))
-	      || (c == EQ_EXPR && integer_nonzerop (op2)))
-	    return same_bool_comparison_p (expr, c,
-					   gimple_assign_rhs1 (s),
-					   gimple_assign_rhs2 (s));
-	  if ((c == EQ_EXPR && integer_zerop (op2))
-	      || (c == NE_EXPR && integer_nonzerop (op2)))
-	    return same_bool_comparison_p (expr,
-					   invert_tree_comparison (c, false),
-					   gimple_assign_rhs1 (s),
-					   gimple_assign_rhs2 (s));
+	  tree rhs1 = gimple_assign_rhs1 (s);
+	  if ((code == EQ_EXPR || code == NE_EXPR)
+	      && TREE_CODE (op2) == INTEGER_CST)
+	    {
+	      /* OP1 == 0 and OP1 != true test the inverse.  */
+	      if ((code == EQ_EXPR) == integer_zerop (op2))
+		c = invert_tree_comparison (c, HONOR_NANS (rhs1));
+	      return (c != ERROR_MARK
+		      && same_bool_comparison_p (expr, c, rhs1,
+						 gimple_assign_rhs2 (s)));
+	    }
 	}
     }
   return false;
@@ -7368,7 +7324,7 @@ and_var_with_comparison (tree type, enum tree_code code, tree var,
 			 bool invert, enum tree_code code2, tree op2a,
 			 tree op2b, basic_block);
 static tree
-and_var_with_comparison_1 (tree type, enum tree_code code, gimple *stmt,
+and_var_with_comparison_1 (tree type, enum tree_code code, gassign *stmt,
 			   enum tree_code code2, tree op2a, tree op2b,
 			   basic_block);
 static tree
@@ -7381,7 +7337,7 @@ or_var_with_comparison (tree, enum tree_code code, tree var,
 			bool invert, enum tree_code code2, tree op2a,
 			tree op2b, basic_block);
 static tree
-or_var_with_comparison_1 (tree, enum tree_code code, gimple *stmt,
+or_var_with_comparison_1 (tree, enum tree_code code, gassign *stmt,
 			  enum tree_code code2, tree op2a, tree op2b,
 			  basic_block);
 
@@ -7412,19 +7368,23 @@ and_var_with_comparison (tree type, enum tree_code code, tree var,
 			 tree op2b, basic_block outer_cond_bb)
 {
   tree t;
-  gimple *stmt = SSA_NAME_DEF_STMT (var);
+  gassign *stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (var));
 
   /* We can only deal with variables whose definitions are assignments.  */
-  if (!is_gimple_assign (stmt))
+  if (!stmt)
     return NULL_TREE;
 
   /* If we have an inverted comparison, apply DeMorgan's law and rewrite
      !var AND (op2a code2 op2b) => !(var OR !(op2a code2 op2b))
      Then we only have to consider the simpler non-inverted cases.  */
   if (invert)
-    t = or_var_with_comparison_1 (type, truth_andor_compl (code), stmt,
-				  invert_tree_comparison (code2, false),
-				  op2a, op2b, outer_cond_bb);
+    {
+      code2 = invert_tree_comparison (code2, HONOR_NANS (op2a));
+      if (code2 == ERROR_MARK)
+	return NULL_TREE;
+      t = or_var_with_comparison_1 (type, truth_andor_compl (code), stmt,
+				    code2, op2a, op2b, outer_cond_bb);
+    }
   else
     t = and_var_with_comparison_1 (type, code, stmt, code2, op2a, op2b,
 				   outer_cond_bb);
@@ -7436,7 +7396,7 @@ and_var_with_comparison (tree type, enum tree_code code, tree var,
    Return NULL_EXPR if we can't simplify this to a single expression.  */
 
 static tree
-and_var_with_comparison_1 (tree type, enum tree_code code, gimple *stmt,
+and_var_with_comparison_1 (tree type, enum tree_code code, gassign *stmt,
 			   enum tree_code code2, tree op2a, tree op2b,
 			   basic_block outer_cond_bb)
 {
@@ -7485,7 +7445,6 @@ and_var_with_comparison_1 (tree type, enum tree_code code, gimple *stmt,
     {
       tree inner1 = gimple_assign_rhs1 (stmt);
       tree inner2 = gimple_assign_rhs2 (stmt);
-      gimple *s;
       tree t;
       tree partial = NULL_TREE;
       bool is_and = (innercode == BIT_AND_EXPR);
@@ -7514,8 +7473,9 @@ and_var_with_comparison_1 (tree type, enum tree_code code, gimple *stmt,
 
       /* Next, redistribute/reassociate the AND across the inner tests.
 	 Compute the first partial result, (inner1 AND (op2a code op2b))  */
+      gassign *s;
       if (TREE_CODE (inner1) == SSA_NAME
-	  && is_gimple_assign (s = SSA_NAME_DEF_STMT (inner1))
+	  && (s = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (inner1)))
 	  && TREE_CODE_CLASS (gimple_assign_rhs_code (s)) == tcc_comparison
 	  && (t = maybe_fold_and_comparisons (type, code,
 					      gimple_assign_rhs_code (s),
@@ -7549,7 +7509,7 @@ and_var_with_comparison_1 (tree type, enum tree_code code, gimple *stmt,
 
       /* Compute the second partial result, (inner2 AND (op2a code op2b)) */
       if (TREE_CODE (inner2) == SSA_NAME
-	  && is_gimple_assign (s = SSA_NAME_DEF_STMT (inner2))
+	  && (s = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (inner2)))
 	  && TREE_CODE_CLASS (gimple_assign_rhs_code (s)) == tcc_comparison
 	  && (t = maybe_fold_and_comparisons (type, code,
 					      gimple_assign_rhs_code (s),
@@ -8017,6 +7977,16 @@ decode_field_reference (tree *pexp, HOST_WIDE_INT *pbitsize,
 	  else
 	    and_mask &= wide_int::from (*pand_mask, prec_op, UNSIGNED);
 	}
+      /* If we have already dropped a narrowing conversion, it applies to
+	 the result of the masking, so mask bits at or above the precision
+	 of OUTER_TYPE are discarded by the conversion.  Drop them from the
+	 mask, so that they're not mistaken for tests of extensions of the
+	 sign bit below.  Bits below that precision but above the field
+	 width, e.g. after a right shift, still test such extensions.  */
+      if (outer_type
+	  && TYPE_PRECISION (outer_type) < and_mask.get_precision ())
+	and_mask = wide_int::from (and_mask, TYPE_PRECISION (outer_type),
+				   UNSIGNED);
     }
   else
     and_mask = *pand_mask;
@@ -8719,8 +8689,10 @@ fold_truth_andor_for_ifcombine (enum tree_code code, tree truth_type,
 	 us to mask the entire field out, yielding zero, i.e., the sign bit of
 	 the zero-extended value.  We know the masked value is being compared
 	 with zero, so the compare will get us the result we're looking
-	 for: TRUE if EQ_EXPR, FALSE if NE_EXPR.  */
-      if (lsignbit > ll_bitsize && ll_unsignedp)
+	 for: TRUE if EQ_EXPR, FALSE if NE_EXPR.  Likewise if ll_arg is
+	 masked so that all the extension bits are clear (ll_signbit < 0):
+	 it can't be negative then, even if the field is signed.  */
+      if (lsignbit > ll_bitsize && (ll_unsignedp || ll_signbit < 0))
 	sign <<= 1;
       if (!ll_and_mask.get_precision ())
 	ll_and_mask = sign;
@@ -8743,7 +8715,7 @@ fold_truth_andor_for_ifcombine (enum tree_code code, tree truth_type,
   if (rsignbit)
     {
       wide_int sign = wi::mask (rl_bitsize - 1, true, rl_bitsize);
-      if (rsignbit > rl_bitsize && rl_unsignedp)
+      if (rsignbit > rl_bitsize && (rl_unsignedp || rl_signbit < 0))
 	sign <<= 1;
       if (!rl_and_mask.get_precision ())
 	rl_and_mask = sign;
@@ -9082,11 +9054,19 @@ fold_truth_andor_for_ifcombine (enum tree_code code, tree truth_type,
 
   /* Likewise, if the right sides are not constant, align them for the combined
      compare.  Also, disallow this optimization if a size, signedness or
-     storage order mismatch occurs between the left and right sides.  */
+     storage order mismatch occurs between the left and right sides.
+     A signed field whose mask clears all the extension bits
+     (signbit < 0) is effectively zero-extended, so it must not be
+     compared with a sign-extended field: clipping both to the field
+     width would drop the test that the sign bit of the latter is
+     clear.  */
   else
     {
       if (ll_bitsize != lr_bitsize || rl_bitsize != rr_bitsize
-	  || ll_unsignedp != lr_unsignedp || rl_unsignedp != rr_unsignedp
+	  || ((ll_unsignedp || ll_signbit < 0)
+	      != (lr_unsignedp || lr_signbit < 0))
+	  || ((rl_unsignedp || rl_signbit < 0)
+	      != (rr_unsignedp || rr_signbit < 0))
 	  || ll_reversep != lr_reversep
 	  /* Make sure the two fields on the right
 	     correspond to the left without being swapped.  */
@@ -9393,19 +9373,23 @@ or_var_with_comparison (tree type, enum tree_code code, tree var,
 			tree op2b, basic_block outer_cond_bb)
 {
   tree t;
-  gimple *stmt = SSA_NAME_DEF_STMT (var);
+  gassign *stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (var));
 
   /* We can only deal with variables whose definitions are assignments.  */
-  if (!is_gimple_assign (stmt))
+  if (!stmt)
     return NULL_TREE;
 
   /* If we have an inverted comparison, apply DeMorgan's law and rewrite
      !var OR (op2a code2 op2b) => !(var AND !(op2a code2 op2b))
      Then we only have to consider the simpler non-inverted cases.  */
   if (invert)
-    t = and_var_with_comparison_1 (type, truth_andor_compl (code), stmt,
-				   invert_tree_comparison (code2, false),
-				   op2a, op2b, outer_cond_bb);
+    {
+      code2 = invert_tree_comparison (code2, HONOR_NANS (op2a));
+      if (code2 == ERROR_MARK)
+	return NULL_TREE;
+      t = and_var_with_comparison_1 (type, truth_andor_compl (code), stmt,
+				     code2, op2a, op2b, outer_cond_bb);
+    }
   else
     t = or_var_with_comparison_1 (type, code, stmt, code2, op2a, op2b,
 				  outer_cond_bb);
@@ -9417,7 +9401,7 @@ or_var_with_comparison (tree type, enum tree_code code, tree var,
    Return NULL_EXPR if we can't simplify this to a single expression.  */
 
 static tree
-or_var_with_comparison_1 (tree type, enum tree_code code, gimple *stmt,
+or_var_with_comparison_1 (tree type, enum tree_code code, gassign *stmt,
 			  enum tree_code code2, tree op2a, tree op2b,
 			  basic_block outer_cond_bb)
 {
@@ -9464,7 +9448,6 @@ or_var_with_comparison_1 (tree type, enum tree_code code, gimple *stmt,
     {
       tree inner1 = gimple_assign_rhs1 (stmt);
       tree inner2 = gimple_assign_rhs2 (stmt);
-      gimple *s;
       tree t;
       tree partial = NULL_TREE;
       bool is_or = (innercode == BIT_IOR_EXPR);
@@ -9493,8 +9476,9 @@ or_var_with_comparison_1 (tree type, enum tree_code code, gimple *stmt,
 
       /* Next, redistribute/reassociate the OR across the inner tests.
 	 Compute the first partial result, (inner1 OR (op2a code op2b))  */
+      gassign *s;
       if (TREE_CODE (inner1) == SSA_NAME
-	  && is_gimple_assign (s = SSA_NAME_DEF_STMT (inner1))
+	  && (s = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (inner1)))
 	  && TREE_CODE_CLASS (gimple_assign_rhs_code (s)) == tcc_comparison
 	  && (t = maybe_fold_or_comparisons (type, code,
 					     gimple_assign_rhs_code (s),
@@ -9528,7 +9512,7 @@ or_var_with_comparison_1 (tree type, enum tree_code code, gimple *stmt,
 
       /* Compute the second partial result, (inner2 OR (op2a code op2b)) */
       if (TREE_CODE (inner2) == SSA_NAME
-	  && is_gimple_assign (s = SSA_NAME_DEF_STMT (inner2))
+	  && (s = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (inner2)))
 	  && TREE_CODE_CLASS (gimple_assign_rhs_code (s)) == tcc_comparison
 	  && (t = maybe_fold_or_comparisons (type, code,
 					     gimple_assign_rhs_code (s),
@@ -11027,26 +11011,39 @@ arith_code_with_undefined_signed_overflow (tree_code code)
    integer types involves undefined behavior on overflow and the
    operation can be expressed with unsigned arithmetic.
    Also returns true if STMT is a VCE that needs to be rewritten
-   if moved to be executed unconditionally.
+   if moved to be executed unconditionally, or a CLZ or CTZ call
+   with no defined result for a zero argument.  STMT may be a call
+   only in that last case, otherwise it must be an assignment.
    SHIFT_COUNT additionally asks for a shift or rotate whose count may be
    out of range; rewrite_to_defined_unconditional reduces such a count.  */
 
 bool
 gimple_needing_rewrite_undefined (gimple *stmt, bool shift_count)
 {
-  if (!is_gimple_assign (stmt))
+  if (gcall *call = dyn_cast <gcall *> (stmt))
+    switch (gimple_call_combined_fn (call))
+      {
+      CASE_CFN_CLZ:
+      CASE_CFN_CTZ:
+	return (gimple_call_num_args (call) == 1
+		&& INTEGRAL_TYPE_P (TREE_TYPE (gimple_call_arg (call, 0))));
+      default:
+	return false;
+      }
+  gassign *as = dyn_cast<gassign *> (stmt);
+  if (!as)
     return false;
-  tree lhs = gimple_assign_lhs (stmt);
+  tree lhs = gimple_assign_lhs (as);
   if (!lhs)
     return false;
   tree lhs_type = TREE_TYPE (lhs);
   if (!INTEGRAL_TYPE_P (lhs_type)
       && !POINTER_TYPE_P (lhs_type))
     return false;
-  tree rhs = gimple_assign_rhs1 (stmt);
+  tree rhs = gimple_assign_rhs1 (as);
   /* Boolean loads need special handling as they are treated as a full MODE load
      and don't mask off the bits for the precision.  */
-  if (gimple_assign_load_p (stmt)
+  if (gimple_assign_load_p (as)
       /* Booleans are the integral type which has this non-masking issue. */
       && TREE_CODE (lhs_type) == BOOLEAN_TYPE
       /* Only non mode precision booleans are need the masking.  */
@@ -11061,7 +11058,7 @@ gimple_needing_rewrite_undefined (gimple *stmt, bool shift_count)
   /* VCE from integral types to a integral types but with
      a smaller precision need to be changed into casts
      to be well defined. */
-  if (gimple_assign_rhs_code (stmt) == VIEW_CONVERT_EXPR
+  if (gimple_assign_rhs_code (as) == VIEW_CONVERT_EXPR
       && INTEGRAL_TYPE_P (TREE_TYPE (TREE_OPERAND (rhs, 0)))
       && is_gimple_val (TREE_OPERAND (rhs, 0))
       && TYPE_PRECISION (lhs_type)
@@ -11091,6 +11088,10 @@ gimple_needing_rewrite_undefined (gimple *stmt, bool shift_count)
    operation that can be transformed to unsigned arithmetic by converting
    its operand, carrying out the operation in the corresponding unsigned
    type and converting the result back to the original type.
+   STMT may also be a one-argument CLZ or CTZ call, which is replaced by
+   the two-argument internal function whose result for a zero argument is
+   the value defined by the target, or the precision of the argument if
+   the target defines none.
 
    If IN_PLACE is true, *GSI points to STMT, adjust the stmt in place and
    return NULL.
@@ -11108,6 +11109,48 @@ rewrite_to_defined_unconditional (gimple_stmt_iterator *gsi, gimple *stmt,
       print_gimple_stmt (dump_file, stmt, 0, TDF_SLIM);
     }
   gimple_seq stmts = NULL;
+
+  /* Give a CLZ or CTZ call a defined result for a zero argument.  */
+  if (gcall *call = dyn_cast <gcall *> (stmt))
+    {
+      gcc_checking_assert (gimple_call_num_args (call) == 1);
+      tree arg = gimple_call_arg (call, 0);
+      gcc_checking_assert (INTEGRAL_TYPE_P (TREE_TYPE (arg)));
+      scalar_int_mode mode;
+      int val = 0, defined = 0;
+      internal_fn ifn;
+      switch (gimple_call_combined_fn (call))
+	{
+	CASE_CFN_CLZ:
+	  ifn = IFN_CLZ;
+	  break;
+	CASE_CFN_CTZ:
+	  ifn = IFN_CTZ;
+	  break;
+	default:
+	  gcc_unreachable ();
+	}
+      /* Large _BitInt types have no scalar integer mode and no target
+	 defined value.  */
+      if (is_a <scalar_int_mode> (TYPE_MODE (TREE_TYPE (arg)), &mode))
+	defined = (ifn == IFN_CLZ
+		   ? CLZ_DEFINED_VALUE_AT_ZERO (mode, val)
+		   : CTZ_DEFINED_VALUE_AT_ZERO (mode, val));
+      if (defined != 2)
+	val = TYPE_PRECISION (TREE_TYPE (arg));
+      tree zero_val = build_int_cst (integer_type_node, val);
+      gcall *new_call = gimple_build_call_internal (ifn, 2, arg, zero_val);
+      gimple_call_set_lhs (new_call, gimple_call_lhs (call));
+      gimple_set_location (new_call, gimple_location (call));
+      if (in_place)
+	{
+	  gsi_replace (gsi, new_call, true);
+	  return NULL;
+	}
+      gimple_seq_add_stmt (&stmts, new_call);
+      return stmts;
+    }
+
   tree lhs = gimple_assign_lhs (stmt);
 
   /* Boolean loads need to be rewritten to be a load from the same mode
@@ -11645,7 +11688,13 @@ gimple_build_vector_from_val (gimple_stmt_iterator *gsi,
    BUILDER must not have a stepped encoding on entry.  This is because
    the function is not geared up to handle the arithmetic that would
    be needed in the variable case, and any code building a vector that
-   is known to be constant should use BUILDER->build () directly.  */
+   is known to be constant should use BUILDER->build () directly.
+
+   If at least one element is non-constant and the type associated with BUILDER
+   is a variable-length vector type then the encoding used by BUILDER must have
+   two elements per pattern; the second (repeating) element of each pattern
+   must be constant zero, as must the first if it falls outside the minimum
+   vector length.  */
 
 tree
 gimple_build_vector (gimple_stmt_iterator *gsi,
@@ -11659,7 +11708,30 @@ gimple_build_vector (gimple_stmt_iterator *gsi,
       {
 	gimple_seq seq = NULL;
 	tree type = builder->type ();
-	unsigned int nelts = TYPE_VECTOR_SUBPARTS (type).to_constant ();
+	unsigned int min_nelts
+	  = constant_lower_bound (TYPE_VECTOR_SUBPARTS (type));
+
+	/* All vector builders produce an infinitely repeating sequence; we only
+	   care about truncation of that sequence if the vector type has a
+	   variable length.  */
+	unsigned HOST_WIDE_INT nelts;
+	if (!TYPE_VECTOR_SUBPARTS (type).is_constant (&nelts))
+	  {
+	    /* Initial elements outside the minimum vector length must be
+	       constant zero because that is the only implicit value that a
+	       CONSTRUCTOR node can have.  */
+	    for (i = min_nelts; i < builder->npatterns (); ++i)
+	      gcc_assert (zerop ((*builder)[i]));
+
+	    /* The builder must also produce an infinitely repeating tail of
+	       constant zeros.  */
+	    gcc_assert (builder->nelts_per_pattern () == 2);
+	    for (i = builder->npatterns (); i < encoded_nelts; ++i)
+	      gcc_assert (zerop ((*builder)[i]));
+
+	    nelts = min_nelts;
+	  }
+
 	vec<constructor_elt, va_gc> *v;
 	vec_alloc (v, nelts);
 	for (i = 0; i < nelts; ++i)

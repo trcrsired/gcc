@@ -56,7 +56,7 @@
 
 (define_insn_reservation "mips_p8700_fpu_fabs" 2
   (and (eq_attr "tune" "mips_p8700")
-       (eq_attr "type" "fcmp,fmove"))
+       (eq_attr "type" "fcmp,fmove,fminmax"))
   "mips_p8700_fpu_short, mips_p8700_fpu_apu")
 
 (define_insn_reservation "mips_p8700_fpu_fload" 8
@@ -163,5 +163,6 @@
    vgather,vcompress,vmov,vector,vandn,vbrev,vbrev8,vrev8,vclz,vctz,vcpop,vrol,vror,vwsll,
    vclmul,vclmulh,vghsh,vgmul,vaesef,vaesem,vaesdf,vaesdm,vaeskf1,vaeskf2,vaesz,
    vsha2ms,vsha2ch,vsha2cl,vsm4k,vsm4r,vsm3me,vsm3c,vfncvtbf16,vfwcvtbf16,vfwmaccbf16,
-   sf_vc,sf_vc_se,ghost,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo"))
+   sf_vc,sf_vc_se,ghost,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo,
+   vidota,vfdota,vibdota,vfbdota"))
   "mips_p8700_dummies")

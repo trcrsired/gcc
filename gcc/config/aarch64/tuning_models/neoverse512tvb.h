@@ -49,9 +49,11 @@ static const sve_vec_cost neoverse512tvb_sve_vector_cost =
     8, /* reduc_f32_cost  */
     /* Likewise for 1 scalar FADD (2 cycles) vs. 4: 2 + 2.  */
     4, /* reduc_f64_cost  */
+    0, /* reduc_dotprod_cost  */
     2, /* store_elt_extra_cost  */
     /* This value is just inherited from the Cortex-A57 table.  */
     8, /* vec_to_scalar_cost  */
+    4, /* vec_deconstruct_lane_cost  */
     /* This depends very much on what the scalar value is and
        where it comes from.  E.g. some constants take two dependent
        instructions or a load, while others might be moved from a GPR.
@@ -100,7 +102,9 @@ static const aarch64_sve_vec_issue_info neoverse512tvb_sve_issue_info =
   },
   2, /* pred_ops_per_cycle  */
   2, /* while_pred_ops  */
+  1, /* int_cmp_ops  */
   2, /* int_cmp_pred_ops  */
+  1, /* fp_cmp_ops  */
   1, /* fp_cmp_pred_ops  */
   1, /* gather_scatter_pair_general_ops  */
   1 /* gather_scatter_pair_pred_ops  */

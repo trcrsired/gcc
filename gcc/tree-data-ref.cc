@@ -868,13 +868,11 @@ split_constant_offset_1 (tree type, tree op0, enum tree_code code, tree op1,
 
     case SSA_NAME:
       {
-	gimple *def_stmt = SSA_NAME_DEF_STMT (op0);
-	enum tree_code subcode;
-
-	if (gimple_code (def_stmt) != GIMPLE_ASSIGN)
+	auto *def_stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (op0));
+	if (!def_stmt)
 	  return false;
 
-	subcode = gimple_assign_rhs_code (def_stmt);
+	tree_code subcode = gimple_assign_rhs_code (def_stmt);
 
 	/* We are using a cache to avoid un-CSEing large amounts of code.  */
 	bool use_cache = false;
@@ -1540,7 +1538,7 @@ free_data_ref (data_reference_p dr)
 struct data_reference *
 create_data_ref (edge nest, loop_p loop, tree memref, gimple *stmt,
 		 bool is_read, bool is_conditional_in_stmt,
-		 bool record_nowrap_assumptions)
+		 bool record_nowrap_bound)
 {
   struct data_reference *dr;
 
@@ -1557,12 +1555,19 @@ create_data_ref (edge nest, loop_p loop, tree memref, gimple *stmt,
   DR_IS_READ (dr) = is_read;
   DR_IS_CONDITIONAL_IN_STMT (dr) = is_conditional_in_stmt;
 
-  tree nowrap_bound = NULL_TREE;
   dr_analyze_innermost (&DR_INNERMOST (dr), memref,
-			nest != NULL ? loop : NULL, stmt,
-			record_nowrap_assumptions ? &nowrap_bound : nullptr);
+			nest != NULL ? loop : NULL, stmt, nullptr);
+
+  tree nowrap_bound = NULL_TREE;
+  bool need_nowrap_bound = false;
+  if (!DR_STEP (dr) && record_nowrap_bound)
+    {
+      dr_analyze_innermost (&DR_INNERMOST (dr), memref,
+			    nest != NULL ? loop : NULL, stmt, &nowrap_bound);
+      need_nowrap_bound = DR_STEP (dr) != NULL;
+    }
   dr_analyze_indices (&dr->indices, DR_REF (dr), nest, loop,
-		      record_nowrap_assumptions ? &nowrap_bound : nullptr);
+		      need_nowrap_bound ? &nowrap_bound : nullptr);
   dr_analyze_alias (dr);
 
   if (nowrap_bound)
@@ -3137,7 +3142,8 @@ dr_may_alias_p (const struct data_reference *a, const struct data_reference *b,
 	  || TREE_CODE (TREE_OPERAND (addr_a, 0)) == SSA_NAME))
     {
       /* For true dependences we can apply TBAA.  */
-      if (flag_strict_aliasing
+      if (!loop_nest
+	  && flag_strict_aliasing
 	  && DR_IS_WRITE (a) && DR_IS_READ (b)
 	  && !alias_sets_conflict_p (get_alias_set (DR_REF (a)),
 				     get_alias_set (DR_REF (b))))
@@ -3154,7 +3160,8 @@ dr_may_alias_p (const struct data_reference *a, const struct data_reference *b,
 	       || TREE_CODE (TREE_OPERAND (addr_b, 0)) == SSA_NAME))
     {
       /* For true dependences we can apply TBAA.  */
-      if (flag_strict_aliasing
+      if (!loop_nest
+	  && flag_strict_aliasing
 	  && DR_IS_WRITE (a) && DR_IS_READ (b)
 	  && !alias_sets_conflict_p (get_alias_set (DR_REF (a)),
 				     get_alias_set (DR_REF (b))))
@@ -3173,12 +3180,6 @@ dr_may_alias_p (const struct data_reference *a, const struct data_reference *b,
 	   && ((handled_component_p (addr_a) && contains_ssa_ref_p (addr_a))
 	       || (handled_component_p (addr_b) && contains_ssa_ref_p (addr_b))))
     {
-      /* For true dependences we can apply TBAA.  */
-      if (flag_strict_aliasing
-	  && DR_IS_WRITE (a) && DR_IS_READ (b)
-	  && !alias_sets_conflict_p (get_alias_set (DR_REF (a)),
-				     get_alias_set (DR_REF (b))))
-	return false;
       if (TREE_CODE (addr_a) == MEM_REF)
 	return ptr_derefs_may_alias_p (TREE_OPERAND (addr_a, 0),
 				       build_fold_addr_expr (addr_b));
@@ -3192,11 +3193,9 @@ dr_may_alias_p (const struct data_reference *a, const struct data_reference *b,
 
   /* Otherwise DR_BASE_OBJECT is an access that covers the whole object
      that is being subsetted in the loop nest.  */
-  if (DR_IS_WRITE (a) && DR_IS_WRITE (b))
-    return refs_output_dependent_p (addr_a, addr_b);
-  else if (DR_IS_READ (a) && DR_IS_WRITE (b))
-    return refs_anti_dependent_p (addr_a, addr_b);
-  return refs_may_alias_p (addr_a, addr_b);
+  return refs_may_alias_p (addr_a, addr_b,
+			   /* For true dependences we can apply TBAA.  */
+			   !loop_nest && DR_IS_WRITE (a) && DR_IS_READ (b));
 }
 
 /* REF_A and REF_B both satisfy access_fn_component_p.  Return true
@@ -4273,6 +4272,18 @@ compute_overlap_steps_for_affine_1_2 (tree chrec_a, tree chrec_b,
   step_x = int_cst_value (CHREC_RIGHT (CHREC_LEFT (chrec_a)));
   step_y = int_cst_value (CHREC_RIGHT (chrec_a));
   step_z = int_cst_value (CHREC_RIGHT (chrec_b));
+  bool overflow_p;
+  HOST_WIDE_INT step_xy = add_hwi (step_x, step_y, &overflow_p);
+  if (overflow_p || step_xy == HOST_WIDE_INT_MIN)
+    {
+      if (dump_file && (dump_flags & TDF_DETAILS))
+	fprintf (dump_file, "overlap steps test failed: out of bound "
+		 "combined step.\n");
+      *overlaps_a = conflict_fn_not_known ();
+      *overlaps_b = conflict_fn_not_known ();
+      *last_conflicts = chrec_dont_know;
+      return;
+    }
 
   niter_x = max_stmt_executions_int (get_chrec_loop (CHREC_LEFT (chrec_a)));
   niter_y = max_stmt_executions_int (get_chrec_loop (chrec_a));
@@ -4301,7 +4312,7 @@ compute_overlap_steps_for_affine_1_2 (tree chrec_a, tree chrec_b,
 					   &last_conflicts_yz, 2);
   niter = MIN (niter_x, niter_z);
   niter = MIN (niter_y, niter);
-  compute_overlap_steps_for_affine_univar (niter, step_x + step_y, step_z,
+  compute_overlap_steps_for_affine_univar (niter, step_xy, step_z,
 					   &overlaps_a_xyz,
 					   &overlaps_b_xyz,
 					   &last_conflicts_xyz, 3);
@@ -4976,7 +4987,10 @@ gcd_of_steps_may_divide_p (const_tree chrec, const_tree cst)
       step = CHREC_RIGHT (chrec);
       if (!tree_fits_shwi_p (step))
 	return true;
-      cd = gcd (cd, tree_to_shwi (step));
+      HOST_WIDE_INT step_hwi = tree_to_shwi (step);
+      if (step_hwi == HOST_WIDE_INT_MIN)
+	return true;
+      cd = gcd (cd, step_hwi);
       chrec = CHREC_LEFT (chrec);
     }
 
@@ -5349,11 +5363,15 @@ add_multivariate_self_dist (struct data_dependence_relation *ddr, tree c_2)
   HOST_WIDE_INT v1, v2, cd;
 
   /* Polynomials with more than 2 variables are not handled yet.  When
-     the evolution steps are parameters, it is not possible to
-     represent the dependence using classical distance vectors.  */
+     the evolution steps are parameters or do not fit a HOST_WIDE_INT,
+     it is not possible to represent the dependence using classical
+     distance vectors.  */
   if (TREE_CODE (c_0) != INTEGER_CST
-      || TREE_CODE (CHREC_RIGHT (c_1)) != INTEGER_CST
-      || TREE_CODE (CHREC_RIGHT (c_2)) != INTEGER_CST)
+      || !cst_and_fits_in_hwi (CHREC_RIGHT (c_1))
+      || !cst_and_fits_in_hwi (CHREC_RIGHT (c_2))
+      /* We want to be able to negate without overflow.  */
+      || int_cst_value (CHREC_RIGHT (c_1)) == HOST_WIDE_INT_MIN
+      || int_cst_value (CHREC_RIGHT (c_2)) == HOST_WIDE_INT_MIN)
     {
       DDR_AFFINE_P (ddr) = false;
       DDR_ARE_DEPENDENT (ddr) = chrec_dont_know;
@@ -5652,7 +5670,7 @@ build_classic_dist_vector (struct data_dependence_relation *ddr,
    cases that dist is unable to represent.  */
 
 static inline enum data_dependence_direction
-dir_from_dist (int dist)
+dir_from_dist (lambda_int dist)
 {
   if (dist > 0)
     return dir_positive;

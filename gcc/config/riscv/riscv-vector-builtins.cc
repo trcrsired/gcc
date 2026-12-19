@@ -284,6 +284,13 @@ static const rvv_type_info f_ops[] = {
 #include "riscv-vector-builtins-types.def"
   {NUM_VECTOR_TYPES, 0}};
 
+/* A list of all float for arithmetic will be registered for intrinsic
+   functions.  */
+static const rvv_type_info f_arith_ops[] = {
+#define DEF_RVV_F_ARITH_OPS(TYPE, REQUIRE) {VECTOR_TYPE_##TYPE, REQUIRE},
+#include "riscv-vector-builtins-types.def"
+  {NUM_VECTOR_TYPES, 0}};
+
 /* A list of Double-Widening signed integer will be registered for intrinsic
  * functions.  */
 static const rvv_type_info wexti_ops[] = {
@@ -597,18 +604,141 @@ static const rvv_type_info f16_ops[] = {
 #include "riscv-vector-builtins-types.def"
   {NUM_VECTOR_TYPES, 0}};
 
-/* A list of all vuint8m_t and vuint16m_t will be registered for intrinsic
- * functions.  */
-static const rvv_type_info qu_hu_ops[] = {
-#define DEF_RVV_QU_HU_OPS(TYPE, REQUIRE) {VECTOR_TYPE_##TYPE, REQUIRE},
-#include "riscv-vector-builtins-types.def"
-  {NUM_VECTOR_TYPES, 0}};
-
 /* A list of all vuint16m_t and vuint32m_t will be registered for intrinsic
  * functions.  */
 static const rvv_type_info hu_su_ops[] = {
 #define DEF_RVV_HU_SU_OPS(TYPE, REQUIRE) {VECTOR_TYPE_##TYPE, REQUIRE},
 #include "riscv-vector-builtins-types.def"
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvqwdota8i_i_ops[] = {
+  {VECTOR_TYPE_vint8mf8_t, RVV_REQUIRE_ELEN_64},
+  {VECTOR_TYPE_vint8mf4_t, 0},
+  {VECTOR_TYPE_vint8mf2_t, 0},
+  {VECTOR_TYPE_vint8m1_t, 0},
+  {VECTOR_TYPE_vint8m2_t, 0},
+  {VECTOR_TYPE_vint8m4_t, 0},
+  {VECTOR_TYPE_vint8m8_t, 0},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvqwdota8i_u_ops[] = {
+  {VECTOR_TYPE_vuint8mf8_t, RVV_REQUIRE_ELEN_64},
+  {VECTOR_TYPE_vuint8mf4_t, 0},
+  {VECTOR_TYPE_vuint8mf2_t, 0},
+  {VECTOR_TYPE_vuint8m1_t, 0},
+  {VECTOR_TYPE_vuint8m2_t, 0},
+  {VECTOR_TYPE_vuint8m4_t, 0},
+  {VECTOR_TYPE_vuint8m8_t, 0},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvqwdota16i_i_ops[] = {
+  {VECTOR_TYPE_vint16mf4_t, RVV_REQUIRE_ELEN_64},
+  {VECTOR_TYPE_vint16mf2_t, 0},
+  {VECTOR_TYPE_vint16m1_t, 0},
+  {VECTOR_TYPE_vint16m2_t, 0},
+  {VECTOR_TYPE_vint16m4_t, 0},
+  {VECTOR_TYPE_vint16m8_t, 0},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvqwdota16i_u_ops[] = {
+  {VECTOR_TYPE_vuint16mf4_t, RVV_REQUIRE_ELEN_64},
+  {VECTOR_TYPE_vuint16mf2_t, 0},
+  {VECTOR_TYPE_vuint16m1_t, 0},
+  {VECTOR_TYPE_vuint16m2_t, 0},
+  {VECTOR_TYPE_vuint16m4_t, 0},
+  {VECTOR_TYPE_vuint16m8_t, 0},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvfwdota16bf_ops[] = {
+  {VECTOR_TYPE_vbfloat16mf4_t,
+   RVV_REQUIRE_ELEN_BF_16 | RVV_REQUIRE_ELEN_64},
+  {VECTOR_TYPE_vbfloat16mf2_t, RVV_REQUIRE_ELEN_BF_16},
+  {VECTOR_TYPE_vbfloat16m1_t, RVV_REQUIRE_ELEN_BF_16},
+  {VECTOR_TYPE_vbfloat16m2_t, RVV_REQUIRE_ELEN_BF_16},
+  {VECTOR_TYPE_vbfloat16m4_t, RVV_REQUIRE_ELEN_BF_16},
+  {VECTOR_TYPE_vbfloat16m8_t, RVV_REQUIRE_ELEN_BF_16},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvfqwdota8f_e4m3_ops[] = {
+  {VECTOR_TYPE_vfloat8e4m3mf8_t, RVV_REQUIRE_ELEN_64},
+  {VECTOR_TYPE_vfloat8e4m3mf4_t, 0},
+  {VECTOR_TYPE_vfloat8e4m3mf2_t, 0},
+  {VECTOR_TYPE_vfloat8e4m3m1_t, 0},
+  {VECTOR_TYPE_vfloat8e4m3m2_t, 0},
+  {VECTOR_TYPE_vfloat8e4m3m4_t, 0},
+  {VECTOR_TYPE_vfloat8e4m3m8_t, 0},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvfqwdota8f_e5m2_ops[] = {
+  {VECTOR_TYPE_vfloat8e5m2mf8_t, RVV_REQUIRE_ELEN_64},
+  {VECTOR_TYPE_vfloat8e5m2mf4_t, 0},
+  {VECTOR_TYPE_vfloat8e5m2mf2_t, 0},
+  {VECTOR_TYPE_vfloat8e5m2m1_t, 0},
+  {VECTOR_TYPE_vfloat8e5m2m2_t, 0},
+  {VECTOR_TYPE_vfloat8e5m2m4_t, 0},
+  {VECTOR_TYPE_vfloat8e5m2m8_t, 0},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvqwbdota8i_i_ops[] = {
+  {VECTOR_TYPE_vint32m1_t, RVV_REQUIRE_MIN_VLEN_256},
+  {VECTOR_TYPE_vint32m2_t, RVV_REQUIRE_MIN_VLEN_128},
+  {VECTOR_TYPE_vint32m4_t, RVV_REQUIRE_MIN_VLEN_64},
+  {VECTOR_TYPE_vint32m8_t, 0},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvqwbdota8i_u_ops[] = {
+  {VECTOR_TYPE_vuint32m1_t, RVV_REQUIRE_MIN_VLEN_256},
+  {VECTOR_TYPE_vuint32m2_t, RVV_REQUIRE_MIN_VLEN_128},
+  {VECTOR_TYPE_vuint32m4_t, RVV_REQUIRE_MIN_VLEN_64},
+  {VECTOR_TYPE_vuint32m8_t, 0},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvqwbdota16i_i_ops[] = {
+  {VECTOR_TYPE_vint64m1_t, RVV_REQUIRE_ELEN_64 | RVV_REQUIRE_MIN_VLEN_512},
+  {VECTOR_TYPE_vint64m2_t, RVV_REQUIRE_ELEN_64 | RVV_REQUIRE_MIN_VLEN_256},
+  {VECTOR_TYPE_vint64m4_t, RVV_REQUIRE_ELEN_64 | RVV_REQUIRE_MIN_VLEN_128},
+  {VECTOR_TYPE_vint64m8_t, RVV_REQUIRE_ELEN_64 | RVV_REQUIRE_MIN_VLEN_64},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvqwbdota16i_u_ops[] = {
+  {VECTOR_TYPE_vuint64m1_t, RVV_REQUIRE_ELEN_64 | RVV_REQUIRE_MIN_VLEN_512},
+  {VECTOR_TYPE_vuint64m2_t, RVV_REQUIRE_ELEN_64 | RVV_REQUIRE_MIN_VLEN_256},
+  {VECTOR_TYPE_vuint64m4_t, RVV_REQUIRE_ELEN_64 | RVV_REQUIRE_MIN_VLEN_128},
+  {VECTOR_TYPE_vuint64m8_t, RVV_REQUIRE_ELEN_64 | RVV_REQUIRE_MIN_VLEN_64},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvfwbdota16bf_ops[] = {
+  {VECTOR_TYPE_vfloat32m1_t,
+   RVV_REQUIRE_ELEN_BF_16 | RVV_REQUIRE_ELEN_FP_32
+     | RVV_REQUIRE_MIN_VLEN_256},
+  {VECTOR_TYPE_vfloat32m2_t,
+   RVV_REQUIRE_ELEN_BF_16 | RVV_REQUIRE_ELEN_FP_32
+     | RVV_REQUIRE_MIN_VLEN_128},
+  {VECTOR_TYPE_vfloat32m4_t,
+   RVV_REQUIRE_ELEN_BF_16 | RVV_REQUIRE_ELEN_FP_32
+     | RVV_REQUIRE_MIN_VLEN_64},
+  {VECTOR_TYPE_vfloat32m8_t,
+   RVV_REQUIRE_ELEN_BF_16 | RVV_REQUIRE_ELEN_FP_32},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvfqwbdota8f_ops[] = {
+  {VECTOR_TYPE_vfloat32m1_t,
+   RVV_REQUIRE_ELEN_FP_32 | RVV_REQUIRE_MIN_VLEN_256},
+  {VECTOR_TYPE_vfloat32m2_t,
+   RVV_REQUIRE_ELEN_FP_32 | RVV_REQUIRE_MIN_VLEN_128},
+  {VECTOR_TYPE_vfloat32m4_t,
+   RVV_REQUIRE_ELEN_FP_32 | RVV_REQUIRE_MIN_VLEN_64},
+  {VECTOR_TYPE_vfloat32m8_t, RVV_REQUIRE_ELEN_FP_32},
+  {NUM_VECTOR_TYPES, 0}};
+
+static const rvv_type_info zvfbdota32f_ops[] = {
+  {VECTOR_TYPE_vfloat32m1_t,
+   RVV_REQUIRE_ELEN_FP_32 | RVV_REQUIRE_MIN_VLEN_256},
+  {VECTOR_TYPE_vfloat32m2_t,
+   RVV_REQUIRE_ELEN_FP_32 | RVV_REQUIRE_MIN_VLEN_128},
+  {VECTOR_TYPE_vfloat32m4_t,
+   RVV_REQUIRE_ELEN_FP_32 | RVV_REQUIRE_MIN_VLEN_64},
+  {VECTOR_TYPE_vfloat32m8_t, RVV_REQUIRE_ELEN_FP_32},
   {NUM_VECTOR_TYPES, 0}};
 
 static constexpr const rvv_arg_type_info rvv_arg_type_info_end
@@ -710,11 +840,134 @@ static constexpr const rvv_arg_type_info vv_args[]
   = {rvv_arg_type_info (RVV_BASE_vector), rvv_arg_type_info (RVV_BASE_vector),
      rvv_arg_type_info_end};
 
+static constexpr const rvv_arg_type_info zvdota_ss_args[]
+  = {rvv_arg_type_info (RVV_BASE_zvdota_acc),
+     rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_signed_vector), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvdota_su_args[]
+  = {rvv_arg_type_info (RVV_BASE_zvdota_acc),
+     rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_unsigned_vector), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvdota_us_args[]
+  = {rvv_arg_type_info (RVV_BASE_zvdota_acc),
+     rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_signed_vector), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvdota_uu_args[]
+  = {rvv_arg_type_info (RVV_BASE_zvdota_uacc),
+     rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_unsigned_vector), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvdota_f_args[]
+  = {rvv_arg_type_info (RVV_BASE_zvdota_f32_acc),
+     rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_vector), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvdota_fp8_e4m3_args[]
+  = {rvv_arg_type_info (RVV_BASE_zvdota_f32_acc),
+     rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_fp8e4m3_vector), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvdota_fp8_e5m2_args[]
+  = {rvv_arg_type_info (RVV_BASE_zvdota_f32_acc),
+     rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_fp8e5m2_vector), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_i8_ss_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_i8_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_i8_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_i8_su_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_i8_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_u8_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_i8_us_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_u8_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_i8_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_i8_uu_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_u8_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_u8_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_i16_ss_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_i16_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_i16_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_i16_su_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_i16_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_u16_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_i16_us_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_u16_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_i16_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_i16_uu_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_u16_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_u16_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_bf16_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_bf16_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_bf16_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_fp8_e4m3_e4m3_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f8e4m3_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f8e4m3_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_fp8_e4m3_e5m2_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f8e4m3_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f8e5m2_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_fp8_e5m2_e4m3_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f8e5m2_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f8e4m3_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_fp8_e5m2_e5m2_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f8e5m2_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f8e5m2_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info zvbdota_f32_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f32_group),
+     rvv_arg_type_info (RVV_BASE_zvbdota_f32_src),
+     rvv_arg_type_info (RVV_BASE_size), rvv_arg_type_info_end};
+
 /* A list of args for vector_type func (vector_type, vector_type, vector_type)
  * function.  */
 static constexpr const rvv_arg_type_info vvv_args[]
   = {rvv_arg_type_info (RVV_BASE_vector), rvv_arg_type_info (RVV_BASE_vector),
      rvv_arg_type_info (RVV_BASE_vector), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info vvx_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector), rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_scalar), rvv_arg_type_info_end};
 
 /* A list of args for vector_type func (vector_type, vector_type, vector_type)
  * function.  */
@@ -1293,6 +1546,34 @@ static constexpr const rvv_arg_type_info ss_args[]
   = {rvv_arg_type_info (RVV_BASE_signed_vector),
      rvv_arg_type_info (RVV_BASE_signed_vector), rvv_arg_type_info_end};
 
+/* A list of args for vector_type func (signed vector_type, signed
+   scalar_type) function.  */
+static constexpr const rvv_arg_type_info sx_args[]
+  = {rvv_arg_type_info (RVV_BASE_signed_vector),
+     rvv_arg_type_info (RVV_BASE_signed_scalar), rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info vss_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_signed_vector),
+     rvv_arg_type_info (RVV_BASE_signed_vector),
+     rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info vsx_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_signed_vector),
+     rvv_arg_type_info (RVV_BASE_signed_scalar),
+     rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info wss_args[]
+  = {rvv_arg_type_info (RVV_BASE_double_trunc_signed_vector),
+     rvv_arg_type_info (RVV_BASE_double_trunc_signed_vector),
+     rvv_arg_type_info_end};
+
+static constexpr const rvv_arg_type_info wsx_args[]
+  = {rvv_arg_type_info (RVV_BASE_double_trunc_signed_vector),
+     rvv_arg_type_info (RVV_BASE_double_trunc_signed_scalar),
+     rvv_arg_type_info_end};
+
 /* A list of args for vector_type func (vector_type, signed double demote type,
    signed double demote type) function.  */
 static constexpr const rvv_arg_type_info wwss_args[]
@@ -1300,6 +1581,21 @@ static constexpr const rvv_arg_type_info wwss_args[]
      rvv_arg_type_info (RVV_BASE_double_trunc_signed_vector),
      rvv_arg_type_info (RVV_BASE_double_trunc_signed_vector),
      rvv_arg_type_info_end};
+
+/* A list of args for vector_type func (vector_type, signed double demote
+   vector_type, signed double demote scalar_type) function.  */
+static constexpr const rvv_arg_type_info wwsx_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_double_trunc_signed_vector),
+     rvv_arg_type_info (RVV_BASE_double_trunc_signed_scalar),
+     rvv_arg_type_info_end};
+
+/* A list of args for vector_type func (vector_type, double demote
+   vector_type, double demote scalar_type) function.  */
+static constexpr const rvv_arg_type_info wwvx_args[]
+  = {rvv_arg_type_info (RVV_BASE_vector),
+     rvv_arg_type_info (RVV_BASE_double_trunc_vector),
+     rvv_arg_type_info (RVV_BASE_double_trunc_scalar), rvv_arg_type_info_end};
 
 /* A list of none preds that will be registered for intrinsic functions.  */
 static constexpr const predication_type_index none_preds[]
@@ -1560,15 +1856,177 @@ static constexpr const rvv_op_info iu_vvxv_ops
 /* A static operand information for vector_type func (vector_type, vector_type,
  * vector_type) function registration. */
 static constexpr const rvv_op_info f_vvvv_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_vv,			  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      vvv_args /* Args */};
 
+static constexpr const rvv_op_info zvqwdota8i_ss_vv_ops
+  = {zvqwdota8i_i_ops,			      /* Types.  */
+     OP_TYPE_vv,			      /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_acc), /* Return type.  */
+     zvdota_ss_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwdota8i_su_vv_ops
+  = {zvqwdota8i_i_ops,			      /* Types.  */
+     OP_TYPE_vv,			      /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_acc), /* Return type.  */
+     zvdota_su_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwdota8i_us_vv_ops
+  = {zvqwdota8i_u_ops,			      /* Types.  */
+     OP_TYPE_vv,			      /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_acc), /* Return type.  */
+     zvdota_us_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwdota8i_uu_vv_ops
+  = {zvqwdota8i_u_ops,			       /* Types.  */
+     OP_TYPE_vv,			       /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_uacc), /* Return type.  */
+     zvdota_uu_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwdota16i_ss_vv_ops
+  = {zvqwdota16i_i_ops,		      /* Types.  */
+     OP_TYPE_vv,			      /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_acc), /* Return type.  */
+     zvdota_ss_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwdota16i_su_vv_ops
+  = {zvqwdota16i_i_ops,		      /* Types.  */
+     OP_TYPE_vv,			      /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_acc), /* Return type.  */
+     zvdota_su_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwdota16i_us_vv_ops
+  = {zvqwdota16i_u_ops,		      /* Types.  */
+     OP_TYPE_vv,			      /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_acc), /* Return type.  */
+     zvdota_us_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwdota16i_uu_vv_ops
+  = {zvqwdota16i_u_ops,		       /* Types.  */
+     OP_TYPE_vv,			       /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_uacc), /* Return type.  */
+     zvdota_uu_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfwdota16bf_vv_ops
+  = {zvfwdota16bf_ops,			       /* Types.  */
+     OP_TYPE_vv,			       /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_f32_acc), /* Return type.  */
+     zvdota_f_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfqwdota8f_e4m3_e4m3_vv_ops
+  = {zvfqwdota8f_e4m3_ops,		       /* Types.  */
+     OP_TYPE_vv,			       /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_f32_acc), /* Return type.  */
+     zvdota_fp8_e4m3_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfqwdota8f_e4m3_e5m2_vv_ops
+  = {zvfqwdota8f_e4m3_ops,		       /* Types.  */
+     OP_TYPE_vv,			       /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_f32_acc), /* Return type.  */
+     zvdota_fp8_e5m2_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfqwdota8f_e5m2_e4m3_vv_ops
+  = {zvfqwdota8f_e5m2_ops,		       /* Types.  */
+     OP_TYPE_vv,			       /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_f32_acc), /* Return type.  */
+     zvdota_fp8_e4m3_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfqwdota8f_e5m2_e5m2_vv_ops
+  = {zvfqwdota8f_e5m2_ops,		       /* Types.  */
+     OP_TYPE_vv,			       /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_zvdota_f32_acc), /* Return type.  */
+     zvdota_fp8_e5m2_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwbdota8i_ss_vv_ops
+  = {zvqwbdota8i_i_ops,			  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_i8_ss_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwbdota8i_su_vv_ops
+  = {zvqwbdota8i_i_ops,			  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_i8_su_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwbdota8i_us_vv_ops
+  = {zvqwbdota8i_i_ops,			  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_i8_us_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwbdota8i_uu_vv_ops
+  = {zvqwbdota8i_u_ops,			  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_i8_uu_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwbdota16i_ss_vv_ops
+  = {zvqwbdota16i_i_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_i16_ss_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwbdota16i_su_vv_ops
+  = {zvqwbdota16i_i_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_i16_su_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwbdota16i_us_vv_ops
+  = {zvqwbdota16i_i_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_i16_us_args /* Args.  */};
+
+static constexpr const rvv_op_info zvqwbdota16i_uu_vv_ops
+  = {zvqwbdota16i_u_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_i16_uu_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfwbdota16bf_vv_ops
+  = {zvfwbdota16bf_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_bf16_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfqwbdota8f_e4m3_e4m3_vv_ops
+  = {zvfqwbdota8f_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_fp8_e4m3_e4m3_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfqwbdota8f_e4m3_e5m2_vv_ops
+  = {zvfqwbdota8f_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_fp8_e4m3_e5m2_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfqwbdota8f_e5m2_e4m3_vv_ops
+  = {zvfqwbdota8f_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_fp8_e5m2_e4m3_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfqwbdota8f_e5m2_e5m2_vv_ops
+  = {zvfqwbdota8f_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_fp8_e5m2_e5m2_args /* Args.  */};
+
+static constexpr const rvv_op_info zvfbdota32f_vv_ops
+  = {zvfbdota32f_ops,		  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     zvbdota_f32_args /* Args.  */};
+
 /* A static operand information for vector_type func (vector_type, scalar_type,
  * vector_type) function registration. */
 static constexpr const rvv_op_info f_vvfv_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_vf,			  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      vxv_args /* Args */};
@@ -1608,7 +2066,7 @@ static constexpr const rvv_op_info iu_vvxm_ops
 /* A static operand information for vector_type func (vector_type, scalar_type,
  * mask_type) function registration. */
 static constexpr const rvv_op_info f_vvfm_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_vfm,			  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      vxm_args /* Args */};
@@ -1656,7 +2114,7 @@ static constexpr const rvv_op_info u_mvv_ops
 /* A static operand information for mask_type func (vector_type, vector_type)
  * function registration. */
 static constexpr const rvv_op_info f_mvv_ops
-  = {f_ops,				/* Types */
+  = {f_arith_ops,                       /* Types */
      OP_TYPE_vv,			/* Suffix */
      rvv_arg_type_info (RVV_BASE_mask), /* Return type */
      vv_args /* Args */};
@@ -1688,7 +2146,7 @@ static constexpr const rvv_op_info u_mvx_ops
 /* A static operand information for mask_type func (vector_type, scalar_type)
  * function registration. */
 static constexpr const rvv_op_info f_mvf_ops
-  = {f_ops,				/* Types */
+  = {f_arith_ops,                       /* Types */
      OP_TYPE_vf,			/* Suffix */
      rvv_arg_type_info (RVV_BASE_mask), /* Return type */
      vx_args /* Args */};
@@ -1709,10 +2167,16 @@ static constexpr const rvv_op_info u_vvv_ops
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      vv_args /* Args */};
 
+static constexpr const rvv_op_info u_vvvv_ops
+  = {u_ops,				  /* Types.  */
+     OP_TYPE_vv,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     vvv_args /* Args.  */};
+
 /* A static operand information for vector_type func (vector_type, vector_type)
  * function registration. */
 static constexpr const rvv_op_info f_vvv_ops
-  = {f_ops,				/* Types */
+  = {f_arith_ops,                       /* Types */
      OP_TYPE_vv,			/* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      vv_args /* Args */};
@@ -1720,7 +2184,7 @@ static constexpr const rvv_op_info f_vvv_ops
 /* A static operand information for vector_type func (vector_type, vector_type)
  * function registration. */
 static constexpr const rvv_op_info f_vvf_ops
-  = {f_ops,				/* Types */
+  = {f_arith_ops,                       /* Types */
      OP_TYPE_vf,			/* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      vx_args /* Args */};
@@ -1788,6 +2252,12 @@ static constexpr const rvv_op_info u_vvx_ops
      OP_TYPE_vx,			/* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      vx_args /* Args */};
+
+static constexpr const rvv_op_info u_vvvx_ops
+  = {u_ops,				  /* Types.  */
+     OP_TYPE_vx,			  /* Suffix.  */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type.  */
+     vvx_args /* Args.  */};
 
 /* A static operand information for vector_type func (vector_type, scalar_type)
  * function registration that require full 'V' extension. */
@@ -1913,7 +2383,7 @@ static constexpr const rvv_op_info iu_x_s_ops
 /* A static operand information for scalar_type func (vector_type)
  * function registration. */
 static constexpr const rvv_op_info f_f_s_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_s,				  /* Suffix */
      rvv_arg_type_info (RVV_BASE_scalar), /* Return type */
      v_args /* Args */};
@@ -1929,7 +2399,7 @@ static constexpr const rvv_op_info iu_vs_ops
 /* A static operand information for vector_type func (vector_type)
  * function registration. */
 static constexpr const rvv_op_info f_vs_ops
-  = {f_ops,					/* Types */
+  = {f_arith_ops,                               /* Types */
      OP_TYPE_vs,				/* Suffix */
      rvv_arg_type_info (RVV_BASE_lmul1_vector), /* Return type */
      vs_args /* Args */};
@@ -1961,7 +2431,7 @@ static constexpr const rvv_op_info wf_vs_ops
 /* A static operand information for vector_type func (vector_type)
  * function registration. */
 static constexpr const rvv_op_info f_v_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_v,				  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      v_args /* Args */};
@@ -1993,7 +2463,7 @@ static constexpr const rvv_op_info f_to_wi_f_v_ops
 /* A static operand information for vector_type func (vector_type)
  * function registration. */
 static constexpr const rvv_op_info f_to_ni_f_w_ops
-  = {f_ops,						      /* Types */
+  = {f_arith_ops,                                             /* Types */
      OP_TYPE_f_w,					      /* Suffix */
      rvv_arg_type_info (RVV_BASE_double_trunc_signed_vector), /* Return type */
      v_args /* Args */};
@@ -2001,7 +2471,7 @@ static constexpr const rvv_op_info f_to_ni_f_w_ops
 /* A static operand information for vector_type func (vector_type)
  * function registration. */
 static constexpr const rvv_op_info f_to_nu_f_w_ops
-  = {f_ops,	  /* Types */
+  = {f_arith_ops, /* Types */
      OP_TYPE_f_w, /* Suffix */
      rvv_arg_type_info (
        RVV_BASE_double_trunc_unsigned_vector), /* Return type */
@@ -2010,7 +2480,7 @@ static constexpr const rvv_op_info f_to_nu_f_w_ops
 /* A static operand information for vector_type func (vector_type)
  * function registration. */
 static constexpr const rvv_op_info i_to_f_x_v_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_x_v,			  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      x_v_args /* Args */};
@@ -2018,7 +2488,7 @@ static constexpr const rvv_op_info i_to_f_x_v_ops
 /* A static operand information for vector_type func (vector_type)
  * function registration. */
 static constexpr const rvv_op_info u_to_f_xu_v_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_xu_v,			  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      xu_v_args /* Args */};
@@ -2026,7 +2496,7 @@ static constexpr const rvv_op_info u_to_f_xu_v_ops
 /* A static operand information for vector_type func (vector_type)
  * function registration. */
 static constexpr const rvv_op_info i_to_wf_x_v_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_x_v,			  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      w_x_v_args /* Args */};
@@ -2034,7 +2504,7 @@ static constexpr const rvv_op_info i_to_wf_x_v_ops
 /* A static operand information for vector_type func (vector_type)
  * function registration. */
 static constexpr const rvv_op_info u_to_wf_xu_v_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_xu_v,			  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      w_xu_v_args /* Args */};
@@ -2442,7 +2912,7 @@ static constexpr const rvv_op_info iu_s_x_ops
 /* A static operand information for vector_type func (scalar_type)
  * function registration. */
 static constexpr const rvv_op_info f_f_ops
-  = {f_ops,			/* Types */
+  = {f_arith_ops,               /* Types */
      OP_TYPE_f,			/* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      x_args /* Args */};
@@ -2450,7 +2920,7 @@ static constexpr const rvv_op_info f_f_ops
 /* A static operand information for vector_type func (scalar_type)
  * function registration. */
 static constexpr const rvv_op_info f_s_f_ops
-  = {f_ops,				  /* Types */
+  = {f_arith_ops,                         /* Types */
      OP_TYPE_f,				  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      x_args /* Args */};
@@ -2558,6 +3028,14 @@ static constexpr const rvv_op_info u_wwvv_ops
      OP_TYPE_vv,			  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      wwvv_args /* Args */};
+
+/* A static operand information for vector_type func (vector_type, double demote
+ * scalar_type, double demote type) function registration. */
+static constexpr const rvv_op_info u_wwvx_ops
+  = {wextu_ops,				  /* Types */
+     OP_TYPE_vx,			  /* Suffix */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type */
+     wwvx_args /* Args */};
 
 /* A static operand information for vector_type func (vector_type, double demote
  * scalar_type, double demote type) function registration. */
@@ -3478,19 +3956,63 @@ static constexpr const rvv_op_info sf_vc_v_fvw_ops
 
 /* A static operand information for vector_type func (signed vector_type,
    signed vector_type) function registration.  */
-static constexpr const rvv_op_info qu_hu_vss_ops
-  = {qu_hu_ops,			/* Types */
+static constexpr const rvv_op_info u_vss_ops
+  = {u_ops,			/* Types */
      OP_TYPE_vv,			/* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      ss_args /* Args */};
 
-/* A static operand information for vector_type func (vector_type, vector_type)
- * function registration.  */
-static constexpr const rvv_op_info qu_hu_vvv_ops
-  = {qu_hu_ops,			/* Types */
-     OP_TYPE_vv,			/* Suffix */
+/* A static operand information for vector_type func (signed vector_type,
+   signed scalar_type) function registration.  */
+static constexpr const rvv_op_info u_vsx_ops
+  = {u_ops,			/* Types */
+     OP_TYPE_vx,			/* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
-     vv_args /* Args */};
+     sx_args /* Args */};
+
+static constexpr const rvv_op_info u_vvss_ops
+  = {u_ops,				  /* Types */
+     OP_TYPE_vv,			  /* Suffix */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type */
+     vss_args /* Args */};
+
+static constexpr const rvv_op_info u_vvsx_ops
+  = {u_ops,				  /* Types */
+     OP_TYPE_vx,			  /* Suffix */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type */
+     vsx_args /* Args */};
+
+/* A static operand information for vector_type func (signed double demote
+   type, signed double demote type) function registration.  */
+static constexpr const rvv_op_info u_wss_ops
+  = {wextu_ops,				  /* Types */
+     OP_TYPE_vv,			  /* Suffix */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type */
+     wss_args /* Args */};
+
+/* A static operand information for vector_type func (signed double demote
+   type, signed double demote scalar_type) function registration.  */
+static constexpr const rvv_op_info u_wsx_ops
+  = {wextu_ops,				  /* Types */
+     OP_TYPE_vx,			  /* Suffix */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type */
+     wsx_args /* Args */};
+
+/* A static operand information for vector_type func (vector_type, signed
+   double demote type, signed double demote type) function registration.  */
+static constexpr const rvv_op_info u_wwss_ops
+  = {wextu_ops,				  /* Types */
+     OP_TYPE_vv,			  /* Suffix */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type */
+     wwss_args /* Args */};
+
+/* A static operand information for vector_type func (vector_type, signed
+   double demote vector_type, signed double demote scalar_type).  */
+static constexpr const rvv_op_info u_wwsx_ops
+  = {wextu_ops,				  /* Types */
+     OP_TYPE_vx,			  /* Suffix */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type */
+     wwsx_args /* Args */};
 
 /* A static operand information for vector_type func (vector_type, signed
    double demote type, signed double demote type) function registration.  */
@@ -3507,6 +4029,22 @@ static constexpr const rvv_op_info hu_su_wwvv_ops
      OP_TYPE_vv,			  /* Suffix */
      rvv_arg_type_info (RVV_BASE_vector), /* Return type */
      wwvv_args /* Args */};
+
+/* A static operand information for vector_type func (vector_type, signed
+   double demote vector_type, signed double demote scalar_type).  */
+static constexpr const rvv_op_info hu_su_wwsx_ops
+  = {hu_su_ops,				  /* Types */
+     OP_TYPE_vx,				  /* Suffix */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type */
+     wwsx_args /* Args */};
+
+/* A static operand information for vector_type func (vector_type,
+   double demote vector_type, double demote scalar_type).  */
+static constexpr const rvv_op_info hu_su_wwvx_ops
+  = {hu_su_ops,				  /* Types */
+     OP_TYPE_vx,				  /* Suffix */
+     rvv_arg_type_info (RVV_BASE_vector), /* Return type */
+     wwvx_args /* Args */};
 
 /* A static operand information for vector_type func (signed vector_type)
    function registration.  */
@@ -3535,8 +4073,9 @@ static constexpr const function_type_info function_types[] = {
   EEW32_INDEX, EEW64_INDEX, SHIFT, DOUBLE_TRUNC, QUAD_TRUNC, QUAD_EMUL,        \
   QUAD_EMUL_SIGNED, QUAD_EMUL_UNSIGNED, QUAD_FIX, QUAD_FIX_SIGNED,             \
   QUAD_FIX_UNSIGNED, OCT_TRUNC, DOUBLE_TRUNC_SCALAR, DOUBLE_TRUNC_SIGNED,      \
-  DOUBLE_TRUNC_UNSIGNED, DOUBLE_TRUNC_UNSIGNED_SCALAR,                         \
-  DOUBLE_TRUNC_BFLOAT_SCALAR, DOUBLE_TRUNC_BFLOAT, DOUBLE_TRUNC_FLOAT, FLOAT,  \
+  DOUBLE_TRUNC_SIGNED_SCALAR, DOUBLE_TRUNC_UNSIGNED,                          \
+  DOUBLE_TRUNC_UNSIGNED_SCALAR, DOUBLE_TRUNC_BFLOAT_SCALAR,                    \
+  DOUBLE_TRUNC_BFLOAT, DOUBLE_TRUNC_FLOAT, FLOAT,                             \
   LMUL1, WLMUL1, QLMUL1, QLMUL1_SIGNED, QLMUL1_UNSIGNED, XFQF, EEW8_INTERPRET, \
   EEW16_INTERPRET, EEW32_INTERPRET, EEW64_INTERPRET, BOOL1_INTERPRET,          \
   BOOL2_INTERPRET, BOOL4_INTERPRET, BOOL8_INTERPRET, BOOL16_INTERPRET,         \
@@ -3545,12 +4084,14 @@ static constexpr const function_type_info function_types[] = {
   SIGNED_EEW64_LMUL1_INTERPRET, UNSIGNED_EEW8_LMUL1_INTERPRET,                 \
   UNSIGNED_EEW16_LMUL1_INTERPRET, UNSIGNED_EEW32_LMUL1_INTERPRET,              \
   UNSIGNED_EEW64_LMUL1_INTERPRET, X2, X2_VLMUL_EXT, X4_VLMUL_EXT, X8_VLMUL_EXT,\
-  X16_VLMUL_EXT, X32_VLMUL_EXT, X64_VLMUL_EXT, TUPLE_SUBPART)                  \
+  X16_VLMUL_EXT, X32_VLMUL_EXT, X64_VLMUL_EXT, ZVDOTA_ACC, ZVDOTA_UACC, \
+  ZVDOTA_F32_ACC, FP8E4M3, FP8E5M2, TUPLE_SUBPART) \
   {                                                                            \
     VECTOR_TYPE_##VECTOR,                                                      \
     VECTOR_TYPE_INVALID,                                                       \
     VECTOR_TYPE_##MASK,                                                        \
     VECTOR_TYPE_##SIGNED,                                                      \
+    VECTOR_TYPE_INVALID,                                                       \
     VECTOR_TYPE_##UNSIGNED,                                                    \
     VECTOR_TYPE_INVALID,                                                       \
     VECTOR_TYPE_INVALID,                                                       \
@@ -3579,6 +4120,7 @@ static constexpr const function_type_info function_types[] = {
     VECTOR_TYPE_##OCT_TRUNC,                                                   \
     VECTOR_TYPE_##DOUBLE_TRUNC_SCALAR,                                         \
     VECTOR_TYPE_##DOUBLE_TRUNC_SIGNED,                                         \
+    VECTOR_TYPE_##DOUBLE_TRUNC_SIGNED_SCALAR,                                  \
     VECTOR_TYPE_##DOUBLE_TRUNC_UNSIGNED,                                       \
     VECTOR_TYPE_##DOUBLE_TRUNC_UNSIGNED_SCALAR,                                \
     VECTOR_TYPE_##DOUBLE_TRUNC_BFLOAT_SCALAR,                                  \
@@ -3617,7 +4159,12 @@ static constexpr const function_type_info function_types[] = {
     VECTOR_TYPE_##X16_VLMUL_EXT,                                               \
     VECTOR_TYPE_##X32_VLMUL_EXT,                                               \
     VECTOR_TYPE_##X64_VLMUL_EXT,                                               \
-    VECTOR_TYPE_INVALID,                                                       \
+    VECTOR_TYPE_##ZVDOTA_ACC, \
+    VECTOR_TYPE_##ZVDOTA_UACC, \
+    VECTOR_TYPE_##ZVDOTA_F32_ACC, \
+    VECTOR_TYPE_##FP8E4M3, \
+    VECTOR_TYPE_##FP8E5M2, \
+    VECTOR_TYPE_INVALID, \
     VECTOR_TYPE_##TUPLE_SUBPART,                                               \
   },
 #include "riscv-vector-builtins.def"
@@ -3748,6 +4295,24 @@ get_builtin_partition (required_ext ext, const function_instance &instance)
       return RVV_PARTITION_ZVFOFP8MIN;
     case ZVABD_EXT:
       return RVV_PARTITION_ZVABD;
+    case ZVQWDOTA8I_EXT:
+      return RVV_PARTITION_ZVQWDOTA8I;
+    case ZVQWDOTA16I_EXT:
+      return RVV_PARTITION_ZVQWDOTA16I;
+    case ZVFWDOTA16BF_EXT:
+      return RVV_PARTITION_ZVFWDOTA16BF;
+    case ZVFQWDOTA8F_EXT:
+      return RVV_PARTITION_ZVFQWDOTA8F;
+    case ZVQWBDOTA8I_EXT:
+      return RVV_PARTITION_ZVQWBDOTA8I;
+    case ZVQWBDOTA16I_EXT:
+      return RVV_PARTITION_ZVQWBDOTA16I;
+    case ZVFWBDOTA16BF_EXT:
+      return RVV_PARTITION_ZVFWBDOTA16BF;
+    case ZVFQWBDOTA8F_EXT:
+      return RVV_PARTITION_ZVFQWBDOTA8F;
+    case ZVFBDOTA32F_EXT:
+      return RVV_PARTITION_ZVFBDOTA32F;
     case XSFVQMACCQOQ_EXT:
       return RVV_PARTITION_XSFVQMACCQOQ;
     case XSFVQMACCDOD_EXT:
@@ -3766,6 +4331,8 @@ get_builtin_partition (required_ext ext, const function_instance &instance)
       return RVV_PARTITION_XANDESVDOT;
     case XXTVARITH_EXT:
       return RVV_PARTITION_XXTVARITH;
+    case XXTVCODER_EXT:
+      return RVV_PARTITION_XXTVCODER;
     default:
       gcc_unreachable ();
     }
@@ -4094,6 +4661,8 @@ register_builtin_types_on_null ()
   tree int16_type_node = get_typenode_from_name (INT16_TYPE);
   tree int32_type_node = get_typenode_from_name (INT32_TYPE);
   tree int64_type_node = get_typenode_from_name (INT64_TYPE);
+  tree float8e4m3_type_node = build_distinct_type_copy (uint8_type_node);
+  tree float8e5m2_type_node = build_distinct_type_copy (uint8_type_node);
 
   machine_mode mode;
 #define DEF_RVV_TYPE(NAME, NCHARS, ABI_NAME, SCALAR_TYPE, VECTOR_MODE,         \
@@ -4310,9 +4879,188 @@ rvv_arg_type_info::get_scalar_float_type (vector_type_index type_idx) const
     return NULL_TREE;
 }
 
+static vector_type_index
+get_zvbdota_i8_type_index (vector_type_index type_idx, bool unsigned_p,
+			   bool group_p)
+{
+  switch (type_idx)
+    {
+    case VECTOR_TYPE_vint32m1_t:
+    case VECTOR_TYPE_vuint32m1_t:
+    case VECTOR_TYPE_vint32m2_t:
+    case VECTOR_TYPE_vuint32m2_t:
+    case VECTOR_TYPE_vint32m4_t:
+    case VECTOR_TYPE_vuint32m4_t:
+    case VECTOR_TYPE_vint32m8_t:
+    case VECTOR_TYPE_vuint32m8_t:
+      if (unsigned_p)
+	return group_p ? VECTOR_TYPE_vuint8m8_t : VECTOR_TYPE_vuint8m1_t;
+      return group_p ? VECTOR_TYPE_vint8m8_t : VECTOR_TYPE_vint8m1_t;
+
+    default:
+      return VECTOR_TYPE_INVALID;
+    }
+}
+
+static vector_type_index
+get_zvbdota_i16_type_index (vector_type_index type_idx, bool unsigned_p,
+			    bool group_p)
+{
+  switch (type_idx)
+    {
+    case VECTOR_TYPE_vint64m1_t:
+    case VECTOR_TYPE_vuint64m1_t:
+    case VECTOR_TYPE_vint64m2_t:
+    case VECTOR_TYPE_vuint64m2_t:
+    case VECTOR_TYPE_vint64m4_t:
+    case VECTOR_TYPE_vuint64m4_t:
+    case VECTOR_TYPE_vint64m8_t:
+    case VECTOR_TYPE_vuint64m8_t:
+      if (unsigned_p)
+	return group_p ? VECTOR_TYPE_vuint16m8_t : VECTOR_TYPE_vuint16m1_t;
+      return group_p ? VECTOR_TYPE_vint16m8_t : VECTOR_TYPE_vint16m1_t;
+
+    default:
+      return VECTOR_TYPE_INVALID;
+    }
+}
+
+static vector_type_index
+get_zvbdota_f32_type_index (vector_type_index type_idx)
+{
+  switch (type_idx)
+    {
+    case VECTOR_TYPE_vfloat32m1_t:
+    case VECTOR_TYPE_vfloat32m2_t:
+    case VECTOR_TYPE_vfloat32m4_t:
+    case VECTOR_TYPE_vfloat32m8_t:
+      return VECTOR_TYPE_vfloat32m1_t;
+
+    default:
+      return VECTOR_TYPE_INVALID;
+    }
+}
+
+static vector_type_index
+get_zvbdota_f32_group_type_index (vector_type_index type_idx)
+{
+  switch (type_idx)
+    {
+    case VECTOR_TYPE_vfloat32m1_t:
+    case VECTOR_TYPE_vfloat32m2_t:
+    case VECTOR_TYPE_vfloat32m4_t:
+    case VECTOR_TYPE_vfloat32m8_t:
+      return VECTOR_TYPE_vfloat32m8_t;
+
+    default:
+      return VECTOR_TYPE_INVALID;
+    }
+}
+
+static vector_type_index
+get_zvbdota_bf16_type_index (vector_type_index type_idx, bool group_p)
+{
+  switch (type_idx)
+    {
+    case VECTOR_TYPE_vfloat32m1_t:
+    case VECTOR_TYPE_vfloat32m2_t:
+    case VECTOR_TYPE_vfloat32m4_t:
+    case VECTOR_TYPE_vfloat32m8_t:
+      return group_p ? VECTOR_TYPE_vbfloat16m8_t : VECTOR_TYPE_vbfloat16m1_t;
+
+    default:
+      return VECTOR_TYPE_INVALID;
+    }
+}
+
+static vector_type_index
+get_zvbdota_fp8_type_index (vector_type_index type_idx, bool e5m2_p,
+			    bool group_p)
+{
+  switch (type_idx)
+    {
+    case VECTOR_TYPE_vfloat32m1_t:
+    case VECTOR_TYPE_vfloat32m2_t:
+    case VECTOR_TYPE_vfloat32m4_t:
+    case VECTOR_TYPE_vfloat32m8_t:
+      if (e5m2_p)
+	return group_p ? VECTOR_TYPE_vfloat8e5m2m8_t
+		       : VECTOR_TYPE_vfloat8e5m2m1_t;
+      return group_p ? VECTOR_TYPE_vfloat8e4m3m8_t
+		     : VECTOR_TYPE_vfloat8e4m3m1_t;
+
+    default:
+      return VECTOR_TYPE_INVALID;
+    }
+}
+
 vector_type_index
 rvv_arg_type_info::get_function_type_index (vector_type_index type_idx) const
 {
+  vector_type_index function_type_idx = VECTOR_TYPE_INVALID;
+  switch (base_type)
+    {
+    case RVV_BASE_zvbdota_i8_group:
+      function_type_idx = get_zvbdota_i8_type_index (type_idx, false, true);
+      break;
+    case RVV_BASE_zvbdota_u8_group:
+      function_type_idx = get_zvbdota_i8_type_index (type_idx, true, true);
+      break;
+    case RVV_BASE_zvbdota_i8_src:
+      function_type_idx = get_zvbdota_i8_type_index (type_idx, false, false);
+      break;
+    case RVV_BASE_zvbdota_u8_src:
+      function_type_idx = get_zvbdota_i8_type_index (type_idx, true, false);
+      break;
+    case RVV_BASE_zvbdota_i16_group:
+      function_type_idx = get_zvbdota_i16_type_index (type_idx, false, true);
+      break;
+    case RVV_BASE_zvbdota_u16_group:
+      function_type_idx = get_zvbdota_i16_type_index (type_idx, true, true);
+      break;
+    case RVV_BASE_zvbdota_i16_src:
+      function_type_idx = get_zvbdota_i16_type_index (type_idx, false, false);
+      break;
+    case RVV_BASE_zvbdota_u16_src:
+      function_type_idx = get_zvbdota_i16_type_index (type_idx, true, false);
+      break;
+    case RVV_BASE_zvbdota_bf16_group:
+      function_type_idx = get_zvbdota_bf16_type_index (type_idx, true);
+      break;
+    case RVV_BASE_zvbdota_bf16_src:
+      function_type_idx = get_zvbdota_bf16_type_index (type_idx, false);
+      break;
+    case RVV_BASE_zvbdota_f8e4m3_group:
+      function_type_idx = get_zvbdota_fp8_type_index (type_idx, false, true);
+      break;
+    case RVV_BASE_zvbdota_f8e4m3_src:
+      function_type_idx = get_zvbdota_fp8_type_index (type_idx, false, false);
+      break;
+    case RVV_BASE_zvbdota_f8e5m2_group:
+      function_type_idx = get_zvbdota_fp8_type_index (type_idx, true, true);
+      break;
+    case RVV_BASE_zvbdota_f8e5m2_src:
+      function_type_idx = get_zvbdota_fp8_type_index (type_idx, true, false);
+      break;
+    case RVV_BASE_zvbdota_f32_group:
+      function_type_idx = get_zvbdota_f32_group_type_index (type_idx);
+      break;
+    case RVV_BASE_zvbdota_f32_src:
+      function_type_idx = get_zvbdota_f32_type_index (type_idx);
+      break;
+    default:
+      break;
+    }
+
+  if (function_type_idx == VECTOR_TYPE_INVALID
+      && base_type >= RVV_BASE_zvbdota_i8_group
+      && base_type <= RVV_BASE_zvbdota_f32_src)
+    return NUM_VECTOR_TYPES;
+
+  if (function_type_idx != VECTOR_TYPE_INVALID)
+    return builtin_types[function_type_idx].vector ? function_type_idx
+						   : NUM_VECTOR_TYPES;
+
   tree type
     = builtin_types[function_types[type_idx].type_indexes[base_type]].vector;
   return type ? function_types[type_idx].type_indexes[base_type]
@@ -5417,6 +6165,52 @@ function_checker::require_immediate_range_or (unsigned int argno,
   return true;
 }
 
+/* Check that argument ARGNO is a valid Zvbdota ci immediate.  */
+bool
+function_checker::require_zvbdota_ci (unsigned int argno) const
+{
+  gcc_assert (argno >= 3 && argno < m_nargs);
+
+  tree arg = m_args[argno];
+  if (TREE_CODE (arg) != INTEGER_CST)
+    {
+      report_non_ice (argno);
+      return false;
+    }
+
+  widest_int actual = wi::to_widest (arg);
+  if (actual < 0 || actual > 56 || actual.to_shwi () % 8 != 0)
+    {
+      error_at (location,
+		"argument %d of %qE must be a constant multiple of 8 in the "
+		"range 0 to 56",
+		argno + 1, fndecl);
+      return false;
+    }
+
+  /* CI selects eight accumulator elements, independently of VL and the
+     compiler accumulator type's LMUL.  Only use an exact VLEN here: a
+     scalable target can guard larger offsets using the runtime VLEN.  */
+  machine_mode acc_mode = arg_mode (argno - 3);
+  unsigned int vlen;
+  if (VECTOR_MODE_P (acc_mode) && BITS_PER_RISCV_VECTOR.is_constant (&vlen))
+    {
+      unsigned int eew = GET_MODE_BITSIZE (GET_MODE_INNER (acc_mode));
+      unsigned int max_ci = vlen > 8 * eew ? vlen / eew - 8 : 0;
+      max_ci = MIN (max_ci, 56U);
+      if (actual.to_shwi () > max_ci)
+	{
+	  error_at (location,
+		    "argument %d of %qE must be in the range 0 to %u "
+		    "for a %u-bit VLEN",
+		    argno + 1, fndecl, max_ci, vlen);
+	  return false;
+	}
+    }
+
+  return true;
+}
+
 /* Perform semantic checks on the call.  Return true if the call is valid,
    otherwise report a suitable error.  */
 bool
@@ -5435,6 +6229,38 @@ inline bool
 registered_function_hasher::equal (value_type value, const compare_type &key)
 {
   return value->instance == key;
+}
+
+/* Return the ABI name of an FP8 vector type, including fixed-length variants.
+   The two FP8 formats share integer modes but are distinct overload types.  */
+static const char *
+mangle_fp8_type (const_tree type)
+{
+  if (!VECTOR_TYPE_P (type))
+    return nullptr;
+
+  const char *name = mangle_builtin_type (type);
+  if (!name)
+    return nullptr;
+
+  for (vector_type_index index : {VECTOR_TYPE_vfloat8e4m3mf8_t,
+				  VECTOR_TYPE_vfloat8e5m2mf8_t,
+				  VECTOR_TYPE_vfloat8e4m3mf4_t,
+				  VECTOR_TYPE_vfloat8e5m2mf4_t,
+				  VECTOR_TYPE_vfloat8e4m3mf2_t,
+				  VECTOR_TYPE_vfloat8e5m2mf2_t,
+				  VECTOR_TYPE_vfloat8e4m3m1_t,
+				  VECTOR_TYPE_vfloat8e5m2m1_t,
+				  VECTOR_TYPE_vfloat8e4m3m2_t,
+				  VECTOR_TYPE_vfloat8e5m2m2_t,
+				  VECTOR_TYPE_vfloat8e4m3m4_t,
+				  VECTOR_TYPE_vfloat8e5m2m4_t,
+				  VECTOR_TYPE_vfloat8e4m3m8_t,
+				  VECTOR_TYPE_vfloat8e5m2m8_t})
+    if (strcmp (name, vector_types[index].mangled_name) == 0)
+      return name;
+
+  return nullptr;
 }
 
 hashval_t
@@ -5461,6 +6287,8 @@ registered_function::overloaded_hash () const
 	{
 	  h.add_int (unsigned_p);
 	  h.add_int (mode_p);
+	  if (const char *name = mangle_fp8_type (type))
+	    h.add (name, strlen (name));
 	}
       else if (instance.base->may_require_vxrm_p ()
 	       || instance.base->may_require_frm_p ())
@@ -5763,12 +6591,13 @@ validate_instance_type_required_extensions (const rvv_type_info type,
     }
 
   if ((exts & RVV_REQUIRE_ELEN_FP_16)
-    && !TARGET_VECTOR_ELEN_FP_16_P (riscv_vector_elen_flags))
+      && (!TARGET_VECTOR_ELEN_FP_16_P (riscv_vector_elen_flags)
+	  || ((exts & RVV_REQUIRE_ZVFH) && !TARGET_ZVFH)))
     {
       error_at (location,
-		"built-in function %qE requires the "
-		"zvfhmin or zvfh ISA extension",
-		fndecl);
+		"built-in function %qE requires the %s ISA extension",
+		fndecl, exts & RVV_REQUIRE_ZVFH ? "zvfh"
+					      : "zvfhmin or zvfh");
       return false;
     }
 
@@ -5797,6 +6626,38 @@ validate_instance_type_required_extensions (const rvv_type_info type,
       error_at (location,
 		"built-in function %qE requires the "
 		"zve64x, zve64f, zve64d or v ISA extension",
+		fndecl);
+      return false;
+    }
+
+  if ((exts & RVV_REQUIRE_MIN_VLEN_64) && TARGET_MIN_VLEN < 64)
+    {
+      error_at (location,
+		"built-in function %qE requires the zvl64b ISA extension",
+		fndecl);
+      return false;
+    }
+
+  if ((exts & RVV_REQUIRE_MIN_VLEN_128) && TARGET_MIN_VLEN < 128)
+    {
+      error_at (location,
+		"built-in function %qE requires the zvl128b ISA extension",
+		fndecl);
+      return false;
+    }
+
+  if ((exts & RVV_REQUIRE_MIN_VLEN_256) && TARGET_MIN_VLEN < 256)
+    {
+      error_at (location,
+		"built-in function %qE requires the zvl256b ISA extension",
+		fndecl);
+      return false;
+    }
+
+  if ((exts & RVV_REQUIRE_MIN_VLEN_512) && TARGET_MIN_VLEN < 512)
+    {
+      error_at (location,
+		"built-in function %qE requires the zvl512b ISA extension",
 		fndecl);
       return false;
     }

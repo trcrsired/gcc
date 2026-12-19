@@ -2,11 +2,11 @@
 --                                                                          --
 --                         GNAT RUN-TIME COMPONENTS                         --
 --                                                                          --
---              S Y S T E M . M M A P . O S _ I N T E R F A C E             --
+--             S Y S T E M . M M A P . O S _ I N T E R F A C E              --
 --                                                                          --
 --                                 S p e c                                  --
 --                                                                          --
---                     Copyright (C) 2007-2026, AdaCore                     --
+--         Copyright (C) 2007-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- This library is free software;  you can redistribute it and/or modify it --
 -- under terms of the  GNU General Public License  as published by the Free --
@@ -93,7 +93,8 @@ package System.Mmap.OS_Interface is
    --  Offset and containing Length bytes. Store it to Mapping.
    --  Note that Offset and Length may be modified according to the system
    --  needs (for boudaries, for instance). The caller must cope with actually
-   --  wider mapped areas.
+   --  wider mapped areas. If mmap returns MAP_FAILED, Create_Mapping sets
+   --  Mapping to Invalid_System_Mapping and returns normally.
 
    procedure Dispose_Mapping
      (Mapping : in out System_Mapping);

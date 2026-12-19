@@ -1,8 +1,7 @@
 // -*- C++ -*-
-// { dg-options "-ltbb" }
 // { dg-do run { target c++17 } }
 // { dg-timeout-factor 3 }
-// { dg-require-effective-target tbb_backend }
+// { dg-add-options pstl }
 
 //===-- is_partitioned.pass.cpp -------------------------------------------===//
 //
@@ -33,12 +32,12 @@ struct test_one_policy
 
     template <typename Iterator1, typename Predicate>
     void
-    operator()(__pstl::execution::unsequenced_policy, Iterator1 begin1, Iterator1 end1, Predicate pred)
+    operator()(std::execution::unsequenced_policy, Iterator1 begin1, Iterator1 end1, Predicate pred)
     {
     }
     template <typename Iterator1, typename Predicate>
     void
-    operator()(__pstl::execution::parallel_unsequenced_policy, Iterator1 begin1, Iterator1 end1, Predicate pred)
+    operator()(std::execution::parallel_unsequenced_policy, Iterator1 begin1, Iterator1 end1, Predicate pred)
     {
     }
 #endif

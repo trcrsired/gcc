@@ -2,11 +2,11 @@
 --                                                                          --
 --                         GNAT COMPILER COMPONENTS                         --
 --                                                                          --
---                 G N A T . S S E . V E C T O R _ T Y P E S                --
+--                G N A T . S S E . V E C T O R _ T Y P E S                 --
 --                                                                          --
 --                                 S p e c                                  --
 --                                                                          --
---             Copyright (C) 2009-2026, Free Software Foundation, Inc.      --
+--         Copyright (C) 2009-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --

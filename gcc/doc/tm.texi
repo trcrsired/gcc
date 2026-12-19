@@ -2400,18 +2400,10 @@ stack.
 Currently, GCC can only handle one group of stack-like registers, and
 they must be consecutively numbered.  Furthermore, the existing
 support for stack-like registers is specific to the 80387 floating
-point coprocessor.  If you have a new architecture that uses
-stack-like registers, you will need to do substantial work on
-@file{reg-stack.cc} and write your machine description to cooperate
-with it, as well as defining these macros.
+point coprocessor.
 
 @defmac STACK_REGS
 Define this if the machine has any stack-like registers.
-@end defmac
-
-@defmac STACK_REG_COVER_CLASS
-This is a cover class containing the stack registers.  Define this if
-the machine has any stack-like registers.
 @end defmac
 
 @defmac FIRST_STACK_REG
@@ -3091,6 +3083,35 @@ A target hook which can change allocno class for given pseudo from
   allocno and best class calculated by IRA.
   
   The default version of this target hook always returns given class.
+@end deftypefn
+
+@deftypefn {Target Hook} int TARGET_IRA_LOOP_REGION_FLATTEN_COST (int @var{call_freq}, int @var{border_freq}, int @var{border_edges})
+IRA removes a loop from its region tree when the register pressure in
+the loop and its parent is low.  If this hook is defined, IRA calls it
+before removing such a loop when more pseudos of some register class
+live through a call in the loop than the class has call-saved registers
+and the excess is covered by pseudos that live through the loop without
+being referenced in it.  Spilling those around the loop lets the others
+have call-saved registers.
+
+The hook returns the cost of removing the loop, that is of allocating
+it together with its parent.  A positive result means keeping the loop
+as an IRA region; otherwise IRA removes it.  The loop can still be
+removed for other reasons, for example when there are more than
+@option{--param ira-max-loops-num} loops.
+
+@var{call_freq} is the frequency of the calls in the loop that the
+pseudos of such a class live through, summed over the pseudos live on
+the entry and exit edges of the loop.  @var{border_freq} is the
+frequency of those edges, summed over the pseudos live on them, and
+@var{border_edges} is their number.  The calls and references in a
+subloop that stays a region are not counted.  A target with many more
+call-clobbered than call-saved registers can use the hook to keep loops
+whose pseudos would otherwise be saved and restored around calls.
+
+IRA first calls the hook with @var{call_freq} 1 and the other arguments
+0 and does not examine the loops of a function if that result is not
+positive.
 @end deftypefn
 
 @deftypefn {Target Hook} bool TARGET_LRA_P (void)
@@ -9867,6 +9888,22 @@ the @samp{%} specification that was used to request printing of the
 operand.  If the specification was just @samp{%@var{digit}} then
 @var{code} is 0; if the specification was @samp{%@var{ltr}
 @var{digit}} then @var{code} is the ASCII code for @var{ltr}.
+If the specification used the multi-character form
+@samp{%[@var{name}:@var{digit}]}, then @var{code} is the value
+returned by @code{TARGET_PRINT_OPERAND_MODIFIER}.
+User @code{asm} statements can combine this form with symbolic operand names
+by writing @samp{%[@var{name}:@var{asmSymbolicName}]}.  The front end
+resolves the symbolic operand name before final output, so the
+@code{PRINT_OPERAND} implementation still sees the same @var{code} as it
+would for @samp{%[@var{name}:@var{digit}]}.
+
+@findex output_operand_modifier_operand
+For @samp{%[@var{name}:@var{n},@var{m}]}, use
+@code{output_operand_modifier_operand (@var{code}, @var{i})} to access
+operand @var{i} in the list, counting from zero, using the @var{code}
+passed to @code{PRINT_OPERAND}.  It resolves @code{SUBREG}s and records
+symbol references as @code{output_operand} does.  It returns null if the
+position is absent.
 
 @findex reg_names
 If @var{x} is a register, this macro should print the register's name.
@@ -9879,6 +9916,13 @@ When the machine description has a specification @samp{%@var{punct}}
 with a null pointer for @var{x} and the punctuation character for
 @var{code}.
 @end defmac
+
+@deftypefn {Target Hook} int TARGET_PRINT_OPERAND_MODIFIER (string_slice @var{name}, bool @var{user_p})
+Return the code to pass to @code{TARGET_PRINT_OPERAND} for the named
+modifier @var{name}.  @var{user_p} is true for a modifier in a user
+@code{asm}.  Return zero if the modifier is unavailable in that context.
+Valid codes must be at least @code{PRINT_OPERAND_MODIFIER_BASE}.
+@end deftypefn
 
 @defmac PRINT_OPERAND_PUNCT_VALID_P (@var{code})
 A C expression which evaluates to true if @var{code} is a valid

@@ -6,7 +6,7 @@
  *                                                                          *
  *                              C Header File                               *
  *                                                                          *
- *          Copyright (C) 1992-2026, Free Software Foundation, Inc.         *
+ *         Copyright (C) 1992-2026, Free Software Foundation, Inc.          *
  *                                                                          *
  * GNAT is free software;  you can  redistribute it  and/or modify it under *
  * terms of the  GNU General Public License as published  by the Free Soft- *
@@ -1082,6 +1082,10 @@ extern Entity_Id get_debug_scope (Node_Id gnat_node, bool *is_subprogram);
    should be synchronized with Exp_Dbug.Debug_Renaming_Declaration.  */
 extern bool can_materialize_object_renaming_p (Node_Id expr);
 
+/* Return true if GNAT_RANGE, denoting a discrete range, cannot be superflat,
+   i.e. if HB >= LB - 1 holds, where LB and HB are the low and high bounds.  */
+extern bool range_cannot_be_superflat (Node_Id gnat_range);
+
 /* Return whether GNAT_ENTITY is a simple constant, i.e. it represents only
    its value and reading it has no side effects.  */
 extern bool simple_constant_p (Entity_Id gnat_entity);
@@ -1248,11 +1252,26 @@ gnat_signed_type_for (tree type_node)
   return gnat_signed_or_unsigned_type_for (0, type_node);
 }
 
+/* Like TYPE_QUALS, but do not return qualifiers that GNAT doesn't use.  */
+
+static inline cv_qualifier
+ada_type_quals (const_tree type)
+{
+  addr_space_t as;
+  cv_qualifier cv;
+  std::tie (cv, as) = TYPE_QUALS (type).split ();
+
+  /* Ada does not support address spaces (at the moment).  */
+  gcc_assert (ADDR_SPACE_GENERIC_P (as));
+
+  return cv;
+}
+
 /* Like build_qualified_type, but TYPE_QUALS is added to the existing
    qualifiers on TYPE.  */
 
 static inline tree
-change_qualified_type (tree type, int type_quals)
+change_qualified_type (tree type, cv_qualifier type_quals)
 {
   /* Qualifiers must be put on the associated array type.  */
   if (TREE_CODE (type) == UNCONSTRAINED_ARRAY_TYPE)

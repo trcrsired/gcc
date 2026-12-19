@@ -43,7 +43,7 @@
 (define_insn "atomic_load_ztso<mode>"
   [(set (match_operand:ANYI 0 "register_operand" "=r")
 	(unspec_volatile:ANYI
-	    [(match_operand:ANYI 1 "memory_operand" "m")
+	    [(match_operand:ANYI 1 "memory_operand" "th_m_noi")
 	     (match_operand:SI 2 "const_int_operand")]  ;; model
 	 UNSPECV_ATOMIC_LOAD))]
   "TARGET_ZTSO"
@@ -61,14 +61,13 @@
   }
   [(set_attr "type" "multi")
    (set (attr "length")
-	(symbol_ref "(is_mm_seq_cst (memmodel_from_int (INTVAL (operands[2]))) ? 8
-		      : 4)"))])
+	(symbol_ref "riscv_atomic_load_length (INTVAL (operands[2]))"))])
 
 (define_insn "atomic_load_ztso<X:mode><SUBX:mode><code>"
   [(set (match_operand:X 0 "register_operand" "=r")
 	(any_extend:X
 	    (unspec_volatile:SUBX
-		[(match_operand:SUBX 1 "memory_operand" "m")
+		[(match_operand:SUBX 1 "memory_operand" "th_m_noi")
 		(match_operand:SUBX 2 "const_int_operand")]
 	    UNSPECV_ATOMIC_LOAD)))]
   "TARGET_ZTSO"
@@ -84,12 +83,11 @@
   }
   [(set_attr "type" "multi")
    (set (attr "length")
-        (symbol_ref "(is_mm_seq_cst (memmodel_from_int (INTVAL (operands[2]))) ? 8
-                      : 4)"))])
+	(symbol_ref "riscv_atomic_load_length (INTVAL (operands[2]))"))])
 
 
 (define_insn "atomic_store_ztso<mode>"
-  [(set (match_operand:ANYI 0 "memory_operand" "=m,A")
+  [(set (match_operand:ANYI 0 "memory_operand" "=th_m_noi,A")
 	(unspec_volatile:ANYI
 	    [(match_operand:ANYI 1 "reg_or_0_operand" "rJ,rJ")
 	     (match_operand:SI 2 "const_int_operand" "B4,B3")]  ;; model
@@ -99,7 +97,7 @@
     enum memmodel model = (enum memmodel) INTVAL (operands[2]);
     model = memmodel_base (model);
 
-    if (TARGET_ZALASR && (model == MEMMODEL_SEQ_CST))
+    if (riscv_zalasr_store_p (model))
       return "<store>.rl\t%z1,%0";
 
     if (model == MEMMODEL_SEQ_CST)
@@ -110,5 +108,8 @@
   }
   [(set_attr "type" "multi")
    (set (attr "length")
-	(symbol_ref "(is_mm_seq_cst (memmodel_from_int (INTVAL (operands[2]))) ? 8
-		      : 4)"))])
+	(if_then_else (match_test "!TARGET_ZALASR
+				   && (memmodel_base (INTVAL (operands[2]))
+				       == MEMMODEL_SEQ_CST)")
+		      (const_int 8)
+		      (const_int 4)))])

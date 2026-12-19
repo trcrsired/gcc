@@ -209,6 +209,7 @@ static rtx alpha_emit_xfloating_compare (enum rtx_code *, rtx, rtx);
 static void alpha_handle_trap_shadows (void);
 static void alpha_align_insns (void);
 static void alpha_override_options_after_change (void);
+static bool alpha_use_lra_p (void);
 
 #if TARGET_ABI_OPEN_VMS
 static void alpha_write_linkage (FILE *, const char *);
@@ -591,6 +592,13 @@ alpha_option_override (void)
   else if (flag_pic == 2)
     target_flags &= ~MASK_SMALL_DATA;
 
+  /* Default to LRA on BWX targets, where it has been validated.  On non-BWX
+     targets QImode and HImode reloads still rely on the reload-only secondary
+     reload path that LRA does not yet drive (PR117185), so keep those on
+     reload until that is fixed.  An explicit -mlra/-mno-lra overrides this.  */
+  if (alpha_lra_p < 0)
+    alpha_lra_p = TARGET_BWX;
+
   alpha_override_options_after_change ();
 
   /* Register variables and functions with the garbage collector.  */
@@ -631,6 +639,14 @@ alpha_override_options_after_change (void)
     str_align_functions = "16";
 }
 
+/* Implement TARGET_LRA_P.  */
+
+static bool
+alpha_use_lra_p (void)
+{
+  return alpha_lra_p;
+}
+
 /* Returns 1 if VALUE is a mask that contains full bytes of zero or ones.  */
 
 int
@@ -790,8 +806,10 @@ alpha_in_small_data_p (const_tree exp)
   if (TREE_CODE (exp) == FUNCTION_DECL)
     return false;
 
-  /* COMMON symbols are never small data.  */
-  if (VAR_P (exp) && DECL_COMMON (exp))
+  /* COMMON symbols are never small data, nor is the decl for the ASan
+     $LASANPC label in the text section, which asan_emit_stack_protection
+     marks with DECL_INITIAL == decl.  */
+  if (VAR_P (exp) && (DECL_COMMON (exp) || DECL_INITIAL (exp) == exp))
     return false;
 
   if (VAR_P (exp) && DECL_SECTION_NAME (exp))
@@ -10285,6 +10303,10 @@ And in the noreturn case:
 static void
 alpha_file_start (void)
 {
+  /* JIT cleanup clears GTY scalars between compilations.  Relocation
+     sequence numbers must start at one for each assembly output.  */
+  alpha_next_sequence_number = 1;
+
   default_file_start ();
 
   fputs ("\t.set noreorder\n", asm_out_file);
@@ -10925,7 +10947,7 @@ alpha_c_mode_for_floating_type (enum tree_index ti)
 #endif
 
 #undef TARGET_LRA_P
-#define TARGET_LRA_P hook_bool_void_false
+#define TARGET_LRA_P alpha_use_lra_p
 
 #undef TARGET_LEGITIMATE_ADDRESS_P
 #define TARGET_LEGITIMATE_ADDRESS_P alpha_legitimate_address_p

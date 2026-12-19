@@ -248,7 +248,7 @@ adjust_debug_stmts (tree from, tree to, basic_block bb)
    presumably non-loop-closed references left over from other
    transformations.  */
 
-static void
+void
 adjust_phi_and_debug_stmts (gimple *update_phi, edge e, tree new_def)
 {
   tree orig_def = PHI_ARG_DEF_FROM_EDGE (update_phi, e);
@@ -681,6 +681,12 @@ vect_set_loop_controls_directly (class loop *loop, loop_vec_info loop_vinfo,
   tree test_index, test_limit, first_limit;
   if (might_wrap_p)
     {
+      /* This should never happen as either, this is a DECREMENTING_IV loop
+	 which is handled above, or it is a HSSR loop, where all but the
+	 base mask are handled by permutes, and the base mask overflow is
+	 avoided separately.  */
+      gcc_assert (LOOP_VINFO_IV_INCREMENT_INVARIANT_P (loop_vinfo));
+
       /* In principle the loop should stop iterating once the incremented
 	 IV reaches a value greater than or equal to:
 
@@ -709,7 +715,7 @@ vect_set_loop_controls_directly (class loop *loop, loop_vec_info loop_vinfo,
 	 COMPARE_TYPE.  */
       test_index = index_before_incr;
       tree adjust = gimple_convert (preheader_seq, compare_type,
-				    nitems_vf);
+				    nitems_step);
       if (nitems_skip)
 	adjust = gimple_build (preheader_seq, MINUS_EXPR, compare_type,
 			       adjust, nitems_skip);
@@ -724,9 +730,8 @@ vect_set_loop_controls_directly (class loop *loop, loop_vec_info loop_vinfo,
 	  /* The first vector iteration can handle at most NITEMS_STEP
 	     items.  NITEMS_STEP <= CONST_LIMIT, and adding
 	     NITEMS_SKIP to that cannot overflow.  */
-	  tree const_limit = build_int_cst (compare_type,
-					    LOOP_VINFO_VECT_FACTOR (loop_vinfo)
-					    * nitems_per_iter);
+	  tree const_limit
+	    = gimple_convert (preheader_seq, compare_type, nitems_step);
 	  first_limit = gimple_build (preheader_seq, MIN_EXPR, compare_type,
 				      nitems_total, const_limit);
 	  first_limit = gimple_build (preheader_seq, PLUS_EXPR, compare_type,
@@ -1010,14 +1015,23 @@ vect_set_loop_condition_partial_vectors (class loop *loop, edge exit_edge,
       cond_stmt
 	= gimple_build_cond (code, test_ctrl, zero_ctrl, NULL_TREE, NULL_TREE);
     }
-  /* The loop iterates (NITERS - 1) / VF + 1 times.
-     Subtract one from this to get the latch count.  */
-  tree step = build_int_cst (compare_type,
-			     LOOP_VINFO_VECT_FACTOR (loop_vinfo));
-  tree niters_minus_one = fold_build2 (PLUS_EXPR, compare_type, niters,
-				       build_minus_one_cst (compare_type));
-  loop->nb_iterations = fold_build2 (TRUNC_DIV_EXPR, compare_type,
-				     niters_minus_one, step);
+
+  poly_uint64 step;
+  if (vect_known_iv_increment (loop_vinfo, &step))
+    {
+      /* The loop iterates (NITERS - 1) / VF + 1 times.
+	 Subtract one from this to get the latch count.  */
+      tree step
+	= build_int_cst (compare_type, LOOP_VINFO_VECT_FACTOR (loop_vinfo));
+      tree niters_minus_one = fold_build2 (PLUS_EXPR, compare_type, niters,
+					   build_minus_one_cst (compare_type));
+      loop->nb_iterations
+	= fold_build2 (TRUNC_DIV_EXPR, compare_type, niters_minus_one, step);
+    }
+  else
+    /* With a loop variant IV step, its not possible to know the number of latch
+       executions.  */
+    loop->nb_iterations = NULL;
 
   return cond_stmt;
 }
@@ -1326,6 +1340,7 @@ vect_set_loop_condition_normal (loop_vec_info loop_vinfo, edge exit_edge,
 	 In both cases the loop limit is NITERS - STEP.  */
       gimple_seq seq = NULL;
       limit = force_gimple_operand (niters, &seq, true, NULL_TREE);
+      step = gimple_convert (&seq, TREE_TYPE (limit), step);
       limit = gimple_build (&seq, MINUS_EXPR, TREE_TYPE (limit), limit, step);
       if (seq)
 	{
@@ -1468,7 +1483,25 @@ vect_set_loop_condition (class loop *loop, edge loop_e, loop_vec_info loop_vinfo
       edge latch_exit_edge = make_edge (latch, loop_e->dest, exit_flags);
       latch_exit_edge->probability = loop_e->probability;
       latch_exit_edge->count () = loop_e->count ();
-      copy_phi_arg_into_existing_phi (loop_e, latch_exit_edge);
+
+      /* The header exit uses values from before the iteration.  The latch
+	 exit follows the body, so use the backedge values of header PHIs.  The
+	 earlier code in vect_do_peeling corrected the scalar IVs, but the line
+	 below still copies the old reduction values to the new exit.  Correct
+	 these by populating the redirect map with the backedge values before
+	 copying the PHIs.  */
+      for (gphi_iterator gsi = gsi_start_phis (loop->header);
+	   !gsi_end_p (gsi); gsi_next (&gsi))
+	{
+	  gphi *phi = gsi.phi ();
+	  auto locus = gimple_phi_arg_location_from_edge (phi, latch_e);
+	  redirect_edge_var_map_add (latch_exit_edge, gimple_phi_result (phi),
+				     PHI_ARG_DEF_FROM_EDGE (phi, latch_e),
+				     locus);
+	}
+
+      copy_phi_arg_into_existing_phi (loop_e, latch_exit_edge, true);
+
       if (gphi *vphi = get_virtual_phi (latch_exit_edge->dest))
 	SET_PHI_ARG_DEF_ON_EDGE (vphi, latch_exit_edge,
 				 get_live_virtual_operand_on_edge
@@ -1506,6 +1539,27 @@ vect_set_loop_condition (class loop *loop, edge loop_e, loop_vec_info loop_vinfo
 		     (gimple *) cond_stmt);
 }
 
+/* Associate CONTINUATION and any existing main-exit PHIs for PHI with the
+   original header result.  A header result can also feed another PHI's
+   latch.  In that case its live-out belongs to the defining PHI.  */
+
+static void
+slpeel_record_header_phi (hash_map<tree, tree> &header_phis,
+			  hash_map<tree, tree> &new_phi_args, gphi *phi,
+			  edge latch_e, tree continuation)
+{
+  tree header = gimple_phi_result (phi);
+  header_phis.put (continuation, header);
+
+  if (tree *name = new_phi_args.get (header))
+    header_phis.put (*name, header);
+
+  tree latch = PHI_ARG_DEF_FROM_EDGE (phi, latch_e);
+  if (tree *name = new_phi_args.get (latch))
+    if (!header_phis.get (*name))
+      header_phis.put (*name, header);
+}
+
 /* Given LOOP this function generates a new copy of it and puts it
    on E which is either the entry or exit of LOOP.  If SCALAR_LOOP is
    non-NULL, assume LOOP and SCALAR_LOOP are equivalent and copy the
@@ -1519,7 +1573,9 @@ vect_set_loop_condition (class loop *loop, edge loop_e, loop_vec_info loop_vinfo
    If UPDATED_DOMS is not NULL it is update with the list of basic blocks whose
    dominators were updated during the peeling.  When doing early break vectorization
    then LOOP_VINFO needs to be provided and is used to keep track of any newly created
-   memory references that need to be updated should we decide to vectorize.  */
+   memory references that need to be updated should we decide to vectorize.
+   When peeling an epilogue, record in HEADER_PHIS the original header PHI
+   for each continuation PHI and each IV live on the main exit.  */
 
 class loop *
 slpeel_tree_duplicate_loop_to_edge_cfg (class loop *loop, edge loop_exit,
@@ -1528,7 +1584,8 @@ slpeel_tree_duplicate_loop_to_edge_cfg (class loop *loop, edge loop_exit,
 					bool flow_loops,
 					vec<basic_block> *updated_doms,
 					bool uncounted_p, bool create_main_e,
-					bool redirect_exits)
+					bool redirect_exits,
+					hash_map<tree, tree> *header_phis)
 {
   class loop *new_loop;
   basic_block *new_bbs, *bbs, *pbbs;
@@ -1803,7 +1860,7 @@ slpeel_tree_duplicate_loop_to_edge_cfg (class loop *loop, edge loop_exit,
 		   !gsi_end_p (gsi_from) && !gsi_end_p (gsi_to);
 		   gsi_next (&gsi_from), gsi_next (&gsi_to))
 		{
-		  gimple *from_phi = gsi_stmt (gsi_from);
+		  gphi *from_phi = gsi_from.phi ();
 		  gimple *to_phi = gsi_stmt (gsi_to);
 
 		  /* When the vector loop is peeled then we need to use the
@@ -1842,6 +1899,10 @@ slpeel_tree_duplicate_loop_to_edge_cfg (class loop *loop, edge loop_exit,
 		     main and early exit values.  */
 		  tree new_res = copy_ssa_name (gimple_phi_result (from_phi));
 		  gphi *lcssa_phi = create_phi_node (new_res, new_preheader);
+		  if (header_phis)
+		    slpeel_record_header_phi (*header_phis, new_phi_args,
+					      from_phi, loop_latch_edge (loop),
+					      new_res);
 		  edge main_e = single_succ_edge (main_loop_exit_block);
 		  SET_PHI_ARG_DEF_ON_EDGE (lcssa_phi, main_e, new_arg);
 
@@ -1905,9 +1966,14 @@ slpeel_tree_duplicate_loop_to_edge_cfg (class loop *loop, edge loop_exit,
 		   !gsi_end_p (gsi_from) && !gsi_end_p (gsi_to);
 		   gsi_next (&gsi_from), gsi_next (&gsi_to))
 		{
-		  gimple *from_phi = gsi_stmt (gsi_from);
+		  gphi *from_phi = gsi_from.phi ();
 		  gimple *to_phi = gsi_stmt (gsi_to);
 		  tree new_arg;
+
+		  if (header_phis)
+		    slpeel_record_header_phi (*header_phis, new_phi_args,
+					      from_phi, loop_latch_edge (loop),
+					      gimple_phi_result (to_phi));
 
 		  /* Use the value on the exiting path.  When the exit is from
 		     the latch edge we want the post-iteration value on that
@@ -2102,7 +2168,9 @@ slpeel_tree_duplicate_loop_to_edge_cfg (class loop *loop, edge loop_exit,
 	{
 	  for (edge alt_e : loop_exits)
 	    {
-	      if ((alt_e == loop_exit) && !create_main_e)
+	      /* The prologue keeps a copy of the main exit only when it
+		 has a separate count exit and was copied from LOOP itself.  */
+	      if (alt_e == loop_exit && (!create_main_e || loop != scalar_loop))
 		continue;
 	      basic_block old_dom
 		= get_immediate_dominator (CDI_DOMINATORS, alt_e->dest);
@@ -2276,7 +2344,7 @@ find_loop_location (class loop *loop)
 /* Return true if the phi described by STMT_INFO defines an IV of the
    loop to be vectorized.  */
 
-static bool
+bool
 iv_phi_p (stmt_vec_info stmt_info)
 {
   gphi *phi = as_a <gphi *> (stmt_info->stmt);
@@ -2308,6 +2376,7 @@ vect_can_peel_nonlinear_iv_p (loop_vec_info loop_vinfo,
      See also PR113163,  PR114196 and PR114485.  */
   if (!LOOP_VINFO_VECT_FACTOR (loop_vinfo).is_constant ()
       || LOOP_VINFO_USING_PARTIAL_VECTORS_P (loop_vinfo)
+      || !LOOP_VINFO_IV_INCREMENT_INVARIANT_P (loop_vinfo)
       || (!LOOP_VINFO_NITERS_KNOWN_P (loop_vinfo)
 	  && induction_type != vect_step_op_neg))
     {
@@ -2462,7 +2531,6 @@ vect_can_advance_ivs_p (loop_vec_info loop_vinfo)
   return true;
 }
 
-
 /*   Function vect_update_ivs_after_vectorizer.
 
      "Advance" the induction variables of LOOP to the value they should take
@@ -2488,19 +2556,16 @@ vect_can_advance_ivs_p (loop_vec_info loop_vinfo)
                   The phi args associated with the edge UPDATE_E in the bb
                   UPDATE_E->dest are updated accordingly.
 
+     - HEADER_PHIS - Maps the renamed PHIs to their original header PHIs.
      - EARLY_EXIT_P - Indicates whether the exit is an early exit rather than
 		      the main latch exit.
 
-     Assumption 1: Like the rest of the vectorizer, this function assumes
-     a single loop exit that has a single predecessor.
+     Assumption 1: The update PHIs for IVs are fed by loop exit PHIs.
 
-     Assumption 2: The phi nodes in the LOOP header and in update_bb are
-     organized in the same order.
-
-     Assumption 3: The access function of the ivs is simple enough (see
+     Assumption 2: The access function of the ivs is simple enough (see
      vect_can_advance_ivs_p).  This assumption will be relaxed in the future.
 
-     Assumption 4: Exactly one of the successors of LOOP exit-bb is on a path
+     Assumption 3: Exactly one of the successors of LOOP exit-bb is on a path
      coming out of LOOP on which the ivs of LOOP are used (this is the path
      that leads to the epilog loop; other paths skip the epilog loop).  This
      path starts with the edge UPDATE_E, and its destination (denoted update_bb)
@@ -2509,10 +2574,10 @@ vect_can_advance_ivs_p (loop_vec_info loop_vinfo)
 
 static void
 vect_update_ivs_after_vectorizer (loop_vec_info loop_vinfo,
+				  hash_map<tree, tree> &header_phis,
 				  tree niters, edge update_e,
 				  bool early_exit_p)
 {
-  gphi_iterator gsi, gsi1;
   class loop *loop = LOOP_VINFO_LOOP (loop_vinfo);
   basic_block update_bb = update_e->dest;
   basic_block exit_bb = update_e->src;
@@ -2528,22 +2593,33 @@ vect_update_ivs_after_vectorizer (loop_vec_info loop_vinfo,
     }
   gimple_stmt_iterator last_gsi = gsi_last_bb (exit_bb);
 
-  for (gsi = gsi_start_phis (loop->header), gsi1 = gsi_start_phis (update_bb);
-       !gsi_end_p (gsi) && !gsi_end_p (gsi1);
-       gsi_next (&gsi), gsi_next (&gsi1))
+  for (gphi_iterator gsi = gsi_start_phis (update_bb);
+       !gsi_end_p (gsi); gsi_next (&gsi))
     {
       tree init_expr;
       tree step_expr;
       tree type;
       tree var, ni, ni_name;
 
-      gphi *phi = gsi.phi ();
-      gphi *phi1 = gsi1.phi ();
-      stmt_vec_info phi_info = loop_vinfo->lookup_stmt (phi);
+      gphi *update_phi = gsi.phi ();
+      tree exit_value = PHI_ARG_DEF_FROM_EDGE (update_phi, update_e);
+      if (TREE_CODE (exit_value) != SSA_NAME)
+	continue;
+
+      gphi *exit_phi = dyn_cast <gphi *> (SSA_NAME_DEF_STMT (exit_value));
+      if (!exit_phi || gimple_bb (exit_phi) != exit_bb)
+	continue;
+
+      tree *header = header_phis.get (gimple_phi_result (update_phi));
+      if (!header)
+	continue;
+
+      gphi *loop_phi = as_a<gphi *> (SSA_NAME_DEF_STMT (*header));
+      stmt_vec_info phi_info = loop_vinfo->lookup_stmt (loop_phi);
       if (dump_enabled_p ())
 	dump_printf_loc (MSG_NOTE, vect_location,
 			 "vect_update_ivs_after_vectorizer: phi: %G",
-			 (gimple *) phi);
+			 (gimple *) loop_phi);
 
       /* Skip reduction and virtual phis.  */
       if (!iv_phi_p (phi_info))
@@ -2554,7 +2630,7 @@ vect_update_ivs_after_vectorizer (loop_vec_info loop_vinfo,
 	  continue;
 	}
 
-      type = TREE_TYPE (gimple_phi_result (phi));
+      type = TREE_TYPE (gimple_phi_result (loop_phi));
       step_expr = STMT_VINFO_LOOP_PHI_EVOLUTION_PART (phi_info);
       step_expr = unshare_expr (step_expr);
 
@@ -2562,7 +2638,8 @@ vect_update_ivs_after_vectorizer (loop_vec_info loop_vinfo,
          of degree >= 2 or exponential.  */
       gcc_assert (!tree_is_chrec (step_expr));
 
-      init_expr = PHI_ARG_DEF_FROM_EDGE (phi, loop_preheader_edge (loop));
+      init_expr = PHI_ARG_DEF_FROM_EDGE (loop_phi,
+				     loop_preheader_edge (loop));
       gimple_seq stmts = NULL;
       enum vect_induction_op_type induction_type
 	= STMT_VINFO_LOOP_PHI_EVOLUTION_TYPE (phi_info);
@@ -2610,7 +2687,7 @@ vect_update_ivs_after_vectorizer (loop_vec_info loop_vinfo,
 	}
 
       /* Update the PHI argument on the requested edge.  */
-      adjust_phi_and_debug_stmts (phi1, update_e, ni_name);
+      adjust_phi_and_debug_stmts (update_phi, update_e, ni_name);
     }
 }
 
@@ -2632,11 +2709,9 @@ get_misalign_in_elems (gimple **seq, loop_vec_info loop_vinfo)
 
   bool negative = tree_int_cst_compare (DR_STEP (dr_info->dr),
 					size_zero_node) < 0;
-  tree offset = (negative
-		 ? size_int ((-TYPE_VECTOR_SUBPARTS (vectype) + 1)
-			     * TREE_INT_CST_LOW
-				 (TYPE_SIZE_UNIT (TREE_TYPE (vectype))))
-		 : size_zero_node);
+  tree offset
+    = size_int (vect_get_misalign_offset (negative, vectype, stmt_info,
+					  loop_vinfo));
   tree start_addr = vect_create_addr_base_for_vector_ref (loop_vinfo,
 							  stmt_info, seq,
 							  offset);
@@ -2650,8 +2725,7 @@ get_misalign_in_elems (gimple **seq, loop_vec_info loop_vinfo)
 					  build_int_cst (type, 1));
     }
 
-  HOST_WIDE_INT elem_size
-    = int_cst_value (TYPE_SIZE_UNIT (TREE_TYPE (vectype)));
+  auto elem_size = tree_to_uhwi (TYPE_SIZE_UNIT (TREE_TYPE (vectype)));
   tree elem_size_log = build_int_cst (type, exact_log2 (elem_size));
 
   /* Create:  misalign_in_bytes = addr & (target_align - 1).  */
@@ -2728,8 +2802,7 @@ vect_gen_prolog_loop_niters (loop_vec_info loop_vinfo,
     {
       tree misalign_in_elems = get_misalign_in_elems (&stmts, loop_vinfo);
       tree type = TREE_TYPE (misalign_in_elems);
-      HOST_WIDE_INT elem_size
-	= int_cst_value (TYPE_SIZE_UNIT (TREE_TYPE (vectype)));
+      auto elem_size = tree_to_uhwi (TYPE_SIZE_UNIT (TREE_TYPE (vectype)));
       /* We only do prolog peeling if the target alignment is known at compile
          time.  */
       poly_uint64 align_in_elems =
@@ -3004,7 +3077,6 @@ vect_gen_vector_loop_niters (loop_vec_info loop_vinfo, tree niters,
   tree ni_minus_gap, var;
   tree niters_vector, step_vector;
   tree type = niters ? TREE_TYPE (niters) : sizetype;
-  poly_uint64 vf = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
   edge pe = loop_preheader_edge (LOOP_VINFO_LOOP (loop_vinfo));
 
   /* With a counting exit before the loop body, the final scalar iteration
@@ -3034,8 +3106,8 @@ vect_gen_vector_loop_niters (loop_vec_info loop_vinfo, tree niters,
     ni_minus_gap = niters;
 
   /* To silence some unexpected warnings, simply initialize to 0. */
-  unsigned HOST_WIDE_INT const_vf = 0;
-  if (vf.is_constant (&const_vf)
+  unsigned int const_iv_increment = 0;
+  if (vect_known_const_iv_increment (loop_vinfo, &const_iv_increment)
       && !LOOP_VINFO_USING_PARTIAL_VECTORS_P (loop_vinfo)
       && LOOP_VINFO_IV_INCREMENT_INVARIANT_P (loop_vinfo))
     {
@@ -3046,7 +3118,7 @@ vect_gen_vector_loop_niters (loop_vec_info loop_vinfo, tree niters,
 	 overflow, we can generate niters / vf; otherwise we generate
 	 (niters - vf) / vf + 1 by using the fact that we know ratio
 	 will be at least one.  */
-      tree var_vf = build_int_cst (type, const_vf);
+      tree var_vf = build_int_cst (type, const_iv_increment);
       if (niters_no_overflow)
 	niters_vector = fold_build2 (TRUNC_DIV_EXPR, type, ni_minus_gap,
 				     var_vf);
@@ -3064,7 +3136,7 @@ vect_gen_vector_loop_niters (loop_vec_info loop_vinfo, tree niters,
   else
     {
       niters_vector = ni_minus_gap;
-      step_vector = build_int_cst (type, vf);
+      step_vector = LOOP_VINFO_IV_INCREMENT (loop_vinfo);
     }
 
   if (!is_gimple_val (niters_vector))
@@ -3080,6 +3152,9 @@ vect_gen_vector_loop_niters (loop_vec_info loop_vinfo, tree niters,
       if (stmts != NULL
 	  && integer_onep (step_vector))
 	{
+	  /* As step vector is 1, IV increment must be invariant.  */
+	  gcc_assert (LOOP_VINFO_IV_INCREMENT_INVARIANT_P (loop_vinfo));
+
 	  if (niters_no_overflow)
 	    {
 	      int_range<1> vr (type,
@@ -3087,20 +3162,21 @@ vect_gen_vector_loop_niters (loop_vec_info loop_vinfo, tree niters,
 			       wi::div_trunc (wi::max_value
 					      (TYPE_PRECISION (type),
 					       TYPE_SIGN (type)),
-					      const_vf,
+					      const_iv_increment,
 					      TYPE_SIGN (type)));
 	      set_range_info (niters_vector, vr);
 	    }
 	  /* For VF == 1 the vector IV might also overflow so we cannot
 	     assert a minimum value of 1.  */
-	  else if (const_vf > 1)
+	  else if (const_iv_increment > 1)
 	    {
 	      int_range<1> vr (type,
 			       wi::one (TYPE_PRECISION (type)),
 			       wi::rshift (wi::max_value (TYPE_PRECISION (type),
 							  TYPE_SIGN (type))
-					   - (const_vf - 1),
-					   exact_log2 (const_vf), TYPE_SIGN (type))
+					   - (const_iv_increment - 1),
+					   floor_log2 (const_iv_increment),
+					   TYPE_SIGN (type))
 			       + 1);
 	      set_range_info (niters_vector, vr);
 	    }
@@ -3118,22 +3194,50 @@ vect_gen_vector_loop_niters (loop_vec_info loop_vinfo, tree niters,
 tree
 vect_get_loop_iv_increment (loop_vec_info loop_vinfo)
 {
-  if (LOOP_VINFO_USING_SELECT_VL_P (loop_vinfo))
-    {
-      /* For now, set this as varying.
-	 Fill this in later when building the loop controls.  */
-      tree iv_increment = make_temp_ssa_name (sizetype, NULL, "iv_increment");
-
-      gcall *varying_call = gimple_build_call_internal (IFN_VARYING, 0);
-      gimple_call_set_lhs (varying_call, iv_increment);
-
-      gimple_stmt_iterator gsi = gsi_after_labels (loop_vinfo->loop->header);
-      gsi_insert_before (&gsi, varying_call, GSI_NEW_STMT);
-
-      return iv_increment;
-    }
-  else
+  if (LOOP_VINFO_IV_INCREMENT_INVARIANT_P (loop_vinfo))
     return build_int_cst (sizetype, LOOP_VINFO_VECT_FACTOR (loop_vinfo));
+
+  /* The loop controls will supply the selected length for this iteration.  */
+  return build_call_expr_internal_loc (UNKNOWN_LOCATION, IFN_VARYING, sizetype,
+				       0);
+}
+
+/* Emits any required statements for emitting the loop IV increment
+   for LOOP_VINFO and changes it to be an SSA node.
+
+   Additionally, if the STEP_VECTOR uses the IV increment value, modified it
+   to use the new variant iv increment SSA node.
+
+   Note, this must happen after loop versioning.  */
+
+void
+vect_force_iv_increment_to_gimple (loop_vec_info loop_vinfo, tree &step_vector)
+{
+  /* Emit the IV calculation.  */
+  gimple_seq force_iv_increment_seq = {};
+  tree iv_increment = create_tmp_var (sizetype, "iv_increment");
+  iv_increment
+    = force_gimple_operand (LOOP_VINFO_IV_INCREMENT (loop_vinfo),
+			    &force_iv_increment_seq, true, iv_increment);
+  if (step_vector == LOOP_VINFO_IV_INCREMENT (loop_vinfo))
+    step_vector = iv_increment;
+  else if (step_vector)
+    {
+      gimple_seq step_seq;
+      step_vector = force_gimple_operand (step_vector, &step_seq, true,
+					  NULL_TREE);
+      gimple_seq_add_seq (&force_iv_increment_seq, step_seq);
+    }
+
+  LOOP_VINFO_IV_INCREMENT (loop_vinfo) = iv_increment;
+
+  if (!force_iv_increment_seq)
+    return;
+
+  if (LOOP_VINFO_IV_INCREMENT_INVARIANT_P (loop_vinfo))
+    add_preheader_seq (LOOP_VINFO_LOOP (loop_vinfo), force_iv_increment_seq);
+  else
+    add_header_seq (LOOP_VINFO_LOOP (loop_vinfo), force_iv_increment_seq);
 }
 
 /* Given NITERS_VECTOR which is the number of iterations for vectorized
@@ -3147,14 +3251,18 @@ vect_gen_vector_loop_niters_mult_vf (loop_vec_info loop_vinfo,
 				     tree *niters_vector_mult_vf_ptr)
 {
   /* We should be using a step_vector of VF if VF is variable.  */
-  int vf = LOOP_VINFO_VECT_FACTOR (loop_vinfo).to_constant ();
+  unsigned int iv_increment;
+  bool const_iv_p = vect_known_const_iv_increment (loop_vinfo, &iv_increment);
+  gcc_assert (const_iv_p);
+
   tree type = TREE_TYPE (niters_vector);
-  tree tree_vf = build_int_cst (type, vf);
+  tree tree_iv_inc = build_int_cst (type, iv_increment);
   basic_block exit_bb = LOOP_VINFO_MAIN_EXIT (loop_vinfo)->dest;
+
 
   gcc_assert (niters_vector_mult_vf_ptr != NULL);
   tree niters_vector_mult_vf = fold_build2 (MULT_EXPR, type,
-					    niters_vector, tree_vf);
+					    niters_vector, tree_iv_inc);
 
   if (!is_gimple_val (niters_vector_mult_vf))
     {
@@ -3217,7 +3325,8 @@ vect_gen_vector_loop_niters_mult_vf (loop_vec_info loop_vinfo,
 static void
 slpeel_update_phi_nodes_for_guard1 (class loop *skip_loop,
 				    class loop *update_loop,
-				    edge guard_edge, edge merge_edge)
+				    edge guard_edge, edge merge_edge,
+				    hash_map<tree, tree> *header_phis = nullptr)
 {
   location_t merge_loc, guard_loc;
   edge orig_e = loop_preheader_edge (skip_loop);
@@ -3244,6 +3353,14 @@ slpeel_update_phi_nodes_for_guard1 (class loop *skip_loop,
       guard_loc = gimple_phi_arg_location_from_edge (orig_phi, orig_e);
       add_phi_arg (new_phi, merge_arg, merge_edge, merge_loc);
       add_phi_arg (new_phi, guard_arg, guard_edge, guard_loc);
+
+      /* The guard PHI now carries the continuation on MERGE_EDGE.  */
+      if (header_phis)
+	if (tree *header = header_phis->get (gimple_phi_result (update_phi)))
+	  {
+	    tree name = *header;
+	    header_phis->put (new_res, name);
+	  }
 
       /* Update phi in UPDATE_PHI.  */
       adjust_phi_and_debug_stmts (update_phi, update_e, new_res);
@@ -3386,20 +3503,7 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
     prolog_peeling = LOOP_VINFO_PEELING_FOR_ALIGNMENT (loop_vinfo);
 
   poly_uint64 vf = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
-  poly_uint64 bound_epilog = 0;
-  if (!LOOP_VINFO_USING_PARTIAL_VECTORS_P (loop_vinfo)
-      && LOOP_VINFO_PEELING_FOR_NITER (loop_vinfo))
-    bound_epilog += vf - 1;
-  if (LOOP_VINFO_PEELING_FOR_GAPS (loop_vinfo))
-    bound_epilog += 1;
-
-  /* For early breaks the scalar loop needs to execute at most VF times
-     to find the element that caused the break.  */
-  if (LOOP_VINFO_EARLY_BREAKS (loop_vinfo)
-      && (LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo)
-	  || LOOP_VINFO_EARLY_BREAKS_VECT_PEELED (loop_vinfo)))
-    bound_epilog = vf;
-
+  poly_uint64 bound_epilog = vect_epilog_peeling_bound (loop_vinfo);
   bool epilog_peeling = maybe_ne (bound_epilog, 0U);
   poly_uint64 bound_scalar = bound_epilog;
 
@@ -3482,6 +3586,14 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
   unsigned int lowest_vf = constant_lower_bound (vf);
   /* Prolog loop may be skipped.  */
   bool skip_prolog = (prolog_peeling != 0);
+
+  /* A peeled early-break loop tests its counted exit once without running
+     the body, so full vectors need one more scalar iteration.  */
+  auto min_niters = bound_prolog + bound_epilog;
+  if (LOOP_VINFO_EARLY_BREAKS_VECT_PEELED (loop_vinfo)
+      && !LOOP_VINFO_USING_PARTIAL_VECTORS_P (loop_vinfo))
+    min_niters += 1;
+
   /* Skip this loop to epilog when there are not enough iterations to enter this
      vectorized loop.  If true we should perform runtime checks on the NITERS
      to check whether we should skip the current vectorized loop.  If we know
@@ -3497,8 +3609,7 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
   bool skip_vector = false;
   if (!uncounted_p)
     skip_vector = (LOOP_VINFO_NITERS_KNOWN_P (loop_vinfo)
-		   ? maybe_lt (LOOP_VINFO_INT_NITERS (loop_vinfo),
-			       bound_prolog + bound_epilog)
+		   ? maybe_lt (LOOP_VINFO_INT_NITERS (loop_vinfo), min_niters)
 		   : (!LOOP_VINFO_USE_VERSIONING_WITHOUT_PEELING (loop_vinfo)
 		      || vect_epilogues));
 
@@ -3571,6 +3682,10 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
 
       gcc_assert (prolog);
       prolog->force_vectorize = false;
+      /* Assumptions are only versioned for the main exit, others might
+	 still be taken, so do not mislead later passes.  */
+      if (LOOP_VINFO_EARLY_BREAKS (loop_vinfo))
+	loop_constraint_clear (prolog, LOOP_C_FINITE);
 
       first_loop = prolog;
       reset_original_copy_tables ();
@@ -3632,9 +3747,11 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
 	}
       bool new_var_p = false;
       niters = vect_build_loop_niters (loop_vinfo, &new_var_p);
-      /* It's guaranteed that vector loop bound before vectorization is at
-	 least VF, so set range information for newly generated var.  */
-      if (new_var_p)
+      /* Without partial vectors, it's guaranteed that vector loop bound
+	 before vectorization is at least VF, so set range information for
+	 newly generated var.  */
+      if (new_var_p
+	  && !LOOP_VINFO_USING_PARTIAL_VECTORS_P (loop_vinfo))
 	{
 	  int_range<1> vr (type,
 			   wi::to_wide (build_int_cst (type, lowest_vf)),
@@ -3670,17 +3787,23 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
       edge epilog_e = vect_epilogues ? e : scalar_e;
       edge new_epilog_e = NULL;
       auto_vec<basic_block> doms;
+      hash_map<tree, tree> header_phis;
       bool early_break_peel_p = LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo);
       epilog
 	= slpeel_tree_duplicate_loop_to_edge_cfg (loop, e, epilog, epilog_e, e,
 						  &new_epilog_e, true, &doms,
 						  uncounted_p, false,
-						  early_break_peel_p);
+						  early_break_peel_p,
+						  &header_phis);
 
       LOOP_VINFO_EPILOGUE_MAIN_EXIT (loop_vinfo) = new_epilog_e;
       gcc_assert (epilog);
       gcc_assert (new_epilog_e);
       epilog->force_vectorize = false;
+      /* Assumptions are only versioned for the main exit, others might
+	 still be taken, so do not mislead later passes.  */
+      if (!vect_epilogues && LOOP_VINFO_EARLY_BREAKS (loop_vinfo))
+	loop_constraint_clear (epilog, LOOP_C_FINITE);
       bb_before_epilog = loop_preheader_edge (epilog)->src;
 
       /* Scalar version loop may be preferred.  In this case, add guard
@@ -3729,7 +3852,8 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
 		  set_immediate_dominator (CDI_DOMINATORS, bb, guard_bb);
 	    }
 
-	  slpeel_update_phi_nodes_for_guard1 (first_loop, epilog, guard_e, e);
+	  slpeel_update_phi_nodes_for_guard1 (first_loop, epilog, guard_e, e,
+					      &header_phis);
 
 	  /* Simply propagate profile info from guard_bb to guard_to which is
 	     a merge point of control flow.  */
@@ -3863,6 +3987,7 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
 	  gimple_call_set_lhs (tmp_call, tmp_niters_vf);
 	  auto header_gsi = gsi_after_labels (loop->header);
 	  gsi_insert_before (&header_gsi, tmp_call, GSI_SAME_STMT);
+	  LOOP_VINFO_EARLY_BRK_NITERS_VAR (loop_vinfo) = tmp_niters_vf;
 
 	  if (!(LOOP_VINFO_NITERS_UNCOUNTED_P (loop_vinfo)
 		&& get_loop_exit_edges (loop).length () == 1)
@@ -3880,17 +4005,16 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
 		    update_e = single_succ_edge (exit_bb);
 		    break;
 		  }
-	      vect_update_ivs_after_vectorizer (loop_vinfo, tmp_niters_vf,
-						update_e, true);
+	      vect_update_ivs_after_vectorizer (loop_vinfo, header_phis,
+						tmp_niters_vf, update_e,
+						true);
 	    }
 	  if (uncounted_p)
 	    vector_iters_vf = tmp_niters_vf;
-
-	  LOOP_VINFO_EARLY_BRK_NITERS_VAR (loop_vinfo) = tmp_niters_vf;
 	}
 
-      vect_update_ivs_after_vectorizer (loop_vinfo, vector_iters_vf,
-				       update_e, uncounted_p);
+      vect_update_ivs_after_vectorizer (loop_vinfo, header_phis, vector_iters_vf,
+					update_e, uncounted_p);
 
       /* Recalculate the dominators after adding the guard edge.  */
       if (LOOP_VINFO_EARLY_BREAKS (loop_vinfo))
@@ -3938,8 +4062,6 @@ vect_do_peeling (loop_vec_info loop_vinfo, tree niters, tree nitersm1,
       LOOP_VINFO_LOOP (epilogue_vinfo) = epilog;
       LOOP_VINFO_MAIN_EXIT (epilogue_vinfo)
 	= LOOP_VINFO_EPILOGUE_MAIN_EXIT (loop_vinfo);
-
-      loop_constraint_clear (epilog, LOOP_C_INFINITE);
 
       /* We now must calculate the number of NITERS performed by the previous
 	 loop and EPILOGUE_NITERS to be performed by the epilogue.  */
@@ -4094,10 +4216,9 @@ vect_create_cond_for_align_checks (loop_vec_info loop_vinfo,
       tree vectype = STMT_VINFO_VECTYPE (stmt_info);
       bool negative = tree_int_cst_compare
 	(DR_STEP (STMT_VINFO_DATA_REF (stmt_info)), size_zero_node) < 0;
-      tree offset = negative
-	? size_int ((-TYPE_VECTOR_SUBPARTS (vectype) + 1)
-		    * TREE_INT_CST_LOW (TYPE_SIZE_UNIT (TREE_TYPE (vectype))))
-	: size_zero_node;
+      tree offset
+	= size_int (vect_get_misalign_offset (negative, vectype, stmt_info,
+					      loop_vinfo));
 
       /* create: addr_tmp = (int)(address_of_first_vector) */
       addr_base =

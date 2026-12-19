@@ -42,13 +42,13 @@ along with GCC; see the file COPYING3.  If not see
 #define DEFINE_THREAD_MODEL
 #endif
 
-/* See i386/crtdll.h for an alternative definition. _INTEGRAL_MAX_BITS
-   is for compatibility with native compiler.  */
+/* _INTEGRAL_MAX_BITS and _MT are for compatibility with native compiler.  */
 #define EXTRA_OS_CPP_BUILTINS()					\
   do								\
     {								\
       builtin_define ("__MSVCRT__");				\
-      builtin_define ("__MINGW32__");			   	\
+      builtin_define ("__MINGW32__");				\
+      builtin_define ("_MT");					\
       builtin_define ("_WIN32");				\
       builtin_define_std ("WIN32");				\
       builtin_define_std ("WINNT");				\
@@ -91,35 +91,38 @@ along with GCC; see the file COPYING3.  If not see
 #undef NATIVE_SYSTEM_HEADER_COMPONENT
 #define NATIVE_SYSTEM_HEADER_COMPONENT "MINGW"
 
+#define MINGW32_CPP_SPEC \
+  "%{posix:-D_POSIX_SOURCE} " \
+  "%{" SPEC_PTHREAD1 ":-D_REENTRANT} " \
+  "%{mcrtdll=crtdll*:-U__MSVCRT__ -D__CRTDLL__} " \
+  "%{mcrtdll=msvcrt10*:-D__MSVCRT_VERSION__=0x100} " \
+  "%{mcrtdll=msvcrt20*:-D__MSVCRT_VERSION__=0x200} " \
+  "%{mcrtdll=msvcrt40*:-D__MSVCRT_VERSION__=0x400} " \
+  "%{mcrtdll=msvcr40*:-D__MSVCRT_VERSION__=0x400} " \
+  "%{mcrtdll=msvcrtd*:-D__MSVCRT_VERSION__=0x600} " \
+  "%{mcrtdll=msvcrt-os*:-D__MSVCRT_VERSION__=0x600} " \
+  "%{mcrtdll=msvcr70*:-D__MSVCRT_VERSION__=0x700} " \
+  "%{mcrtdll=msvcr71*:-D__MSVCRT_VERSION__=0x701} " \
+  "%{mcrtdll=msvcr80*:-D__MSVCRT_VERSION__=0x800} " \
+  "%{mcrtdll=msvcr90*:-D__MSVCRT_VERSION__=0x900} " \
+  "%{mcrtdll=msvcr100*:-D__MSVCRT_VERSION__=0xA00} " \
+  "%{mcrtdll=msvcr110*:-D__MSVCRT_VERSION__=0xB00} " \
+  "%{mcrtdll=msvcr120*:-D__MSVCRT_VERSION__=0xC00} " \
+  "%{mcrtdll=ucrt*:-D_UCRT} "
+
 #undef CPP_SPEC
-#define CPP_SPEC "%{posix:-D_POSIX_SOURCE} %{mthreads:-D_MT} " \
-		 "%{" SPEC_PTHREAD1 ":-D_REENTRANT} " \
-		 "%{" SPEC_PTHREAD2 ": } " \
-		 "%{mcrtdll=crtdll*:-U__MSVCRT__ -D__CRTDLL__} " \
-		 "%{mcrtdll=msvcrt10*:-D__MSVCRT_VERSION__=0x100} " \
-		 "%{mcrtdll=msvcrt20*:-D__MSVCRT_VERSION__=0x200} " \
-		 "%{mcrtdll=msvcrt40*:-D__MSVCRT_VERSION__=0x400} " \
-		 "%{mcrtdll=msvcr40*:-D__MSVCRT_VERSION__=0x400} " \
-		 "%{mcrtdll=msvcrtd*:-D__MSVCRT_VERSION__=0x600} " \
-		 "%{mcrtdll=msvcrt-os*:-D__MSVCRT_VERSION__=0x700} " \
-		 "%{mcrtdll=msvcr70*:-D__MSVCRT_VERSION__=0x700} " \
-		 "%{mcrtdll=msvcr71*:-D__MSVCRT_VERSION__=0x701} " \
-		 "%{mcrtdll=msvcr80*:-D__MSVCRT_VERSION__=0x800} " \
-		 "%{mcrtdll=msvcr90*:-D__MSVCRT_VERSION__=0x900} " \
-		 "%{mcrtdll=msvcr100*:-D__MSVCRT_VERSION__=0xA00} " \
-		 "%{mcrtdll=msvcr110*:-D__MSVCRT_VERSION__=0xB00} " \
-		 "%{mcrtdll=msvcr120*:-D__MSVCRT_VERSION__=0xC00} " \
-		 "%{mcrtdll=ucrt*:-D_UCRT} "
+#define CPP_SPEC MINGW32_CPP_SPEC
 
 /* For Windows applications, include more libraries, but always include
    kernel32.  */
+/* Note: Keep SPEC_PTHREAD2 referenced, otherwise it will be rejected by driver */
 #undef LIB_SPEC
 #define LIB_SPEC "%{pg:-lgmon} %{" SPEC_PTHREAD1 ":-lpthread} " \
 		 "%{" SPEC_PTHREAD2 ": } " \
 		 "%{mwindows:-lgdi32 -lcomdlg32} " \
-     "%{fvtable-verify=preinit:-lvtv -lpsapi; \
-        fvtable-verify=std:-lvtv -lpsapi} " \
-                 "-ladvapi32 -lshell32 -luser32 -lkernel32"
+		 "%{fvtable-verify=preinit:-lvtv -lpsapi; " \
+		 "  fvtable-verify=std:-lvtv -lpsapi} " \
+		 "-ladvapi32 -lshell32 -luser32 -lkernel32"
 
 /* Weak symbols do not get resolved if using a Windows dll import lib.
    Make the unwind registration references strong undefs.  */
@@ -191,16 +194,9 @@ along with GCC; see the file COPYING3.  If not see
 #ifndef SHARED_LIBGCC_SPEC
 # ifdef ENABLE_SHARED_LIBGCC
 #  define SHARED_LIBGCC_SPEC " \
-  %{static|static-libgcc:-lgcc -lgcc_eh} \
-  %{!static: \
-    %{!static-libgcc: \
-      %{!shared: \
-        %{!shared-libgcc:-lgcc -lgcc_eh} \
-        %{shared-libgcc:-lgcc_s -lgcc} \
-       } \
-      %{shared:-lgcc_s -lgcc} \
-     } \
-   } "
+  %{static|static-libgcc:-lgcc -lgcc_eh; \
+    shared|shared-libgcc:-lgcc_s -lgcc; \
+    :-lgcc -lgcc_eh} "
 # else
 #  define SHARED_LIBGCC_SPEC " -lgcc "
 # endif
@@ -212,7 +208,7 @@ along with GCC; see the file COPYING3.  If not see
 #endif
 #undef REAL_LIBGCC_SPEC
 #define REAL_LIBGCC_SPEC \
-  "%{mthreads:-lmingwthrd} -lmingw32 \
+   "-lmingw32 \
    " SHARED_LIBGCC_SPEC " \
    %{mcrtdll=crtdll*:-lcoldname} %{!mcrtdll=crtdll*:-lmoldname} \
    -lmingwex %{!mcrtdll=*:-lmsvcrt} %{mcrtdll=*:-l%*} \
@@ -220,12 +216,9 @@ along with GCC; see the file COPYING3.  If not see
 
 #undef STARTFILE_SPEC
 #define STARTFILE_SPEC " \
-  %{shared|mdll:%{mcrtdll=crtdll*:dllcrt1%O%s}} \
-  %{shared|mdll:%{!mcrtdll=crtdll*:dllcrt2%O%s}} \
-  %{!shared:%{!mdll:%{mcrtdll=crtdll*:crt1%O%s}}} \
-  %{!shared:%{!mdll:%{!mcrtdll=crtdll*:crt2%O%s}}} \
-  %{pg:%{mcrtdll=crtdll*:gcrt1%O%s}} \
-  %{pg:%{!mcrtdll=crtdll*:gcrt2%O%s}} \
+  %{shared|mdll:dllcrt2%O%s} \
+  %{!shared:%{!mdll:crt2%O%s}} \
+  %{pg:gcrt2%O%s} \
   crtbegin.o%s \
   %{fvtable-verify=none:%s; \
     fvtable-verify=preinit:vtv_start.o%s; \
@@ -280,13 +273,6 @@ do {						         \
 /* Define as short unsigned for compatibility with MS runtime.  */
 #undef WINT_TYPE
 #define WINT_TYPE "short unsigned int"
-
-/* mingw32 uses the  -mthreads option to enable thread support.  */
-#undef GOMP_SELF_SPECS
-#define GOMP_SELF_SPECS "%{fopenacc|fopenmp|%:gt(%{ftree-parallelize-loops=*:%*} 1): " \
-			"-mthreads -pthread}"
-#undef GTM_SELF_SPECS
-#define GTM_SELF_SPECS "%{fgnu-tm:-mthreads -pthread}"
 
 /* mingw32 atexit function is safe to use in shared libraries.  Use it
    to register C++ static destructors.  */

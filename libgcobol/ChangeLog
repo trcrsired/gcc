@@ -1,3 +1,132 @@
+2026-12-17  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (__gg__locale_time_from_seconds): Deblundered.
+
+2026-12-15  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (ftime_replace): Whitespace.
+	(__gg__combined_datetime): Align decimal points in addition; use
+	get_scaled_rdigits().
+	* libgcobol.cc (__gg__get_integer_binary_value): Make
+	get_scaled_rdigits global.
+	* libgcobol.h (get_scaled_rdigits): Likewise.
+
+2026-12-15  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (__gg__when_compiled): Use calculated string.
+
+2026-12-15  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (ftime_replace): Require time strings not to have
+	decimal points for the basic common time format.
+	(__gg__formatted_current_date): Likewise.
+	(__gg__formatted_date): Likewise.
+	(__gg__formatted_datetime): Likewise.
+	(__gg__formatted_time): Likewise.
+	(fill_cobol_tm): Likewise.
+	(__gg__test_formatted_datetime): Likewise.
+
+2026-12-11  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (__gg__numval_f): Handle both default decimal point
+	and DECIMAL IS COMMA.
+
+2026-12-09  Robert Dubner  <rdubner@symas.com>
+
+	* charmaps.cc (__gg__miconverter): Handle a pointer that might
+	default to nullptr.
+	* intrinsic.cc (mconvert_to_c_string): Eliminate redundant routine.
+	(is_zulu_format): Require the ZULU time indicator to be an uppercase
+	'Z'.
+	(__gg__formatted_current_date): Likewise.
+	(numval_c): Rewrite the state machine to work properly.
+	(__gg__numval_c): Accept ANYCASE parameter.
+	(__gg__test_numval_c): Likewise.
+	(gets_day_of_week): Flag 0 as error; accept 1..7.
+	(fill_cobol_tm): Rewrite the state machine.
+	(floating_format_tester): Rewrite the state machine.
+	(__gg__locale_date): Eliminate call to mconvert_to_c_string().
+	(__gg__locale_time): Likewise.
+
+2026-12-07  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (convert_to_zulu): Properly incorporate nanoseconds.
+	(__gg__factorial): Reject negative parameter.
+	(__gg__fraction_part): Handle floating-point and fixed-point
+	seperately.
+	(__gg__max): Keep leftmost of values that test equal.
+	(__gg__mod): Implement the logic according to the ISO specification.
+
+2026-12-04  Robert Dubner  <rdubner@symas.com>
+
+	* intrinsic.cc (floating_format_tester): Refine the state machine that
+	identifies formatting errors and the columns in which they are detected.
+
+2026-12-02  Richard Biener  <rguenther@suse.de>
+
+	PR cobol/129173
+	* configure.ac (LIBGCOBOL_VERSION): Bump to 3:0:0.
+	* configure: Re-generate.
+
+2026-11-20  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (is_alpha_a_number): Bug fix; calculate offset
+	properly.
+	(__gg__parser_set_conditional): Likewise
+	(__gg__match_exception): Match exact EC before category, and match
+	category before EC-ALL.
+
+2026-11-19  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.cc (__gg__refer_from_string): Accept correct value.
+
+2026-11-19  Robert Dubner  <rdubner@symas.com>
+
+	* libgcobol.map: __gg__char_national has been added to the map.
+	* unstring.cc (unstring_fixed): A bad input pointer is left
+	unchanged; the OVERFLOW flag is still being set.
+	* testsuite/perform-stack.cc: New test.
+	* testsuite/runpath.py: New test.
+
+2026-11-18  Robert Dubner  <rdubner@symas.com>
+
+	* unstring.cc (unstring_fixed): Keep the first listed delimiter when
+	matches start at the same position.
+
+2026-11-18  Robert Dubner  <rdubner@symas.com>
+
+	* unstring.cc (unstring_fixed): When checking for delimiters skip
+	any that are shorter than the current "winner".
+
+2026-11-16  Robert Dubner  <rdubner@symas.com>
+
+	* Makefile.in: Restore generated whitespace.
+
+2026-11-16  Robert Dubner  <rdubner@symas.com>
+
+	* Makefile.am: Add some tests to the build.
+	* Makefile.in: Regenerated.
+	* libgcobol.cc (struct perform_invocation_cleanup): struct for
+	run-time debugging information.
+	(static_assert): Check sizes and signatures.
+	(class perform_stack_update): Support for GDB logical PERFORM
+	backtrace.
+	(__gg__pseudo_return_push): Likewise.
+	(__gg__pseudo_return_pop): Likewise.
+	(__gg__debug_pseudo_return_bookmark): Likewise.
+	(__gg__pseudo_return_flush): Likewise.
+	(__gg__debug_perform_unwind): Likewise.
+	(__gg__allocate): module_name_stack moved elsewhere.
+	* libgcobol.map: New functions added.
+	* perform-stack.h: New file.
+
+2026-11-10  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	PR bootstrap/103459
+	* configure: Regenerate.
+	* configure.ac: Use AC_CANONICAL_TARGET instead of
+	AC_CANONICAL_SYSTEM.  Remove unneeded AC_SUBST(target_alias).
+
 2026-11-04  Pietro Monteiro  <pietro@sociotechnical.xyz>
 
 	PR bootstrap/103459

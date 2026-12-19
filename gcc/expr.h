@@ -309,6 +309,7 @@ extern rtx expand_expr_real_1 (tree, rtx, machine_mode,
 			       enum expand_modifier, rtx *, bool);
 extern rtx expand_expr_real_2 (const_sepops, rtx, machine_mode,
 			       enum expand_modifier);
+extern gassign *get_def_for_expr_class (tree, enum tree_code_class);
 extern rtx expand_expr_real_gassign (gassign *, rtx, machine_mode,
 				     enum expand_modifier modifier,
 				     rtx * = nullptr, bool = false);
@@ -341,12 +342,13 @@ extern tree byte_representation (tree, tree *, tree *, tree *);
 extern enum rtx_code convert_tree_comp_to_rtx (enum tree_code, int);
 extern enum tree_code maybe_optimize_mod_cmp (enum tree_code, tree *, tree *);
 extern void maybe_optimize_sub_cmp_0 (enum tree_code, tree *, tree *);
+extern enum tree_code maybe_optimize_cmp (enum tree_code, tree *, tree *);
 
 /* Two different ways of generating switch statements.  */
-extern bool try_casesi (tree, tree, tree, tree, rtx, rtx, rtx,
-			profile_probability);
-extern bool try_tablejump (tree, tree, tree, tree, rtx, rtx,
-			   profile_probability);
+extern bool try_casesi (tree, tree, tree, tree, rtx_code_label *,
+			rtx_code_label *, rtx_insn *, profile_probability);
+extern bool try_tablejump (tree, tree, tree, tree, rtx_code_label *,
+			   rtx_code_label *, profile_probability);
 
 extern bool safe_from_p (const_rtx, tree, int);
 
@@ -402,8 +404,9 @@ extern unsigned HOST_WIDE_INT
 gf2n_poly_long_div_quotient (unsigned HOST_WIDE_INT, unsigned short);
 
 /* Generate table-based CRC.  */
-extern void expand_crc_table_based (rtx, rtx, rtx, rtx, machine_mode);
-extern void expand_reversed_crc_table_based (rtx, rtx, rtx, rtx, machine_mode);
+extern void expand_crc_table_based (rtx, rtx, rtx, rtx, unsigned short);
+extern void expand_reversed_crc_table_based (rtx, rtx, rtx, rtx,
+					     unsigned short);
 
 /* Cache of the "extended" flag in the target's _BitInt description
    for use during expand.  */

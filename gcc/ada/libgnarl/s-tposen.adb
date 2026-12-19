@@ -1,10 +1,10 @@
 ------------------------------------------------------------------------------
 --                                                                          --
---                GNAT RUN-TIME LIBRARY (GNARL) COMPONENTS                  --
+--                 GNAT RUN-TIME LIBRARY (GNARL) COMPONENTS                 --
 --                                                                          --
---             SYSTEM.TASKING.PROTECTED_OBJECTS.SINGLE_ENTRY                --
+--              SYSTEM.TASKING.PROTECTED_OBJECTS.SINGLE_ENTRY               --
 --                                                                          --
---                                B o d y                                   --
+--                                 B o d y                                  --
 --                                                                          --
 --         Copyright (C) 1998-2026, Free Software Foundation, Inc.          --
 --                                                                          --

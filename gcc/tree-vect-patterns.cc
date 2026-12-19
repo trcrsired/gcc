@@ -483,7 +483,7 @@ vect_look_through_possible_promotion (vec_info *vinfo, tree op,
 	break;
 
       /* Continue with the input to the cast.  */
-      op = gimple_assign_rhs1 (def_stmt);
+      op = gimple_assign_rhs1 (assign);
       op_type = TREE_TYPE (op);
     }
   return res;
@@ -695,18 +695,38 @@ vect_widened_op_tree (vec_info *vinfo, stmt_vec_info stmt_info, tree_code code,
 		 not treating this as a leaf operand.  */
 	      max_nops += 1;
 
-	      /* Recursively process the definition of the operand.  */
+	      /* Recursively process the definition of the operand.  Use a
+		 fresh inner_type initialized to NULL_TREE so the recursive
+		 call cannot clobber the common_type already established by
+		 an earlier outer operand.  Merge the result afterward using
+		 the same joust logic as for leaf operands.  */
 	      stmt_vec_info def_stmt_info
 		= vect_get_internal_def (vinfo, this_unprom->op);
 
+	      tree inner_type = NULL_TREE;
 	      nops = vect_widened_op_tree (vinfo, def_stmt_info, code,
 					   widened_code, shift_p, max_nops,
-					   this_unprom, common_type,
+					   this_unprom, &inner_type,
 					   subtype);
 	      if (nops == 0)
 		return 0;
 
 	      max_nops -= nops;
+
+	      if (i == 0)
+		*common_type = inner_type;
+	      else if (!vect_joust_widened_type (type, inner_type, common_type))
+		{
+		  if (subtype)
+		    {
+		      if (TYPE_PRECISION (inner_type)
+			  > TYPE_PRECISION (*common_type))
+			*common_type = inner_type;
+		      *subtype = optab_vector_mixed_sign;
+		    }
+		  else
+		    return 0;
+		}
 	    }
 	  else
 	    {
@@ -1235,9 +1255,10 @@ vect_recog_cond_expr_convert_pattern (vec_info *vinfo,
      [S6  prod = (TYPE2) prod;  #optional]
      S7  sum_1 = prod + sum_0;
 
-   where 'TYPE1' is exactly double the size of type 'type1a' and 'type1b',
-   the sign of 'TYPE1' must be one of 'type1a' or 'type1b' but the sign of
-   'type1a' and 'type1b' can differ.
+   For integer reductions, 'TYPE1' is exactly double the size of 'type1a'
+   and 'type1b', and its sign must match one of them.  Floating-point
+   reductions require matching input types at most half the width of TYPE1,
+   with the inputs converted before multiplication, and TYPE2 the same as TYPE1.
 
    Input:
 
@@ -1278,8 +1299,8 @@ vect_recog_dot_prod_pattern (vec_info *vinfo,
           DDPROD = (TYPE2) DPROD;
           sum_1 = DDPROD + sum_0;
      In which
-     - DX is double the size of X
-     - DY is double the size of Y
+     - DX and DY are at least twice as wide as X and Y (exactly twice for
+       integers).
      - DX, DY, DPROD all have the same type but the sign
        between X, Y and DPROD can differ.
      - sum is the same size of DPROD or bigger
@@ -1302,32 +1323,67 @@ vect_recog_dot_prod_pattern (vec_info *vinfo,
 
   type = TREE_TYPE (gimple_get_lhs (last_stmt));
 
+  /* So far so good.  Since LAST_STMT is a summation reduction, OPRND1 is
+     the reduction variable defined by a loop-header phi.  OPRND0 is the
+     value added to it, which must come from a multiplication.  For integer
+     reductions, first look through a possible promotion of OPRND0.  */
+  bool float_p = SCALAR_FLOAT_TYPE_P (type);
+  enum optab_subtype subtype = optab_vector;
   vect_unpromoted_value unprom_mult;
-  oprnd0 = vect_look_through_possible_promotion (vinfo, oprnd0, &unprom_mult);
-
-  /* So far so good.  Since last_stmt was detected as a (summation) reduction,
-     we know that oprnd1 is the reduction variable (defined by a loop-header
-     phi), and oprnd0 is an ssa-name defined by a stmt in the loop body.
-     Left to check that oprnd0 is defined by a (widen_)mult_expr  */
-  if (!oprnd0)
+  if (!float_p)
+    oprnd0 = vect_look_through_possible_promotion (vinfo, oprnd0, &unprom_mult);
+  if (!oprnd0 || TREE_CODE (oprnd0) != SSA_NAME)
     return NULL;
 
   stmt_vec_info mult_vinfo = vect_get_internal_def (vinfo, oprnd0);
   if (!mult_vinfo)
     return NULL;
 
-  /* FORNOW.  Can continue analyzing the def-use chain when this stmt in a phi
-     inside the loop (in case we are analyzing an outer-loop).  */
+  /* FORNOW.  We could continue following the def-use chain if this statement
+     is a phi inside the loop, as when analyzing an outer loop.  */
   vect_unpromoted_value unprom0[2];
-  enum optab_subtype subtype = optab_vector;
-  if (!vect_widened_op_tree (vinfo, mult_vinfo, MULT_EXPR, WIDEN_MULT_EXPR,
-			     false, 2, unprom0, &half_type, &subtype))
+  if (float_p)
+    {
+      /* Require multiplication of two directly promoted floating-point
+	 inputs.  A product rounded before promotion is not equivalent.  */
+      gassign *mult = dyn_cast <gassign *> (mult_vinfo->stmt);
+      if (!mult || gimple_assign_rhs_code (mult) != MULT_EXPR)
+	return NULL;
+
+      for (unsigned int i = 0; i < 2; ++i)
+	{
+	  tree op = gimple_op (mult, i + 1);
+	  stmt_vec_info cast_info
+	    = (TREE_CODE (op) == SSA_NAME
+	       ? vect_get_internal_def (vinfo, op) : NULL);
+	  gassign *cast
+	    = cast_info ? dyn_cast <gassign *> (cast_info->stmt) : NULL;
+	  if (!cast || !CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (cast)))
+	    return NULL;
+
+	  op = gimple_assign_rhs1 (cast);
+	  tree op_type = TREE_TYPE (op);
+	  vect_def_type dt;
+	  if (TREE_CODE (op) != SSA_NAME
+	      || !SCALAR_FLOAT_TYPE_P (op_type)
+	      || TYPE_PRECISION (op_type) * 2 > TYPE_PRECISION (type)
+	      || !vect_is_simple_use (op, vinfo, &dt))
+	    return NULL;
+	  unprom0[i].set_op (op, dt, cast_info);
+	}
+      half_type = unprom0[0].type;
+      if (!types_compatible_p (half_type, unprom0[1].type))
+	return NULL;
+    }
+  else if (!vect_widened_op_tree (vinfo, mult_vinfo, MULT_EXPR, WIDEN_MULT_EXPR,
+				false, 2, unprom0, &half_type, &subtype))
     return NULL;
 
-  /* If there are two widening operations, make sure they agree on the sign
-     of the extension.  The result of an optab_vector_mixed_sign operation
-     is signed; otherwise, the result has the same sign as the operands.  */
-  if (TYPE_PRECISION (unprom_mult.type) != TYPE_PRECISION (type)
+  /* If there are two integer widening operations, make sure they agree on
+     the sign of the extension.  The result of an optab_vector_mixed_sign
+     operation is signed; otherwise, it has the same sign as the operands.  */
+  if (!float_p
+      && TYPE_PRECISION (unprom_mult.type) != TYPE_PRECISION (type)
       && (subtype == optab_vector_mixed_sign
 	  ? TYPE_UNSIGNED (unprom_mult.type)
 	  : TYPE_SIGN (unprom_mult.type) != TYPE_SIGN (half_type)))
@@ -1963,7 +2019,26 @@ vect_recog_ctz_ffs_pattern (vec_info *vinfo, stmt_vec_info stmt_vinfo,
   if (ifnnew == IFN_LAST)
     return NULL;
 
+  /* Only .FFS (X) = .CTZ (X) + 1 can be part of a reduction, and only
+     if the result for zero needs no select.  */
+  if (vect_is_reduction (stmt_vinfo)
+      && (ifnnew != IFN_CTZ
+	  || (defined_at_zero
+	      && (!defined_at_zero_new || val != val_new + 1))))
+    return NULL;
+
   vect_pattern_detected ("vec_recog_ctz_ffs_pattern", call_stmt);
+
+  /* .CLZ, .CTZ and .POPCOUNT take an unsigned argument.  */
+  if (!TYPE_UNSIGNED (rhs_type))
+    {
+      rhs_type = unsigned_type_for (rhs_type);
+      vec_rhs_type = get_vectype_for_scalar_type (vinfo, rhs_type);
+      new_var = vect_recog_temp_ssa_var (rhs_type, NULL);
+      pattern_stmt = gimple_build_assign (new_var, NOP_EXPR, rhs_oprnd);
+      append_pattern_def_seq (vinfo, stmt_vinfo, pattern_stmt, vec_rhs_type);
+      rhs_oprnd = new_var;
+    }
 
   val_cmp = val_new;
   if ((ifnnew == IFN_CLZ
@@ -1973,25 +2048,11 @@ vect_recog_ctz_ffs_pattern (vec_info *vinfo, stmt_vec_info stmt_vinfo,
        && val_new == prec)
       || (ifnnew == IFN_POPCOUNT && ifn == IFN_CTZ))
     {
-      if (vect_is_reduction (stmt_vinfo))
-	return NULL;
-
       /* .CTZ (X) = PREC - .CLZ ((X - 1) & ~X)
 	 .CTZ (X) = .POPCOUNT ((X - 1) & ~X).  */
       if (ifnnew == IFN_CLZ)
 	sub = prec;
       val_cmp = prec;
-
-      if (!TYPE_UNSIGNED (rhs_type))
-	{
-	  rhs_type = unsigned_type_for (rhs_type);
-	  vec_rhs_type = get_vectype_for_scalar_type (vinfo, rhs_type);
-	  new_var = vect_recog_temp_ssa_var (rhs_type, NULL);
-	  pattern_stmt = gimple_build_assign (new_var, NOP_EXPR, rhs_oprnd);
-	  append_pattern_def_seq (vinfo, stmt_vinfo, pattern_stmt,
-				  vec_rhs_type);
-	  rhs_oprnd = new_var;
-	}
 
       tree m1 = vect_recog_temp_ssa_var (rhs_type, NULL);
       pattern_stmt = gimple_build_assign (m1, PLUS_EXPR, rhs_oprnd,
@@ -2014,9 +2075,6 @@ vect_recog_ctz_ffs_pattern (vec_info *vinfo, stmt_vec_info stmt_vinfo,
     }
   else if (ifnnew == IFN_CLZ)
     {
-      if (vect_is_reduction (stmt_vinfo))
-	return NULL;
-
       /* .CTZ (X) = (PREC - 1) - .CLZ (X & -X)
 	 .FFS (X) = PREC - .CLZ (X & -X).  */
       sub = prec - (ifn == IFN_CTZ);
@@ -2036,9 +2094,6 @@ vect_recog_ctz_ffs_pattern (vec_info *vinfo, stmt_vec_info stmt_vinfo,
     }
   else if (ifnnew == IFN_POPCOUNT)
     {
-      if (vect_is_reduction (stmt_vinfo))
-	return NULL;
-
       /* .CTZ (X) = PREC - .POPCOUNT (X | -X)
 	 .FFS (X) = (PREC + 1) - .POPCOUNT (X | -X).  */
       sub = prec + (ifn == IFN_FFS);
@@ -2061,11 +2116,6 @@ vect_recog_ctz_ffs_pattern (vec_info *vinfo, stmt_vec_info stmt_vinfo,
       /* .FFS (X) = .CTZ (X) + 1.  */
       add = 1;
       val_cmp++;
-
-      if (vect_is_reduction (stmt_vinfo)
-	  && defined_at_zero
-	  && (!defined_at_zero_new || val != val_cmp))
-	return NULL;
     }
 
   /* Create B = .IFNNEW (A).  */
@@ -2331,12 +2381,22 @@ vect_recog_popcount_clz_ctz_ffs_pattern (vec_info *vinfo,
 			 call_stmt);
 
   tree orig_lhs_type = lhs_type;
-  gimple *cast_stmt = NULL;
   if (!type_has_mode_precision_p (lhs_type))
+    lhs_type = TREE_TYPE (vec_type);
+  tree arg_type = (lhs_type != orig_lhs_type
+		   ? lhs_type : TREE_TYPE (unprom_diff.op));
+  /* .CLZ, .CTZ and .POPCOUNT take an unsigned argument.  */
+  if (ifn != IFN_FFS && !TYPE_UNSIGNED (arg_type))
+    arg_type = unsigned_type_for (arg_type);
+  gassign *cast_stmt = NULL;
+  tree arg_vectype = vec_type;
+  if (arg_type != TREE_TYPE (unprom_diff.op))
     {
-      lhs_type = TREE_TYPE (vec_type);
+      arg_vectype = get_vectype_for_scalar_type (vinfo, arg_type);
+      if (!arg_vectype)
+	return NULL;
       cast_stmt
-	= gimple_build_assign (vect_recog_temp_ssa_var (lhs_type, NULL),
+	= gimple_build_assign (vect_recog_temp_ssa_var (arg_type, NULL),
 			       NOP_EXPR, unprom_diff.op);
       unprom_diff.op = gimple_assign_lhs (cast_stmt);
     }
@@ -2371,6 +2431,9 @@ vect_recog_popcount_clz_ctz_ffs_pattern (vec_info *vinfo,
     dump_printf_loc (MSG_NOTE, vect_location,
 		     "created pattern stmt: %G", pattern_stmt);
 
+  if (cast_stmt && supported)
+    append_pattern_def_seq (vinfo, stmt_vinfo, cast_stmt, arg_vectype);
+
   if (addend)
     {
       gcc_assert (supported);
@@ -2388,15 +2451,13 @@ vect_recog_popcount_clz_ctz_ffs_pattern (vec_info *vinfo,
       if (pattern_stmt == NULL)
 	return NULL;
       if (cast_stmt)
-	append_pattern_def_seq (vinfo, stmt_vinfo, cast_stmt, vec_type);
+	append_pattern_def_seq (vinfo, stmt_vinfo, cast_stmt, arg_vectype);
       if (gimple_seq seq = STMT_VINFO_PATTERN_DEF_SEQ (new_stmt_info))
 	{
 	  gimple_seq *pseq = &STMT_VINFO_PATTERN_DEF_SEQ (stmt_vinfo);
 	  gimple_seq_add_seq_without_update (pseq, seq);
 	}
     }
-  else if (cast_stmt)
-    append_pattern_def_seq (vinfo, stmt_vinfo, cast_stmt, vec_type);
 
   if (zero_val)
     {
@@ -2413,7 +2474,7 @@ vect_recog_popcount_clz_ctz_ffs_pattern (vec_info *vinfo,
 				  fold_convert (lhs_type, zero_val));
     }
 
-  if (cast_stmt)
+  if (lhs_type != orig_lhs_type)
     {
       append_pattern_def_seq (vinfo, stmt_vinfo, pattern_stmt, vec_type);
       tree ret_var = vect_recog_temp_ssa_var (orig_lhs_type, NULL);
@@ -2760,10 +2821,11 @@ static gimple *
 vect_recog_bitfield_ref_pattern (vec_info *vinfo, stmt_vec_info stmt_info,
 				 tree *type_out)
 {
-  gimple *bf_stmt = NULL;
+  gassign *bf_stmt = NULL;
   tree lhs = NULL_TREE;
   tree ret_type = NULL_TREE;
   gimple *stmt = STMT_VINFO_STMT (stmt_info);
+  auto assign = dyn_cast<gassign *> (stmt);
   if (gcond *cond_stmt = dyn_cast <gcond *> (stmt))
     {
       tree op = gimple_cond_lhs (cond_stmt);
@@ -2773,11 +2835,11 @@ vect_recog_bitfield_ref_pattern (vec_info *vinfo, stmt_vec_info stmt_info,
       if (TREE_CODE (gimple_cond_rhs (cond_stmt)) != INTEGER_CST)
 	return NULL;
     }
-  else if (is_gimple_assign (stmt)
-	   && CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (stmt))
-	   && TREE_CODE (gimple_assign_rhs1 (stmt)) == SSA_NAME)
+  else if (assign
+	   && CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (assign))
+	   && TREE_CODE (gimple_assign_rhs1 (assign)) == SSA_NAME)
     {
-      gimple *second_stmt = SSA_NAME_DEF_STMT (gimple_assign_rhs1 (stmt));
+      gimple *second_stmt = SSA_NAME_DEF_STMT (gimple_assign_rhs1 (assign));
       bf_stmt = dyn_cast <gassign *> (second_stmt);
       lhs = gimple_assign_lhs (stmt);
       ret_type = TREE_TYPE (lhs);
@@ -3275,11 +3337,14 @@ vect_recog_over_widening_pattern (vec_info *vinfo,
   tree new_type = build_nonstandard_integer_type (new_precision, unsigned_p);
 
   /* If we're truncating an operation, we need to make sure that we
-     don't introduce new undefined overflow.  The codes tested here are
+     don't introduce new signed overflow.  The codes tested here are
      a subset of those accepted by vect_truncatable_operation_p.  */
   tree op_type = new_type;
-  if (TYPE_OVERFLOW_UNDEFINED (new_type)
-      && (code == PLUS_EXPR || code == MINUS_EXPR || code == MULT_EXPR))
+  if (!TYPE_OVERFLOW_WRAPS (new_type)
+      && (code == PLUS_EXPR
+	  || code == MINUS_EXPR
+	  || code == MULT_EXPR
+	  || code == NEGATE_EXPR))
     op_type = build_nonstandard_integer_type (new_precision, true);
 
   tree new_vectype = get_vectype_for_scalar_type (vinfo, new_type);
@@ -3482,6 +3547,13 @@ vect_recog_mulhs_pattern (vec_info *vinfo,
       (target_precision, TYPE_UNSIGNED (new_type));
 
   unsigned mult_precision = TYPE_PRECISION (new_type);
+
+  /* The internal functions return the high half of the full product of
+     two MULT_PRECISION-bit values.  That is the shifted result only if
+     the product is computed in a type of exactly twice that width.  */
+  if (TYPE_PRECISION (lhs_type) != 2 * mult_precision)
+    return NULL;
+
   internal_fn ifn;
   /* Check that the scaling factor is expected.  Instead of
      target_precision, we should use the one that we actually
@@ -3606,7 +3678,7 @@ vect_recog_average_pattern (vec_info *vinfo,
      replacing 2N RSHIFT_EXPRs and N VEC_PACK_*s with N IFN_AVG_*s.  */
   internal_fn ifn = IFN_AVG_FLOOR;
   vect_unpromoted_value unprom[3];
-  tree new_type;
+  tree new_type = NULL_TREE;
   unsigned int nops = vect_widened_op_tree (vinfo, plus_stmt_info, PLUS_EXPR,
 					    IFN_VEC_WIDEN_PLUS, false, 3,
 					    unprom, &new_type);
@@ -4208,12 +4280,12 @@ vect_recog_vector_vector_shift_pattern (vec_info *vinfo,
 					stmt_vec_info stmt_vinfo,
 					tree *type_out)
 {
-  gimple *last_stmt = stmt_vinfo->stmt;
+  auto last_stmt = dyn_cast<gassign *> (stmt_vinfo->stmt);
   tree oprnd0, oprnd1, lhs, var;
   gimple *pattern_stmt;
   enum tree_code rhs_code;
 
-  if (!is_gimple_assign (last_stmt))
+  if (!last_stmt)
     return NULL;
 
   rhs_code = gimple_assign_rhs_code (last_stmt);
@@ -4644,11 +4716,11 @@ static gimple *
 vect_recog_mult_pattern (vec_info *vinfo,
 			 stmt_vec_info stmt_vinfo, tree *type_out)
 {
-  gimple *last_stmt = stmt_vinfo->stmt;
   tree oprnd0, oprnd1, vectype, itype;
   gimple *pattern_stmt;
 
-  if (!is_gimple_assign (last_stmt))
+  auto *last_stmt = dyn_cast<gassign *> (stmt_vinfo->stmt);
+  if (!last_stmt)
     return NULL;
 
   if (gimple_assign_rhs_code (last_stmt) != MULT_EXPR)
@@ -4750,9 +4822,9 @@ static gimple *
 vect_recog_sat_add_pattern (vec_info *vinfo, stmt_vec_info stmt_vinfo,
 			    tree *type_out)
 {
-  gimple *last_stmt = STMT_VINFO_STMT (stmt_vinfo);
+  auto last_stmt = dyn_cast<gassign *> (STMT_VINFO_STMT (stmt_vinfo));
 
-  if (!is_gimple_assign (last_stmt))
+  if (!last_stmt)
     return NULL;
 
   tree ops[2];
@@ -4941,9 +5013,9 @@ static gimple *
 vect_recog_sat_trunc_pattern (vec_info *vinfo, stmt_vec_info stmt_vinfo,
 			      tree *type_out)
 {
-  gimple *last_stmt = STMT_VINFO_STMT (stmt_vinfo);
+  auto last_stmt = dyn_cast<gassign *> (STMT_VINFO_STMT (stmt_vinfo));
 
-  if (!is_gimple_assign (last_stmt))
+  if (!last_stmt)
     return NULL;
 
   tree ops[1];
@@ -5359,16 +5431,16 @@ static gimple *
 vect_recog_divmod_pattern (vec_info *vinfo,
 			   stmt_vec_info stmt_vinfo, tree *type_out)
 {
-  gimple *last_stmt = stmt_vinfo->stmt;
   tree oprnd0, oprnd1, vectype, itype, cond;
   gimple *pattern_stmt = NULL;
-  gimple *def_stmt = NULL;
+  gassign *def_stmt = NULL;
   enum tree_code rhs_code;
   optab optab;
   tree q, cst;
   int prec;
 
-  if (!is_gimple_assign (last_stmt)
+  auto *last_stmt = dyn_cast<gassign *> (stmt_vinfo->stmt);
+  if (!last_stmt
       /* The pattern will disrupt the reduction chain with multiple uses.  */
       || vect_is_reduction (stmt_vinfo))
     return NULL;
@@ -5935,12 +6007,12 @@ static gimple *
 vect_recog_mod_var_pattern (vec_info *vinfo,
 			    stmt_vec_info stmt_vinfo, tree *type_out)
 {
-  gimple *last_stmt = STMT_VINFO_STMT (stmt_vinfo);
   tree oprnd0, oprnd1, vectype, itype;
   gimple *pattern_stmt, *def_stmt;
   enum tree_code rhs_code;
 
-  if (!is_gimple_assign (last_stmt) || vect_is_reduction (stmt_vinfo))
+  auto *last_stmt = dyn_cast<gassign *> (STMT_VINFO_STMT (stmt_vinfo));
+  if (!last_stmt || vect_is_reduction (stmt_vinfo))
     return NULL;
 
   rhs_code = gimple_assign_rhs_code (last_stmt);
@@ -6193,12 +6265,12 @@ static gimple *
 vect_recog_bool_pattern (vec_info *vinfo,
 			 stmt_vec_info stmt_vinfo, tree *type_out)
 {
-  gimple *last_stmt = stmt_vinfo->stmt;
+  auto last_stmt = dyn_cast<gassign *> (stmt_vinfo->stmt);
   enum tree_code rhs_code;
   tree var, lhs, rhs, vectype;
   gimple *pattern_stmt;
 
-  if (!is_gimple_assign (last_stmt))
+  if (!last_stmt)
     return NULL;
 
   var = gimple_assign_rhs1 (last_stmt);
@@ -6482,6 +6554,14 @@ vect_recog_mask_conversion_pattern (vec_info *vinfo,
       if (mask_argno < 0)
 	return NULL;
 
+      /* These calls reduce a vector mask to one scalar value.  The mask
+	 cannot be converted using the scalar result's vector type.  */
+      if (ifn == IFN_COND_COUNT_ACTIVE
+	  || ifn == IFN_COND_LEN_COUNT_ACTIVE
+	  || ifn == IFN_COND_INDEX_FIRST_ACTIVE
+	  || ifn == IFN_COND_LEN_INDEX_FIRST_ACTIVE)
+	return NULL;
+
       bool store_p = internal_store_fn_p (ifn);
       bool load_p = internal_store_fn_p (ifn);
       if (store_p)
@@ -6545,13 +6625,14 @@ vect_recog_mask_conversion_pattern (vec_info *vinfo,
       return pattern_stmt;
     }
 
-  if (!is_gimple_assign (last_stmt))
+  auto assign = dyn_cast<gassign *> (last_stmt);
+  if (!assign)
     return NULL;
 
   gimple *pattern_stmt;
-  lhs = gimple_assign_lhs (last_stmt);
-  rhs1 = gimple_assign_rhs1 (last_stmt);
-  rhs_code = gimple_assign_rhs_code (last_stmt);
+  lhs = gimple_assign_lhs (assign);
+  rhs1 = gimple_assign_rhs1 (assign);
+  rhs_code = gimple_assign_rhs_code (assign);
 
   /* Check for cond expression requiring mask conversion.  */
   if (rhs_code == COND_EXPR)
@@ -7088,6 +7169,14 @@ vect_determine_min_output_precision_1 (vec_info *vinfo,
 	  && use->use != gimple_assign_rhs2_ptr (assign)
 	  && use->use != gimple_assign_rhs3_ptr (assign))
 	return false;
+      /* The input precision recorded for shifts applies only to the
+	 shifted value, not the shift amount.  */
+      gassign *use_assign = dyn_cast <gassign *> (use_stmt);
+      if (use_assign
+	  && (gimple_assign_rhs_code (use_assign) == LSHIFT_EXPR
+	      || gimple_assign_rhs_code (use_assign) == RSHIFT_EXPR)
+	  && use->use != gimple_assign_rhs1_ptr (use_assign))
+	return false;
       precision = MAX (precision, use_stmt_info->min_input_precision);
     }
 
@@ -7255,7 +7344,12 @@ vect_determine_precisions_from_range (stmt_vec_info stmt_info, gassign *stmt)
 		     value_precision, (gimple *) stmt);
 
   vect_set_operation_type (stmt_info, type, value_precision, sign);
-  vect_set_min_input_precision (stmt_info, type, value_precision);
+  /* Non-truncatable operations like division depend on all bits of their
+     inputs if the operation itself is not narrowed - which we cannot
+     guarantee if doing BB vectorization.  So do not claim that only
+     VALUE_PRECISION bits of the inputs are needed.  */
+  if (vect_truncatable_operation_p (code))
+    vect_set_min_input_precision (stmt_info, type, value_precision);
 }
 
 /* Use information about the users of STMT's result to decide whether

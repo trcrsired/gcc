@@ -73,7 +73,7 @@ proc asan_link_flags_1 { paths lib need_stdcxx} {
     set shlib_ext [get_shlib_extension]
     set ${lib}_saved_library_path $ld_library_path
 
-    # Providing -B instead of -L means that it works for targets that use
+    # Providing -B instead of -L means that it works for targets that use
     # spec substitution for handling -static-xxxxx, it also works for targets
     # the use the startfile paths to provide a runpath for uninstalled test.
     # Each -B option will produce a -L on the link line (for paths that exist).
@@ -351,7 +351,7 @@ proc asan-gtest { args } {
 		    set output [lindex $result 1]
 		    if { "$status" == "fail" } {
 			pass "$testname execution test"
-			if { ![regexp $regexpr ${output}] } {
+			if { ![regexp -- $regexpr ${output}] } {
 			    fail "$testname output pattern test"
 			    send_log "Output should match: $regexpr\n"
 			} else {

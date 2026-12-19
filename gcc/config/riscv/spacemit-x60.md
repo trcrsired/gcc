@@ -130,7 +130,7 @@
 
 (define_insn_reservation "spacemit_x60_fcvt" 4
   (and (eq_attr "tune" "spacemit_x60")
-       (eq_attr "type" "fcvt,fmove"))
+       (eq_attr "type" "fcvt,fmove,fminmax"))
   "spacemit_x60_fpalu")
 
 (define_insn_reservation "spacemit_x60_fcmp" 6
@@ -406,5 +406,6 @@
       vaesem,vaesdf,ghost,vsm3me,sf_vc_se,vsm3c,
       vaeskf2,vsha2ms,vector,wrvxrm,
       vclmul,rdfrm,wrfrm,sf_vc,vsm4k,vsm4r,
-      xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo"))
+      xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo,
+      vidota,vfdota,vibdota,vfbdota"))
   "nothing")

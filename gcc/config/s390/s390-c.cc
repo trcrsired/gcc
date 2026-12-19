@@ -361,7 +361,7 @@ s390_cpu_cpp_builtins_internal (cpp_reader *pfile,
 			   opts, "__VEC__=10305", "__VEC__");
   s390_def_or_undef_macro (pfile, target_flag_set_p (MASK_ZVECTOR), old_opts,
 			   opts, "__vector=__attribute__((vector_size(16)))",
-			   "__vector__");
+			   "__vector");
   s390_def_or_undef_macro (
       pfile, target_flag_set_p (MASK_ZVECTOR), old_opts, opts,
       "__bool=__attribute__((s390_vector_bool)) unsigned", "__bool");
@@ -538,9 +538,14 @@ s390_expand_overloaded_builtin (location_t loc,
 		       (*arglist)[0]);
       }
     case S390_OVERLOADED_BUILTIN_s390_vec_load_pair:
-      return build_constructor_va (return_type, 2,
-				   NULL_TREE, (*arglist)[0],
-				   NULL_TREE, (*arglist)[1]);
+      {
+	tree elt_type = TREE_TYPE (return_type);
+	tree arg0 = fully_fold_convert (elt_type, (*arglist)[0]);
+	tree arg1 = fully_fold_convert (elt_type, (*arglist)[1]);
+	return build_constructor_va (return_type, 2,
+				     NULL_TREE, arg0,
+				     NULL_TREE, arg1);
+      }
     default:
       gcc_unreachable ();
     }
@@ -845,10 +850,10 @@ s390_fn_types_compatible (enum s390_builtin_ov_type_index typeindex,
       /* If the incoming pointer argument has more qualifiers than the
 	 argument type it can still be an imperfect match.  */
       if (POINTER_TYPE_P (b_arg_type) && POINTER_TYPE_P (in_type)
-	  && !(TYPE_QUALS (TREE_TYPE (in_type))
-	       & ~TYPE_QUALS (TREE_TYPE (b_arg_type)))
 	  && (TYPE_QUALS (TREE_TYPE (b_arg_type))
-	      & ~TYPE_QUALS (TREE_TYPE (in_type))))
+	      .superset_of (TYPE_QUALS (TREE_TYPE (in_type))))
+	  && (TYPE_QUALS (TREE_TYPE (b_arg_type))
+	      != TYPE_QUALS (TREE_TYPE (in_type))))
 	{
 	  tree qual_in_type =
 	    build_qualified_type (TREE_TYPE (in_type),

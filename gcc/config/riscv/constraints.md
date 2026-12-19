@@ -142,34 +142,27 @@
 
 (define_memory_constraint "A"
   "An address that is held in a general-purpose register."
-  (and (match_code "mem")
-       (match_test "GET_CODE(XEXP(op,0)) == REG")))
+  (match_operand 0 "riscv_atomic_memory_operand"))
 
 (define_constraint "B1"
-  "Memory models that can match with A for load."
+  "Memory models that use a Zalasr load-acquire instruction."
   (and (match_code "const_int")
-       (and (match_test "ival == MEMMODEL_ACQUIRE")
-	    (match_test "TARGET_ZALASR"))))
+       (match_test "riscv_zalasr_load_p (ival)")))
 
 (define_constraint "B2"
-  "Memory models that can match with m for load."
+  "Memory models that can use an ordinary load instruction."
   (and (match_code "const_int")
-       (ior (match_test "ival != MEMMODEL_ACQUIRE")
-	    (match_test "!TARGET_ZALASR"))))
+       (match_test "!riscv_zalasr_load_p (ival)")))
 
 (define_constraint "B3"
-  "Memory models that can match with A for store."
+  "Memory models that use a Zalasr store-release instruction."
   (and (match_code "const_int")
-       (and (ior (match_test "ival == MEMMODEL_RELEASE")
-		 (match_test "ival == MEMMODEL_SEQ_CST"))
-            (match_test "TARGET_ZALASR"))))
+       (match_test "riscv_zalasr_store_p (ival)")))
 
 (define_constraint "B4"
-  "Memory models that can match with m for store."
+  "Memory models that can use an ordinary store instruction."
   (and (match_code "const_int")
-       (ior (and (match_test "ival != MEMMODEL_RELEASE")
-                 (match_test "ival != MEMMODEL_SEQ_CST"))
-            (match_test "!TARGET_ZALASR"))))
+       (match_test "!riscv_zalasr_store_p (ival)")))
 
 (define_constraint "S"
   "A constraint that matches an absolute symbolic address."
@@ -198,6 +191,12 @@
 
 (define_register_constraint "zmvr" "(TARGET_ZFA || TARGET_XTHEADFMV) ? GR_REGS : NO_REGS"
   "An integer register for  ZFA or XTheadFmv.")
+
+(define_constraint "zibi"
+  "An immediate that fits unsigned 5 bit or -1 for Zibi"
+  (and (match_code "const_int")
+       (match_test "TARGET_ZIBI && !TARGET_XCVBI
+		    && (IN_RANGE (ival, 1, 31) || (ival == -1))")))
 
 ;; Vector constraints.
 
@@ -354,6 +353,15 @@
 		 (and (match_test "!th_memidx_legitimate_index_p (op, false)")
 		      (match_test "!th_memidx_legitimate_index_p (op, true)"))))))
 
+(define_memory_constraint "th_m_fpr"
+  "@internal
+   A memory operand usable by an FPR.  XTheadMemIdx writeback addresses
+   require a GPR, and indexed FPR accesses require XTheadFMemIdx."
+  (and (match_operand 0 "memory_operand")
+       (ior (match_test "satisfies_constraint_th__m__noi (op)")
+	    (and (match_test "TARGET_XTHEADFMEMIDX")
+		 (match_test "th_memidx_legitimate_index_p (op)")))))
+
 ;; CORE-V Constraints
 (define_constraint "CV_alu_pow2"
   "@internal
@@ -403,7 +411,7 @@
   (and (match_code "const_int")
        (match_test "IN_RANGE (ival, 0, 3)")))
 
-(define_constraint "Q"
+(define_address_constraint "Q"
   "An address operand that is valid for a prefetch instruction"
   (match_operand 0 "prefetch_operand"))
 

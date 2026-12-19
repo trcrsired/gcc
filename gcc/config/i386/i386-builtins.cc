@@ -159,7 +159,7 @@ ix86_get_builtin_type (enum ix86_builtin_type tcode)
     }
   else
     {
-      int quals;
+      cv_qualifier quals;
 
       index = tcode - IX86_BT_LAST_VECT - 1;
       if (tcode <= IX86_BT_LAST_PTR)
@@ -1267,9 +1267,6 @@ ix86_init_mmx_sse_builtins (void)
 
   /* ACEv1.  */
   def_builtin (OPTION_MASK_ISA_64BIT, OPTION_MASK_ISA2_ACEV1,
-	       "__builtin_ia32_bsr0init", VOID_FTYPE_VOID,
-	       IX86_BUILTIN_BSR0INIT);
-  def_builtin (OPTION_MASK_ISA_64BIT, OPTION_MASK_ISA2_ACEV1,
 	       "__builtin_ia32_bsr0movf", VOID_FTYPE_V16SI_V16SI,
 	       IX86_BUILTIN_BSR0MOVF);
   def_builtin (OPTION_MASK_ISA_64BIT, OPTION_MASK_ISA2_ACEV1,
@@ -1827,6 +1824,10 @@ ix86_vectorize_builtin_gather (const_tree mem_vectype,
 tree
 ix86_builtin_reciprocal (tree fndecl)
 {
+  /* The rsqrt sequence returns NaN for 0 and Inf.  */
+  if (!ix86_use_rsqrt_p (TYPE_MODE (TREE_TYPE (TREE_TYPE (fndecl)))))
+    return NULL_TREE;
+
   enum ix86_builtins fn_code
     = (enum ix86_builtins) DECL_MD_FUNCTION_CODE (fndecl);
   switch (fn_code)

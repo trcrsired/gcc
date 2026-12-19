@@ -214,6 +214,7 @@ static void pa_atomic_assign_expand_fenv (tree *, tree *, tree *);
 static bool pa_use_lra_p (void);
 static bool pa_frame_pointer_required (void);
 static bool pa_can_share_jump_table_p (rtx_insn *);
+static reg_class_t pa_preferred_reload_class (rtx, reg_class_t);
 
 /* The following extra sections are only used for SOM.  */
 static GTY(()) section *som_readonly_data_section;
@@ -244,7 +245,7 @@ static unsigned int last_address;
    output time.  They are output after the current function.  */
 struct GTY(()) deferred_plabel
 {
-  rtx internal_label;
+  rtx_code_label *internal_label;
   rtx symbol;
 };
 static GTY((length ("n_deferred_plabels"))) struct deferred_plabel *
@@ -448,6 +449,9 @@ static size_t n_deferred_plabels = 0;
 
 #undef TARGET_ATOMIC_ASSIGN_EXPAND_FENV
 #define TARGET_ATOMIC_ASSIGN_EXPAND_FENV pa_atomic_assign_expand_fenv
+
+#undef TARGET_PREFERRED_RELOAD_CLASS
+#define TARGET_PREFERRED_RELOAD_CLASS pa_preferred_reload_class
 
 struct gcc_target targetm = TARGET_INITIALIZER;
 
@@ -995,8 +999,8 @@ legitimize_pic_address (rtx orig, machine_mode mode, rtx reg)
 	  orig = XEXP (orig, 0);
 	  add_reg_note (insn, REG_LABEL_OPERAND, orig);
 	  /* Make sure we have label and not a note.  */
-	  if (LABEL_P (orig))
-	    LABEL_NUSES (orig)++;
+	  if (auto lab = dyn_cast<rtx_code_label *> (orig))
+	    LABEL_NUSES (lab)++;
 	}
       crtl->uses_pic_offset_table = 1;
       return reg;
@@ -1630,13 +1634,31 @@ hppa_register_move_cost (machine_mode mode ATTRIBUTE_UNUSED,
 {
   if (from == SHIFT_REGS)
     return 0x100;
-  else if (to == SHIFT_REGS && FP_REG_CLASS_P (from))
+  if (to == SHIFT_REGS && FP_REG_CLASS_P (from))
     return 18;
-  else if ((FP_REG_CLASS_P (from) && ! FP_REG_CLASS_P (to))
-           || (FP_REG_CLASS_P (to) && ! FP_REG_CLASS_P (from)))
-    return 16;
-  else
+
+  /* Keep R1_REGS to GENERAL_REGS move costs basic and unpenalized.  */
+  if ((from == R1_REGS && to == GENERAL_REGS)
+      || (from == GENERAL_REGS && to == R1_REGS))
     return 2;
+
+  /* Cross-class moves between general/R1 registers and floating-point
+     registers bounce through the -16(%sp) frame marker slot (store + load).
+     A cost of 8 reflects this two-instruction penalty while remaining low
+     enough for LRA to spill integer pseudos into FP registers under tight
+     register pressure — avoiding address-reload overhead on large frames
+     and preventing spill failures when all callee-saved general registers
+     are exhausted.  */
+  if (((from == GENERAL_REGS || from == R1_REGS) && FP_REG_CLASS_P (to))
+      || (FP_REG_CLASS_P (from) && (to == GENERAL_REGS || to == R1_REGS)))
+    return 8;
+
+  /* General fallback for other cross-register-file changes.  */
+  if ((FP_REG_CLASS_P (from) && ! FP_REG_CLASS_P (to))
+      || (FP_REG_CLASS_P (to) && ! FP_REG_CLASS_P (from)))
+    return 16;
+
+  return 2;
 }
 
 /* For the HPPA, REG and REG+CONST is cost 0
@@ -4670,8 +4692,10 @@ pa_output_function_epilogue (FILE *file)
     insn = prev_real_insn (insn);
 
   /* If it is a sequence, then look inside.  */
-  if (insn && NONJUMP_INSN_P (insn) && GET_CODE (PATTERN (insn)) == SEQUENCE)
-    insn = as_a <rtx_sequence *> (PATTERN (insn))-> insn (0);
+  rtx_sequence *seq;
+  if (insn && NONJUMP_INSN_P (insn)
+      && (seq = dyn_cast <rtx_sequence *> (PATTERN (insn))))
+    insn = seq->insn (0);
 
   /* If insn is a CALL_INSN, then it must be a call to a volatile
      function (otherwise there would be epilogue insns).  */
@@ -5405,8 +5429,8 @@ pa_adjust_insn_length (rtx_insn *insn, int length)
   /* If length is negative or undefined, provide initial length.  */
   if ((unsigned int) length >= INT_MAX)
     {
-      if (GET_CODE (pat) == SEQUENCE)
-	insn = as_a <rtx_insn *> (XVECEXP (pat, 0, 0));
+      if (rtx_sequence *seq = dyn_cast <rtx_sequence *> (pat))
+	insn = seq->insn (0);
 
       switch (get_attr_type (insn))
 	{
@@ -5507,7 +5531,7 @@ pa_print_operand (FILE *file, rtx x, int code)
       /* delay slot or nullification is requested.  */
       if (dbr_sequence_length () == 0 ||
 	  (final_sequence &&
-	   INSN_ANNULLED_BRANCH_P (XVECEXP (final_sequence, 0, 0))))
+	   INSN_ANNULLED_BRANCH_P (final_sequence->insn (0))))
         fputs (",n", file);
       return;
     case 'R':
@@ -6472,7 +6496,6 @@ pa_secondary_reload (bool in_p, rtx x, reg_class_t rclass_i,
 	    }
 	}
 
-      sri->icode = CODE_FOR_nothing;
       return NO_REGS;
     }
 
@@ -8406,10 +8429,12 @@ pa_output_call (rtx_insn *insn, rtx call_dest, int sibcall)
 	    indirect_call = 1;
 
 	  if (seq_length != 0
-	      && !sibcall
-	      && (!TARGET_PA_20
-		  || indirect_call
-		  || ((TARGET_LONG_ABS_CALL || local_call) && !flag_pic)))
+	      && ((!sibcall
+		   && (!TARGET_PA_20
+		       || indirect_call
+		       || ((TARGET_LONG_ABS_CALL || local_call) && !flag_pic)))
+		  || reg_mentioned_p (gen_rtx_REG (word_mode, 1),
+						   NEXT_INSN (insn))))
 	    {
 	      /* A non-jump insn in the delay slot.  By definition we can
 		 emit this insn before the call (and in fact before argument
@@ -9832,15 +9857,15 @@ pa_combine_instructions (void)
 	      /* Emit the new_jump instruction and delete the old anchor.  */
 	      rtvec vtemp = gen_rtvec (2, copy_rtx (PATTERN (anchor)),
 				       copy_rtx (PATTERN (floater)));
-	      rtx temp = gen_rtx_PARALLEL (VOIDmode, vtemp);
-	      temp = emit_jump_insn_before (temp, anchor);
+	      rtx body = gen_rtx_PARALLEL (VOIDmode, vtemp);
+	      rtx_jump_insn *insn = emit_jump_insn_before (body, anchor);
 
-	      JUMP_LABEL (temp) = JUMP_LABEL (anchor);
+	      JUMP_LABEL (insn) = JUMP_LABEL (anchor);
 	      SET_INSN_DELETED (anchor);
 
 	      /* Emit a special USE insn for FLOATER, then delete
 		 the floating insn.  */
-	      temp = copy_rtx (PATTERN (floater));
+	      rtx temp = copy_rtx (PATTERN (floater));
 	      emit_insn_before (gen_rtx_USE (VOIDmode, temp), floater);
 	      delete_insn (floater);
 	      continue;
@@ -11279,6 +11304,12 @@ pa_spill_class (reg_class_t rclass, machine_mode mode)
   if ((mode == SImode || mode == DImode) && FP_REG_CLASS_P (rclass))
     return GENERAL_REGS;
 
+  /* If LRA attempts to spill out of the R1_REGS singleton class,
+     force it to route through GENERAL_REGS first.  This ensures that a
+     safe, fully valid general register is chosen to handle the frame
+     marker offsets.  */
+  if (rclass == R1_REGS)
+    return GENERAL_REGS;
   return NO_REGS;
 }
 
@@ -11413,7 +11444,8 @@ pa_output_addr_vec (rtx lab, rtx body)
   for (idx = 0; idx < vlen; idx++)
     {
       ASM_OUTPUT_ADDR_VEC_ELT
-	(asm_out_file, CODE_LABEL_NUMBER (XEXP (XVECEXP (body, 0, idx), 0)));
+	(asm_out_file,
+	 CODE_LABEL_NUMBER (label_ref_label (XVECEXP (body, 0, idx))));
     }
   if (TARGET_GAS)
     fputs ("\t.end_brtab\n", asm_out_file);
@@ -11424,7 +11456,7 @@ pa_output_addr_vec (rtx lab, rtx body)
 void
 pa_output_addr_diff_vec (rtx lab, rtx body)
 {
-  rtx base = XEXP (XEXP (body, 0), 0);
+  rtx_insn *base = label_ref_label (XEXP (body, 0));
   int idx, vlen = XVECLEN (body, 1);
 
   targetm.asm_out.internal_label (asm_out_file, "L", CODE_LABEL_NUMBER (lab));
@@ -11435,7 +11467,7 @@ pa_output_addr_diff_vec (rtx lab, rtx body)
       ASM_OUTPUT_ADDR_DIFF_ELT
 	(asm_out_file,
 	 body,
-	 CODE_LABEL_NUMBER (XEXP (XVECEXP (body, 1, idx), 0)),
+	 CODE_LABEL_NUMBER (label_ref_label (XVECEXP (body, 1, idx))),
 	 CODE_LABEL_NUMBER (base));
     }
   if (TARGET_GAS)
@@ -11597,6 +11629,22 @@ pa_frame_pointer_required (void)
     return true;
 
   return false;
+}
+
+/* Implement TARGET_PREFERRED_RELOAD_CLASS.  */
+
+static reg_class_t
+pa_preferred_reload_class (rtx x, reg_class_t rclass)
+{
+  /* Prefer R1_REGS (%r1) when reloading HIGH expressions or PIC labels
+     so that single-instruction addil sequences are selected whenever %r1
+     is available, reserving the multi-instruction general-register
+     fallback for high register contention.  */
+  if ((GET_CODE (x) == HIGH || pic_label_operand (x, GET_MODE (x)))
+      && reg_class_subset_p (R1_REGS, rclass))
+    return R1_REGS;
+
+  return rclass;
 }
 
 #include "gt-pa.h"

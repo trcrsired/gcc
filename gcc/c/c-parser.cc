@@ -3395,11 +3395,6 @@ c_parser_declaration_or_fndef (c_parser *parser, bool fndef_ok,
       if (nested && specs->declspec_il == cdil_none)
 	{
 	  tree decl = current_function_decl;
-	  /* Mark nested functions as needing static-chain initially.
-	     lower_nested_functions will recompute it but the
-	     DECL_STATIC_CHAIN flag is also used before that happens,
-	     by initializer_constant_valid_p.  See gcc.dg/nested-fn-2.c.  */
-	  DECL_STATIC_CHAIN (decl) = 1;
 	  add_stmt (fnbody);
 	  finish_function (endloc);
 	  c_pop_function_context ();
@@ -4881,12 +4876,12 @@ c_parser_typeof_specifier (c_parser *parser)
       if (is_unqual)
 	{
 	  bool is_array = TREE_CODE (ret.spec) == ARRAY_TYPE;
-	  int quals = TYPE_QUALS (strip_array_types (ret.spec));
-	  if ((is_array ? quals & ~TYPE_QUAL_ATOMIC : quals)
+	  auto quals = TYPE_QUALS (strip_array_types (ret.spec));
+	  if ((is_array ? quals.without (TYPE_QUAL_ATOMIC) : quals)
 	      != TYPE_UNQUALIFIED)
 	    {
 	      ret.spec = TYPE_MAIN_VARIANT (ret.spec);
-	      if (quals & TYPE_QUAL_ATOMIC && is_array)
+	      if (quals.has (TYPE_QUAL_ATOMIC) && is_array)
 		ret.spec = c_build_qualified_type (ret.spec,
 						   TYPE_QUAL_ATOMIC);
 	    }
@@ -14189,12 +14184,15 @@ c_parser_postfix_expression (c_parser *parser)
 		|| (stdc_rid == C_BUILTIN_STDC_BIT_CEIL && integer_onep (arg)))
 	      expr.value = build_int_cst (type, 0);
 	    else
-	      expr.value
-		= build2_loc (loc, LSHIFT_EXPR, type,
-			      build_int_cst (type,
-					     (stdc_rid
-					      == C_BUILTIN_STDC_BIT_CEIL
-					      ? 2 : 1)), expr.value);
+	      {
+		expr.value
+		  = build2_loc (loc, LSHIFT_EXPR, type,
+				build_int_cst (type,
+					       (stdc_rid
+						== C_BUILTIN_STDC_BIT_CEIL
+						? 2 : 1)), expr.value);
+		suppress_warning (expr.value, OPT_Wshift_count_negative);
+	      }
 	    if (stdc_rid == C_BUILTIN_STDC_BIT_CEIL)
 	      expr.value = build3_loc (loc, COND_EXPR, type,
 				       build2_loc (loc, LE_EXPR,
@@ -14212,6 +14210,8 @@ c_parser_postfix_expression (c_parser *parser)
 	    break;
 	  }
 	case RID_BUILTIN_BSWAPG:
+	case RID_BUILTIN_BITCOMPRESSG:
+	case RID_BUILTIN_BITEXPANDG:
 	case RID_BUILTIN_BITREVERSEG:
 	case RID_BUILTIN_CLMULG:
 	  {
@@ -14219,6 +14219,7 @@ c_parser_postfix_expression (c_parser *parser)
 	    location_t close_paren_loc;
 	    internal_fn ifn;
 	    const char *name;
+	    unsigned minarg = 1, maxarg = 1;
 	    switch (c_parser_peek_token (parser)->keyword)
 	      {
 	      case RID_BUILTIN_BSWAPG:
@@ -14232,6 +14233,20 @@ c_parser_postfix_expression (c_parser *parser)
 	      case RID_BUILTIN_CLMULG:
 		ifn = IFN_CLMUL;
 		name = "__builtin_clmulg";
+		minarg = 2;
+		maxarg = 3;
+		break;
+	      case RID_BUILTIN_BITCOMPRESSG:
+		ifn = IFN_BITCOMPRESS;
+		name = "__builtin_bitcompressg";
+		minarg = 2;
+		maxarg = 2;
+		break;
+	      case RID_BUILTIN_BITEXPANDG:
+		ifn = IFN_BITEXPAND;
+		name = "__builtin_bitexpandg";
+		minarg = 2;
+		maxarg = 2;
 		break;
 	      default:
 		gcc_unreachable ();
@@ -14246,8 +14261,7 @@ c_parser_postfix_expression (c_parser *parser)
 	      }
 
 	    const unsigned nargs = vec_safe_length (cexpr_list);
-	    if (nargs < (ifn == IFN_CLMUL ? 2 : 1)
-		|| nargs > (ifn == IFN_CLMUL ? 3 : 1))
+	    if (nargs < minarg || nargs > maxarg)
 	      {
 		error_at (loc, "wrong number of arguments to %qs", name);
 		expr.set_error ();
@@ -14304,7 +14318,7 @@ c_parser_postfix_expression (c_parser *parser)
 		break;
 	      }
 	    arg = c_fully_fold (arg, false, NULL);
-	    if (ifn == IFN_CLMUL)
+	    if (ifn != IFN_BSWAP && ifn != IFN_BITREVERSE)
 	      {
 		arg_p = &(*cexpr_list)[1];
 		*arg_p = convert_lvalue_to_rvalue (loc, *arg_p, true, true);
@@ -14373,7 +14387,13 @@ c_parser_postfix_expression (c_parser *parser)
 			break;
 		      }
 		  }
-		expr.value = fold_build_builtin_clmulg (loc, arg, arg2, arg3);
+		if (ifn == IFN_CLMUL)
+		  expr.value = fold_build_builtin_clmulg (loc, arg, arg2,
+							  arg3);
+		else
+		  expr.value
+		    = fold_build_builtin_bitcompressg_bitexpandg (loc, ifn,
+								  arg, arg2);
 	      }
 	    else
 	      expr.value = fold_build_builtin_bswapg_bitreverseg (loc, ifn,
@@ -14589,7 +14609,7 @@ c_parser_postfix_expression_after_paren_type (c_parser *parser,
 	 restrict qualified or have a member with such a qualifier.
 	 const qualification is implicitly added.  */
       if (TYPE_QUALS (type_no_array)
-	  & (TYPE_QUAL_VOLATILE | TYPE_QUAL_RESTRICT | TYPE_QUAL_ATOMIC))
+	  .has (TYPE_QUAL_VOLATILE | TYPE_QUAL_RESTRICT | TYPE_QUAL_ATOMIC))
 	error_at (type_loc, "invalid qualifiers for %<constexpr%> object");
       else if (RECORD_OR_UNION_TYPE_P (type_no_array)
 	       && C_TYPE_FIELDS_NON_CONSTEXPR (type_no_array))
@@ -24490,7 +24510,7 @@ c_parser_omp_allocate (c_parser *parser)
 		 != get_identifier ("omp_allocator_handle_t"))
 	    {
 	      error_at (expr_loc,
-			"%<allocator%> clause allocator expression has type "
+			"%<allocator%> clause expression has type "
 			"%qT rather than %<omp_allocator_handle_t%>",
 			TREE_TYPE (allocator));
 	      allocator = NULL_TREE;

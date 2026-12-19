@@ -272,6 +272,9 @@ constexpr auto AARCH64_FL_DEFAULT_ISA_MODE ATTRIBUTE_UNUSED
 /* Atomic instructions that can be enabled through the +lse extension.  */
 #define TARGET_LSE AARCH64_HAVE_ISA (LSE)
 
+/* Atomic instructions that can be enabled through the +lscp extension.  */
+#define TARGET_LSCP AARCH64_HAVE_ISA (LSCP)
+
 /* ARMv8.2-A FP16 support that can be enabled through the +fp16 extension.  */
 #define TARGET_FP_F16INST AARCH64_HAVE_ISA (F16)
 #define TARGET_SIMD_F16INST (TARGET_SIMD && TARGET_FP_F16INST)
@@ -438,10 +441,16 @@ constexpr auto AARCH64_FL_DEFAULT_ISA_MODE ATTRIBUTE_UNUSED
 #define TARGET_F8F32MM (AARCH64_HAVE_ISA (F8F32MM))
 /* F8F16MM instructions, enabled through +f8f16mm.  */
 #define TARGET_F8F16MM (AARCH64_HAVE_ISA (F8F16MM))
+/* F16F32MM instructions, enabled through +f16f32mm.  */
+#define TARGET_F16F32MM (AARCH64_HAVE_ISA (F16F32MM))
+/* F16MM instructions, enabled through +f16mm.  */
+#define TARGET_F16MM (AARCH64_HAVE_ISA (F16MM))
 /* SVE_F16F32MM instructions, enabled through +sve-f16f32mm.  */
 #define TARGET_SVE_F16F32MM (AARCH64_HAVE_ISA (SVE_F16F32MM))
 /* F16F32DOT instructions enabled through +f16f32dot.  */
 #define TARGET_F16F32DOT (AARCH64_HAVE_ISA (F16F32DOT))
+/* SVE_B16MM instructions, enabled through +sve-b16mm.  */
+#define TARGET_SVE_B16MM (AARCH64_HAVE_ISA (SVE_B16MM))
 
 /* Make sure this is always defined so we don't have to check for ifdefs
    but rather use normal ifs.  */
@@ -1255,6 +1264,10 @@ typedef struct GTY (()) machine_function
      still exists and still fulfils its original purpose. the same register
      can be reused by other code.  */
   rtx_insn *advsimd_zero_insn;
+
+  /* Like advsimd_zero_insn, but for a predicate with a fixed number of
+     leading true bytes.  */
+  rtx_insn *advsimd_ptrue_insn;
 
   /* During SEH output, this is non-null.  */
   struct seh_frame_state * GTY ((skip (""))) seh;

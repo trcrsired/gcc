@@ -112,6 +112,7 @@ apply_predication (function_instance &instance, tree return_type,
    f[01]   - a floating-point type with the same width as type suffix 0 or 1
    B       - bfloat16_t
    c       - a predicate-as-counter
+   d<elt>  - a double-width version of <elt>
    h<elt>  - a half-sized version of <elt>
    M       - mfloat8_t
    p       - a predicate (represented as TYPE_SUFFIX_b)
@@ -168,6 +169,13 @@ parse_element_type (const function_instance &instance, const char *&format)
 			       type_suffixes[suffix].element_bits / 4);
     }
 
+  if (ch == 'd')
+    {
+      type_suffix_index suffix = parse_element_type (instance, format);
+      return find_type_suffix (type_suffixes[suffix].tclass,
+			       type_suffixes[suffix].element_bits * 2);
+    }
+
   if (ch == 'h')
     {
       type_suffix_index suffix = parse_element_type (instance, format);
@@ -207,6 +215,8 @@ parse_element_type (const function_instance &instance, const char *&format)
    Q<elt>  - a 128 bit neon vector
    D<elt>x<n>  - an n-tuple of 64 bit neon vectors
    Q<elt>x<n>  - an n-tuple of 128 bit neon vectors
+   D<elt>xt    - a tuple of 64 bit neon vectors [*4]
+   Q<elt>xt    - a tuple of 128 bit neon vectors [*4]
 
    where <elt> has the format described above parse_element_type
 
@@ -214,6 +224,7 @@ parse_element_type (const function_instance &instance, const char *&format)
 	be a tuple, and if so, how many vectors it should contain.
    [*2] same as for [*1], but the tuple contains half as many vectors.
    [*3] same as for [*1], but the tuple contains twice as many vectors.
+   [*4] the vectors_per_tuple function indicates how many vectors are in the tuple.
 */
 static tree
 parse_type (const function_instance &instance, const char *&format)
@@ -334,8 +345,13 @@ parse_type (const function_instance &instance, const char *&format)
 	{
 	  int ch = format[1];
 	  format += 2;
-	  gcc_assert (IN_RANGE (ch, '1', '4'));
-	  num_vectors = ch - '0';
+	  if (ch == 't')
+	    num_vectors = instance.vectors_per_tuple ();
+	  else
+	    {
+	      gcc_assert (IN_RANGE (ch, '1', '4'));
+	      num_vectors = ch - '0';
+	    }
 	}
       return num_vectors == 1
 	       ? aarch64_simd_types_trees[neon_index].itype

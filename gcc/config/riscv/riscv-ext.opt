@@ -109,6 +109,9 @@ int riscv_zvk_subext
 TargetVariable
 int riscv_zvl_subext
 
+TargetVariable
+int riscv_zvq_subext
+
 Mask(RVE) Var(riscv_base_subext)
 
 Mask(RVI) Var(riscv_base_subext)
@@ -170,6 +173,8 @@ Mask(ZIHPM) Var(riscv_zi_subext)
 Mask(ZIMOP) Var(riscv_zi_subext)
 
 Mask(ZILSD) Var(riscv_zi_subext)
+
+Mask(ZIBI) Var(riscv_zi_subext)
 
 Mask(ZMMUL) Var(riscv_zm_subext)
 
@@ -271,9 +276,19 @@ Mask(ZVE64F) Var(riscv_zve_subext)
 
 Mask(ZVE64X) Var(riscv_zve_subext)
 
+Mask(ZVFBDOTA32F) Var(riscv_zvf_subext)
+
 Mask(ZVFBFMIN) Var(riscv_zvf_subext)
 
 Mask(ZVFOFP8MIN) Var(riscv_zvf_subext)
+
+Mask(ZVFQWBDOTA8F) Var(riscv_zvf_subext)
+
+Mask(ZVFQWDOTA8F) Var(riscv_zvf_subext)
+
+Mask(ZVFWBDOTA16BF) Var(riscv_zvf_subext)
+
+Mask(ZVFWDOTA16BF) Var(riscv_zvf_subext)
 
 Mask(ZVFBFWMA) Var(riscv_zvf_subext)
 
@@ -309,6 +324,14 @@ Mask(ZVKSH) Var(riscv_zvk_subext)
 
 Mask(ZVKT) Var(riscv_zvk_subext)
 
+Mask(ZVQWBDOTA8I) Var(riscv_zvq_subext)
+
+Mask(ZVQWBDOTA16I) Var(riscv_zvq_subext)
+
+Mask(ZVQWDOTA8I) Var(riscv_zvq_subext)
+
+Mask(ZVQWDOTA16I) Var(riscv_zvq_subext)
+
 Mask(ZVL1024B) Var(riscv_zvl_subext)
 
 Mask(ZVL128B) Var(riscv_zvl_subext)
@@ -338,6 +361,8 @@ Mask(ZHINX) Var(riscv_zinx_subext)
 Mask(ZHINXMIN) Var(riscv_zinx_subext)
 
 Mask(ZVABD) Var(riscv_zvabd_subext)
+
+Mask(SDEXT) Var(riscv_sd_subext)
 
 Mask(SDTRIG) Var(riscv_sd_subext)
 
@@ -373,11 +398,17 @@ Mask(SMMPM) Var(riscv_sm_subext)
 
 Mask(SMNPM) Var(riscv_sm_subext)
 
+Mask(SMPMPMT) Var(riscv_sm_subext)
+
+Mask(SMPMPDELEG) Var(riscv_sm_subext)
+
 Mask(SMRNMI) Var(riscv_sm_subext)
 
 Mask(SMSTATEEN) Var(riscv_sm_subext)
 
 Mask(SMDBLTRP) Var(riscv_sm_subext)
+
+Mask(SS) Var(riscv_ss_subext)
 
 Mask(SSAIA) Var(riscv_ss_subext)
 
@@ -396,6 +427,10 @@ Mask(SSCSRIND) Var(riscv_ss_subext)
 Mask(SSNPM) Var(riscv_ss_subext)
 
 Mask(SSPM) Var(riscv_ss_subext)
+
+Mask(SSPMP) Var(riscv_ss_subext)
+
+Mask(SSPMPEN) Var(riscv_ss_subext)
 
 Mask(SSQOSID) Var(riscv_ss_subext)
 
@@ -498,4 +533,6 @@ Mask(XSMTVDOT) Var(riscv_xsmt_subext)
 Mask(XSMTVDOTII) Var(riscv_xsmt_subext)
 
 Mask(XXTVARITH) Var(riscv_xxt_subext)
+
+Mask(XXTVCODER) Var(riscv_xxt_subext)
 

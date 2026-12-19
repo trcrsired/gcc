@@ -1909,7 +1909,7 @@ get_cdtor_priority_section (int priority, bool constructor_p)
 	   /* Invert the numbering so the linker puts us in the proper
 	      order; constructors are run from right to left, and the
 	      linker sorts in increasing order.  */
-	   MAX_INIT_PRIORITY - priority);
+	   (unsigned int) (MAX_INIT_PRIORITY - priority));
   return get_section (buf, SECTION_WRITE, NULL);
 }
 
@@ -3230,7 +3230,9 @@ assemble_real (REAL_VALUE_TYPE d, scalar_float_mode mode, unsigned int align,
 
   /* Put out the first word with the specified alignment.  */
   unsigned int chunk_nunits = MIN (nunits, units_per);
-  if (reverse)
+  if (reverse && nunits == 2)
+    elt = flip_storage_order (HImode, gen_int_mode (data[nelts - 1], HImode));
+  else if (reverse && nunits >= 4)
     elt = flip_storage_order (SImode, gen_int_mode (data[nelts - 1], SImode));
   else
     elt = GEN_INT (sext_hwi (data[0], chunk_nunits * BITS_PER_UNIT));
@@ -4496,7 +4498,7 @@ recompute_pool_offsets (struct rtx_constant_pool *pool)
    Emit referenced deferred strings.  */
 
 static void
-mark_constants_in_pattern (rtx insn)
+mark_constants_in_pattern (rtx_insn *insn)
 {
   subrtx_iterator::array_type array;
   FOR_EACH_SUBRTX (iter, array, PATTERN (insn), ALL)
@@ -4545,7 +4547,7 @@ mark_constants (rtx_insn *insn)
       int i, n = seq->len ();
       for (i = 0; i < n; ++i)
 	{
-	  rtx subinsn = seq->element (i);
+	  rtx_insn *subinsn = seq->insn (i);
 	  if (INSN_P (subinsn))
 	    mark_constants_in_pattern (subinsn);
 	}
@@ -8941,7 +8943,7 @@ get_elf_initfini_array_priority_section (int priority,
       char buf[18];
       sprintf (buf, "%s.%.5u",
 	       constructor_p ? ".init_array" : ".fini_array",
-	       priority);
+	       (unsigned int) priority);
       sec = get_section (buf, SECTION_WRITE | SECTION_NOTYPE, NULL_TREE);
     }
   else

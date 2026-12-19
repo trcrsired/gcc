@@ -171,8 +171,12 @@ vect_preserves_scalar_order_p (dr_vec_info *dr_info_a, dr_vec_info *dr_info_b)
 
   /* If there is a loop invariant read involved we might vectorize it in
      the prologue, breaking scalar order with respect to the in-loop store.  */
-  if ((DR_IS_READ (dr_info_a->dr) && integer_zerop (DR_STEP (dr_info_a->dr)))
-      || (DR_IS_READ (dr_info_b->dr) && integer_zerop (DR_STEP (dr_info_b->dr))))
+  if ((DR_IS_READ (dr_info_a->dr)
+       && !STMT_VINFO_GATHER_SCATTER_P (stmtinfo_a)
+       && integer_zerop (DR_STEP (dr_info_a->dr)))
+      || (DR_IS_READ (dr_info_b->dr)
+	  && !STMT_VINFO_GATHER_SCATTER_P (stmtinfo_b)
+	  && integer_zerop (DR_STEP (dr_info_b->dr))))
     return false;
 
   /* STMT_A and STMT_B belong to overlapping groups.  All loads are
@@ -318,8 +322,15 @@ vect_analyze_data_ref_dependence (struct data_dependence_relation *ddr,
   if (DDR_ARE_DEPENDENT (ddr) == chrec_known)
     return opt_result::success ();
 
+  if (DR_IS_READ (dra) && DR_IS_READ (drb))
+    return opt_result::success ();
+
+  /* The self-dependence of a data reference is only relevant when it is
+     a write nested in the inner loop of an outer-loop vectorized loop
+     nest, since then its scalar instances from different outer loop
+     iterations can be reordered.  */
   if (dra == drb
-      || (DR_IS_READ (dra) && DR_IS_READ (drb)))
+      && !nested_in_vect_loop_p (loop, stmtinfo_a))
     return opt_result::success ();
 
   /* We do not have to consider dependences between accesses that belong
@@ -331,16 +342,23 @@ vect_analyze_data_ref_dependence (struct data_dependence_relation *ddr,
       && !STMT_VINFO_STRIDED_P (stmtinfo_a))
     return opt_result::success ();
 
-  /* Even if we have an anti-dependence then, as the vectorized loop covers at
-     least two scalar iterations, there is always also a true dependence.
-     As the vectorizer does not re-order loads and stores we can ignore
-     the anti-dependence if TBAA can disambiguate both DRs similar to the
-     case with known negative distance anti-dependences (positive
-     distance anti-dependences would violate TBAA constraints).  */
-  if (((DR_IS_READ (dra) && DR_IS_WRITE (drb))
-       || (DR_IS_WRITE (dra) && DR_IS_READ (drb)))
+  /* A store can change the effective type of memory, so a cross-iteration
+     write-after-read between non-conflicting alias sets is valid while a
+     read-after-write would violate TBAA.  When the read precedes the write
+     (DRA precedes DRB unless DDR_REVERSED_P) and the vectorizer preserves
+     that order the anti-dependence is honored and we can ignore the DDR.
+     A write preceding the read cannot be ignored (PR128626).  This does
+     not apply when accesses are nested in an inner loop during outer-loop
+     vectorization because inner loop iterations can execute writes
+     before reads across vector lanes.  */
+  if (DR_IS_READ (dra)
+      && DR_IS_WRITE (drb)
+      && !DDR_REVERSED_P (ddr)
+      && !nested_in_vect_loop_p (loop, stmtinfo_a)
+      && !nested_in_vect_loop_p (loop, stmtinfo_b)
       && !alias_sets_conflict_p (get_alias_set (DR_REF (dra)),
-				 get_alias_set (DR_REF (drb))))
+				 get_alias_set (DR_REF (drb)))
+      && vect_preserves_scalar_order_p (dr_info_a, dr_info_b))
     return opt_result::success ();
 
   if (STMT_VINFO_GATHER_SCATTER_P (stmtinfo_a)
@@ -395,11 +413,17 @@ vect_analyze_data_ref_dependence (struct data_dependence_relation *ddr,
 
   FOR_EACH_VEC_ELT (DDR_DIST_VECTS (ddr), i, dist_v)
     {
-      int dist = dist_v[loop_depth];
+      HOST_WIDE_INT dist = dist_v[loop_depth];
 
       if (dump_enabled_p ())
 	dump_printf_loc (MSG_NOTE, vect_location,
-                         "dependence distance  = %d.\n", dist);
+			 "dependence distance  = " HOST_WIDE_INT_PRINT_DEC
+			 ".\n", dist);
+
+      /* A data reference trivially depends on itself within the same
+	 iteration.  */
+      if (dist == 0 && dra == drb)
+	continue;
 
       if (dist == 0)
 	{
@@ -471,14 +495,18 @@ vect_analyze_data_ref_dependence (struct data_dependence_relation *ddr,
 	  /* Record a negative dependence distance to later limit the
 	     amount of stmt copying / unrolling we can perform.
 	     Only need to handle read-after-write dependence.  */
-	  if (DR_IS_READ (drb)
-	      && (STMT_VINFO_MIN_NEG_DIST (stmtinfo_b) == 0
-		  || STMT_VINFO_MIN_NEG_DIST (stmtinfo_b) > (unsigned)dist))
-	    STMT_VINFO_MIN_NEG_DIST (stmtinfo_b) = dist;
+	  if (DR_IS_READ (drb))
+	    {
+	      unsigned int neg_dist = MIN ((unsigned HOST_WIDE_INT) dist,
+					   UINT_MAX);
+	      if (STMT_VINFO_MIN_NEG_DIST (stmtinfo_b) == 0
+		  || STMT_VINFO_MIN_NEG_DIST (stmtinfo_b) > neg_dist)
+		STMT_VINFO_MIN_NEG_DIST (stmtinfo_b) = neg_dist;
+	    }
 	  continue;
 	}
 
-      unsigned int abs_dist = abs (dist);
+      unsigned HOST_WIDE_INT abs_dist = absu_hwi (dist);
       if (abs_dist >= 2 && abs_dist < *max_vf)
 	{
 	  /* The dependence distance requires reduction of the maximal
@@ -611,6 +639,14 @@ vect_analyze_early_break_dependences (loop_vec_info loop_vinfo)
 	  auto dr_ref = STMT_VINFO_DATA_REF (stmt_vinfo);
 	  if (!dr_ref)
 	    {
+	      /* SIMD clone calls can write memory without a data reference.
+		 Their vector calls can move before an early exit, even if the
+		 scalar call followed it.  Clobbers only mark object lifetimes.  */
+	      if (gimple_vdef (stmt) && !gimple_clobber_p (stmt))
+		return opt_result::failure_at (stmt,
+			 "early break prevents vectorization of a memory-writing "
+			 "statement without a data reference: %G\n", stmt);
+
 	      /* Trapping statements after the last early exit are fine.  */
 	      if (check_deps)
 		{
@@ -817,6 +853,33 @@ vect_analyze_data_ref_dependences (loop_vec_info loop_vinfo,
 					  LOOP_VINFO_LOOP_NEST (loop_vinfo),
 					  false);
       gcc_assert (res);
+
+      /* When doing outer-loop vectorization the scalar instances of a
+	 write in the inner loop from different outer loop iterations
+	 are executed in lock-step, so we have to consider the
+	 self-dependence of such writes as well.  For example in
+	   for (i = 0; i < n; i++)
+	     for (j = 0; j < m; j++)
+	       p[i + j] = ...;
+	 the store has a dependence with distance vector (1, -1).
+	 We do not pass compute_self_and_rr = true to compute_all_dependences
+	 above since that also computes the self-dependences of all reads
+	 and the dependences between all pairs of reads which are never
+	 relevant, making the cost quadratic in the number of reads.  */
+      class loop *loop = LOOP_VINFO_LOOP (loop_vinfo);
+      if (loop->inner)
+	{
+	  data_reference_p dr;
+	  FOR_EACH_VEC_ELT (LOOP_VINFO_DATAREFS (loop_vinfo), i, dr)
+	    if (DR_IS_WRITE (dr)
+		&& flow_bb_inside_loop_p (loop->inner, gimple_bb (DR_STMT (dr))))
+	      {
+		ddr = initialize_data_dependence_relation
+			(dr, dr, LOOP_VINFO_LOOP_NEST (loop_vinfo).to_vec_legacy ());
+		LOOP_VINFO_DDRS (loop_vinfo).safe_push (ddr);
+		compute_affine_dependence (ddr, loop);
+	      }
+	}
     }
 
   LOOP_VINFO_NO_DATA_DEPENDENCIES (loop_vinfo) = true;
@@ -1235,6 +1298,32 @@ vect_slp_analyze_instance_dependence (vec_info *vinfo, slp_instance instance)
   return res;
 }
 
+/* Return the byte offset used to check the alignment of STMT_INFO in
+   VECTYPE.  LOOP_VINFO is null for BB vectorization.  NEGATIVE indicates
+   that the data reference has a negative step.  */
+
+poly_int64
+vect_get_misalign_offset (bool negative, tree vectype, stmt_vec_info stmt_info,
+			  loop_vec_info loop_vinfo)
+{
+  if (!negative)
+    return 0;
+
+  poly_int64 num_elems = TYPE_VECTOR_SUBPARTS (vectype);
+
+  /* Speculative reads must align the whole vector iteration, which can
+     contain several vector loads.  */
+  if (loop_vinfo && dr_safe_speculative_read_required (stmt_info))
+    {
+      num_elems = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
+      if (STMT_VINFO_GROUPED_ACCESS (stmt_info))
+	num_elems *= DR_GROUP_SIZE (DR_GROUP_FIRST_ELEMENT (stmt_info));
+    }
+
+  return ((1 - num_elems)
+	  * TREE_INT_CST_LOW (TYPE_SIZE_UNIT (TREE_TYPE (vectype))));
+}
+
 /* Return the misalignment of DR_INFO accessed in VECTYPE with OFFSET
    applied.  */
 
@@ -1602,20 +1691,20 @@ vect_dr_aligned_if_peeled_dr_is (dr_vec_info *dr_info,
   return vect_dr_aligned_if_related_peeled_dr_is (dr_info, dr_peel_info);
 }
 
-/* Compute the value for dr_info->misalign so that the access appears
-   aligned.  This is used by peeling to compensate for dr_misalignment
-   applying the offset for negative step.  */
+/* Compute the scalar address's misalignment after peeling or versioning
+   aligns the access, accounting for the offset used for negative steps.  */
 
 int
-vect_dr_misalign_for_aligned_access (dr_vec_info *dr_info)
+vect_dr_misalign_for_aligned_access (loop_vec_info loop_vinfo,
+				   dr_vec_info *dr_info)
 {
   if (tree_int_cst_sgn (DR_STEP (dr_info->dr)) >= 0)
     return 0;
 
-  tree vectype = STMT_VINFO_VECTYPE (dr_info->stmt);
+  stmt_vec_info stmt_info = dr_info->stmt;
+  tree vectype = STMT_VINFO_VECTYPE (stmt_info);
   poly_int64 misalignment
-    = ((TYPE_VECTOR_SUBPARTS (vectype) - 1)
-       * TREE_INT_CST_LOW (TYPE_SIZE_UNIT (TREE_TYPE (vectype))));
+    = -vect_get_misalign_offset (true, vectype, stmt_info, loop_vinfo);
 
   unsigned HOST_WIDE_INT target_alignment_c;
   int misalign;
@@ -1638,14 +1727,16 @@ vect_dr_misalign_for_aligned_access (dr_vec_info *dr_info)
            of DR_PEEL_INFO is known at compile time.  */
 
 static void
-vect_update_misalignment_for_peel (dr_vec_info *dr_info,
+vect_update_misalignment_for_peel (loop_vec_info loop_vinfo,
+				   dr_vec_info *dr_info,
 				   dr_vec_info *dr_peel_info, int npeel)
 {
   /* If dr_info is aligned of dr_peel_info is, then mark it so.  */
   if (vect_dr_aligned_if_peeled_dr_is (dr_info, dr_peel_info))
     {
       SET_DR_MISALIGNMENT (dr_info,
-			   vect_dr_misalign_for_aligned_access (dr_peel_info));
+			   vect_dr_misalign_for_aligned_access (loop_vinfo,
+								dr_peel_info));
       return;
     }
 
@@ -1718,7 +1809,7 @@ not_size_aligned (tree exp)
    a few loop iterations.  Return false otherwise.  */
 
 static bool
-vector_alignment_reachable_p (dr_vec_info *dr_info, poly_uint64 vf)
+vector_alignment_reachable_p (loop_vec_info loop_vinfo, dr_vec_info *dr_info)
 {
   stmt_vec_info stmt_info = dr_info->stmt;
   tree vectype = STMT_VINFO_VECTYPE (stmt_info);
@@ -1726,43 +1817,51 @@ vector_alignment_reachable_p (dr_vec_info *dr_info, poly_uint64 vf)
   poly_uint64 vector_size = GET_MODE_SIZE (TYPE_MODE (vectype));
   unsigned elem_size = vector_element_size (vector_size, nelements);
   unsigned group_size = 1;
+  bool negative = (TREE_CODE (DR_STEP (dr_info->dr)) == INTEGER_CST
+		   && tree_int_cst_sgn (DR_STEP (dr_info->dr)) < 0);
+  poly_int64 off
+    = vect_get_misalign_offset (negative, vectype, stmt_info, loop_vinfo);
+  int misalignment = dr_misalignment (dr_info, vectype, off);
 
   if (STMT_VINFO_GROUPED_ACCESS (stmt_info))
     {
-      /* For interleaved access we peel only if number of iterations in
-	 the prolog loop ({VF - misalignment}), is a multiple of the
-	 number of the interleaved accesses.  */
-
       /* FORNOW: handle only known alignment.  */
-      if (!known_alignment_for_access_p (dr_info, vectype))
-	return false;
-
-      unsigned mis_in_elements = dr_misalignment (dr_info, vectype) / elem_size;
-      if (!multiple_p (nelements - mis_in_elements, DR_GROUP_SIZE (stmt_info)))
+      if (misalignment == DR_MISALIGNMENT_UNKNOWN)
 	return false;
 
       group_size = DR_GROUP_SIZE (DR_GROUP_FIRST_ELEMENT (stmt_info));
+
+      /* For interleaved access the distance to the alignment boundary in
+	 the direction of peeling must be a multiple of the size in bytes of
+	 the interleaving group.  */
+      poly_uint64 distance = misalignment;
+      if (!negative && misalignment != 0)
+	distance = DR_TARGET_ALIGNMENT (dr_info) - misalignment;
+
+      if (!multiple_p (distance,
+		       (unsigned HOST_WIDE_INT) elem_size * group_size))
+	return false;
     }
 
   /* If the vectorization factor does not guarantee DR advancement of
      a multiple of the target alignment no peeling will help.  */
-  if (!multiple_p (elem_size * group_size * vf, dr_target_alignment (dr_info)))
+  if (!multiple_p (elem_size * group_size
+		   * LOOP_VINFO_VECT_FACTOR (loop_vinfo),
+		   dr_target_alignment (dr_info)))
     return false;
 
   /* If misalignment is known at the compile time then allow peeling
      only if natural alignment is reachable through peeling.  */
-  if (known_alignment_for_access_p (dr_info, vectype)
-      && !aligned_access_p (dr_info, vectype))
+  if (misalignment != DR_MISALIGNMENT_UNKNOWN && misalignment != 0)
     {
-      HOST_WIDE_INT elmsize =
-		int_cst_value (TYPE_SIZE_UNIT (TREE_TYPE (vectype)));
+      auto elmsize = tree_to_uhwi (TYPE_SIZE_UNIT (TREE_TYPE (vectype)));
       if (dump_enabled_p ())
 	{
 	  dump_printf_loc (MSG_NOTE, vect_location,
 	                   "data size = %wd. misalignment = %d.\n", elmsize,
-			   dr_misalignment (dr_info, vectype));
+			   misalignment);
 	}
-      if (dr_misalignment (dr_info, vectype) % elmsize)
+      if (misalignment % elmsize)
 	{
 	  if (dump_enabled_p ())
 	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
@@ -1771,7 +1870,7 @@ vector_alignment_reachable_p (dr_vec_info *dr_info, poly_uint64 vf)
 	}
     }
 
-  if (!known_alignment_for_access_p (dr_info, vectype))
+  if (misalignment == DR_MISALIGNMENT_UNKNOWN)
     {
       tree type = TREE_TYPE (DR_REF (dr_info->dr));
       bool is_packed = not_size_aligned (DR_REF (dr_info->dr));
@@ -1885,6 +1984,24 @@ vect_peeling_hash_insert (hash_table<peel_info_hasher> *peeling_htab,
 }
 
 
+/* Return the number of bytes a data reference advances per scalar iteration
+   when peeling for alignment.  */
+
+static unsigned HOST_WIDE_INT
+vect_get_peeling_step (dr_vec_info *dr_info)
+{
+  unsigned HOST_WIDE_INT step = vect_get_scalar_dr_size (dr_info);
+  stmt_vec_info stmt_info = dr_info->stmt;
+
+  /* For interleaved data access every iteration advances past all the
+     members of the group.  */
+  if (STMT_VINFO_GROUPED_ACCESS (stmt_info))
+    step *= DR_GROUP_SIZE (DR_GROUP_FIRST_ELEMENT (stmt_info));
+
+  return step;
+}
+
+
 /* Traverse peeling hash table to find peeling option that aligns maximum
    number of data accesses.  */
 
@@ -1906,6 +2023,34 @@ vect_peeling_hash_get_most_frequent (_vect_peel_info **slot,
   return 1;
 }
 
+/* Return the vector access misalignment of DR_INFO after peeling NPEEL
+   scalar iterations to align DR0_INFO.  OFFSET locates the vector access
+   relative to the scalar address.  Do not change the recorded alignment
+   until peeling has been chosen.  */
+
+static int
+vect_get_peeling_misalignment (dr_vec_info *dr_info, dr_vec_info *dr0_info,
+			       unsigned int npeel, poly_int64 offset)
+{
+  if (dr_info == dr0_info
+      || vect_dr_aligned_if_peeled_dr_is (dr_info, dr0_info))
+    return 0;
+
+  unsigned HOST_WIDE_INT alignment;
+  if (!known_alignment_for_access_p (dr0_info,
+				     STMT_VINFO_VECTYPE (dr0_info->stmt))
+      || !DR_TARGET_ALIGNMENT (dr_info).is_constant (&alignment))
+    return DR_MISALIGNMENT_UNKNOWN;
+
+  tree vectype = STMT_VINFO_VECTYPE (dr_info->stmt);
+  int misalignment = dr_misalignment (dr_info, vectype, offset);
+  if (misalignment == DR_MISALIGNMENT_UNKNOWN)
+    return misalignment;
+
+  misalignment += npeel * TREE_INT_CST_LOW (DR_STEP (dr_info->dr));
+  return misalignment & (alignment - 1);
+}
+
 /* Get the costs of peeling NPEEL iterations for LOOP_VINFO, checking
    data access costs for all data refs.  If UNKNOWN_MISALIGNMENT is true,
    npeel is computed at runtime but DR0_INFO's misalignment will be zero
@@ -1922,11 +2067,6 @@ vect_get_peeling_costs_all_drs (loop_vec_info loop_vinfo,
 {
   vec<data_reference_p> datarefs = LOOP_VINFO_DATAREFS (loop_vinfo);
 
-  bool dr0_alignment_known_p
-    = (dr0_info
-       && known_alignment_for_access_p (dr0_info,
-					STMT_VINFO_VECTYPE (dr0_info->stmt)));
-
   for (data_reference *dr : datarefs)
     {
       dr_vec_info *dr_info = loop_vinfo->lookup_dr (dr);
@@ -1936,30 +2076,18 @@ vect_get_peeling_costs_all_drs (loop_vec_info loop_vinfo,
       tree vectype = STMT_VINFO_VECTYPE (dr_info->stmt);
       dr_alignment_support alignment_support_scheme;
       int misalignment;
-      unsigned HOST_WIDE_INT alignment;
 
       bool negative = tree_int_cst_compare (DR_STEP (dr_info->dr),
 					    size_zero_node) < 0;
-      poly_int64 off = 0;
-      if (negative)
-	off = ((TYPE_VECTOR_SUBPARTS (vectype) - 1)
-	       * -TREE_INT_CST_LOW (TYPE_SIZE_UNIT (TREE_TYPE (vectype))));
+      poly_int64 off
+	= vect_get_misalign_offset (negative, vectype, dr_info->stmt, loop_vinfo);
 
       if (npeel == 0)
 	misalignment = dr_misalignment (dr_info, vectype, off);
-      else if (dr_info == dr0_info
-	       || vect_dr_aligned_if_peeled_dr_is (dr_info, dr0_info))
-	misalignment = 0;
-      else if (!dr0_alignment_known_p
-	       || !known_alignment_for_access_p (dr_info, vectype)
-	       || !DR_TARGET_ALIGNMENT (dr_info).is_constant (&alignment))
-	misalignment = DR_MISALIGNMENT_UNKNOWN;
       else
-	{
-	  misalignment = dr_misalignment (dr_info, vectype, off);
-	  misalignment += npeel * TREE_INT_CST_LOW (DR_STEP (dr_info->dr));
-	  misalignment &= alignment - 1;
-	}
+	misalignment
+	  = vect_get_peeling_misalignment (dr_info, dr0_info, npeel, off);
+
       alignment_support_scheme
 	= vect_supportable_dr_alignment (loop_vinfo, dr_info, vectype,
 					 misalignment);
@@ -2052,9 +2180,6 @@ vect_peeling_supportable (loop_vec_info loop_vinfo, dr_vec_info *dr0_info,
   vec<data_reference_p> datarefs = LOOP_VINFO_DATAREFS (loop_vinfo);
   enum dr_alignment_support supportable_dr_alignment;
 
-  bool dr0_alignment_known_p
-    = known_alignment_for_access_p (dr0_info,
-				    STMT_VINFO_VECTYPE (dr0_info->stmt));
   bool has_unsupported_dr_p = false;
   unsigned int dr0_step = tree_to_shwi (DR_STEP (dr0_info->dr));
   int known_unsupported_misalignment = DR_MISALIGNMENT_UNKNOWN;
@@ -2071,18 +2196,12 @@ vect_peeling_supportable (loop_vec_info loop_vinfo, dr_vec_info *dr0_info,
 	continue;
 
       tree vectype = STMT_VINFO_VECTYPE (dr_info->stmt);
-      int misalignment;
-      unsigned HOST_WIDE_INT alignment;
-      if (!dr0_alignment_known_p
-	  || !known_alignment_for_access_p (dr_info, vectype)
-	  || !DR_TARGET_ALIGNMENT (dr_info).is_constant (&alignment))
-	misalignment = DR_MISALIGNMENT_UNKNOWN;
-      else
-	{
-	  misalignment = dr_misalignment (dr_info, vectype);
-	  misalignment += npeel * TREE_INT_CST_LOW (DR_STEP (dr_info->dr));
-	  misalignment &= alignment - 1;
-	}
+      bool negative = (TREE_CODE (DR_STEP (dr)) == INTEGER_CST
+		       && tree_int_cst_sgn (DR_STEP (dr)) < 0);
+      poly_int64 off
+	= vect_get_misalign_offset (negative, vectype, dr_info->stmt, loop_vinfo);
+      int misalignment
+	= vect_get_peeling_misalignment (dr_info, dr0_info, npeel, off);
       supportable_dr_alignment
 	= vect_supportable_dr_alignment (loop_vinfo, dr_info, vectype,
 					 misalignment);
@@ -2107,7 +2226,7 @@ vect_peeling_supportable (loop_vec_info loop_vinfo, dr_vec_info *dr0_info,
 		amount from another known misaligned DR, peeling is unable to
 		help make all these DRs aligned together.  We won't try peeling
 		with versioning anymore.  */
-	  int curr_dr_misalignment = dr_misalignment (dr_info, vectype);
+	  int curr_dr_misalignment = dr_misalignment (dr_info, vectype, off);
 	  if (curr_dr_misalignment == 0)
 	    return peeling_unsupported;
 	  if (known_unsupported_misalignment != DR_MISALIGNMENT_UNKNOWN)
@@ -2270,6 +2389,7 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
   bool one_misalignment_known = false;
   bool one_misalignment_unknown = false;
   bool one_dr_unsupportable = false;
+  bool speculative_reads_aligned = true;
   dr_vec_info *unsupportable_dr_info = NULL;
   unsigned int dr0_same_align_drs = 0, first_store_same_align_drs = 0;
   hash_table<peel_info_hasher> peeling_htab (1);
@@ -2350,6 +2470,19 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
 	    dr_set_safe_speculative_read_required (stmt_info, false);
 	    LOOP_VINFO_MUST_USE_PARTIAL_VECTORS_P (loop_vinfo) = true;
 	  }
+
+	/* A backward speculative iteration must be aligned as a whole even
+	   when its individual vector loads are aligned.  */
+	if (dr_safe_speculative_read_required (stmt_info)
+	    && TREE_CODE (DR_STEP (dr)) == INTEGER_CST
+	    && tree_int_cst_sgn (DR_STEP (dr)) < 0)
+	  {
+	    tree vectype = STMT_VINFO_VECTYPE (stmt_info);
+	    poly_int64 off
+	      = vect_get_misalign_offset (true, vectype, stmt_info, loop_vinfo);
+	    speculative_reads_aligned
+	      &= dr_misalignment (dr_info, vectype, off) == 0;
+	  }
       }
 
   /* While cost model enhancements are expected in the future, the high level
@@ -2401,7 +2534,7 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
       stmt_vec_info stmt_info = dr_info->stmt;
       tree vectype = STMT_VINFO_VECTYPE (stmt_info);
 
-      do_peeling = vector_alignment_reachable_p (dr_info, vf);
+      do_peeling = vector_alignment_reachable_p (loop_vinfo, dr_info);
       if (do_peeling)
         {
 	  if (known_alignment_for_access_p (dr_info, vectype))
@@ -2410,42 +2543,42 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
 	      bool negative = tree_int_cst_compare (DR_STEP (dr),
 						    size_zero_node) < 0;
 
-	      /* If known_alignment_for_access_p then we have set
-	         DR_MISALIGNMENT which is only done if we know it at compiler
-	         time, so it is safe to assume target alignment is constant.
-	       */
+	      /* The target alignment is constant for a reference with
+		 compile-time DR_MISALIGNMENT.  */
 	      unsigned int target_align =
 		DR_TARGET_ALIGNMENT (dr_info).to_constant ();
-	      unsigned HOST_WIDE_INT dr_size = vect_get_scalar_dr_size (dr_info);
-	      poly_int64 off = 0;
-	      if (negative)
-		off = (TYPE_VECTOR_SUBPARTS (vectype) - 1) * -dr_size;
+	      unsigned HOST_WIDE_INT step = vect_get_peeling_step (dr_info);
+	      poly_int64 off
+		= vect_get_misalign_offset (negative, vectype, stmt_info,
+					    loop_vinfo);
 	      unsigned int mis = dr_misalignment (dr_info, vectype, off);
 	      mis = negative ? mis : -mis;
 	      if (mis != 0)
-		npeel_tmp = (mis & (target_align - 1)) / dr_size;
+		npeel_tmp = (mis & (target_align - 1)) / step;
 
-              /* For multiple types, it is possible that the bigger type access
-                 will have more than one peeling option.  E.g., a loop with two
-                 types: one of size (vector size / 4), and the other one of
-                 size (vector size / 8).  Vectorization factor will 8.  If both
-                 accesses are misaligned by 3, the first one needs one scalar
-                 iteration to be aligned, and the second one needs 5.  But the
-		 first one will be aligned also by peeling 5 scalar
-                 iterations, and in that case both accesses will be aligned.
-                 Hence, except for the immediate peeling amount, we also want
-                 to try to add full vector size, while we don't exceed
-                 vectorization factor.
-                 We do this automatically for cost model, since we calculate
-		 cost for every peeling option.  */
+	      /* Once aligned, the reference is aligned again when the total
+		 advance is a multiple of TARGET_ALIGN.  PEEL_PERIOD is the
+		 smallest number of scalar iterations that does this.  */
+	      unsigned int peel_period
+		= target_align / gcd (target_align, step % target_align);
+
+	      /* For multiple types, it is possible that the bigger type access
+		 will have more than one peeling option.  E.g., a loop with two
+		 types: one of size (vector size / 4), and the other one of
+		 size (vector size / 8).  The vectorization factor will be 8.
+		 If both forward accesses are misaligned by 3 elements, the
+		 first one needs one scalar iteration to be aligned, and the
+		 second one needs 5.  But the first one will also be aligned by
+		 peeling 5 scalar iterations, so both accesses will be aligned.
+
+		 With the unlimited cost model, also try multiples of
+		 PEEL_PERIOD beyond the immediate peeling amount, up to the
+		 vectorization factor.  With costing enabled, we already check
+		 how each reference's immediate peeling option affects all the
+		 other accesses.  All counts are in scalar loop iterations.  */
 	      poly_uint64 nscalars = npeel_tmp;
-              if (unlimited_cost_model (LOOP_VINFO_LOOP (loop_vinfo)))
-		{
-		  unsigned group_size = 1;
-		  if (STMT_VINFO_GROUPED_ACCESS (stmt_info))
-		    group_size = DR_GROUP_SIZE (stmt_info);
-		  nscalars = vf * group_size;
-		}
+	      if (unlimited_cost_model (loop))
+		nscalars = vf;
 
 	      /* Save info about DR in the hash table.  Also include peeling
 		 amounts according to the explanation above.  Indicate
@@ -2461,7 +2594,7 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
                   vect_peeling_hash_insert (&peeling_htab, loop_vinfo,
 					    dr_info, npeel_tmp,
 					    supportable_if_not_aligned);
-		  npeel_tmp += MAX (1, target_align / dr_size);
+		  npeel_tmp += peel_period;
                 }
 
 	      one_misalignment_known = true;
@@ -2517,7 +2650,11 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
         }
       else
         {
-	  if (!aligned_access_p (dr_info, vectype))
+	  bool negative = (TREE_CODE (DR_STEP (dr)) == INTEGER_CST
+			   && tree_int_cst_sgn (DR_STEP (dr)) < 0);
+	  poly_int64 off
+	    = vect_get_misalign_offset (negative, vectype, stmt_info, loop_vinfo);
+	  if (dr_misalignment (dr_info, vectype, off) != 0)
             {
               if (dump_enabled_p ())
                 dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
@@ -2673,38 +2810,27 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
       if (known_alignment_for_access_p (dr0_info,
 					STMT_VINFO_VECTYPE (stmt_info)))
         {
-	  bool negative = tree_int_cst_compare (DR_STEP (dr0_info->dr),
-						size_zero_node) < 0;
-          if (!npeel)
-            {
-              /* Since it's known at compile time, compute the number of
-                 iterations in the peeled loop (the peeling factor) for use in
-                 updating DR_MISALIGNMENT values.  The peeling factor is the
-                 vectorization factor minus the misalignment as an element
-                 count.  */
+	  /* If no nonzero peel count was selected for this reference, compute
+	     it now for use in updating the other references' misalignments.  */
+	  if (!npeel)
+	    {
 	      tree vectype = STMT_VINFO_VECTYPE (stmt_info);
-	      poly_int64 off = 0;
-	      if (negative)
-		off = ((TYPE_VECTOR_SUBPARTS (vectype) - 1)
-		       * -TREE_INT_CST_LOW (TYPE_SIZE_UNIT (TREE_TYPE (vectype))));
-	      unsigned int mis
-		= dr_misalignment (dr0_info, vectype, off);
+	      bool negative
+		= tree_int_cst_compare (DR_STEP (dr0_info->dr),
+					size_zero_node) < 0;
+	      poly_int64 off
+		= vect_get_misalign_offset (negative, vectype, stmt_info,
+					    loop_vinfo);
+	      unsigned int mis = dr_misalignment (dr0_info, vectype, off);
 	      mis = negative ? mis : -mis;
-	      /* If known_alignment_for_access_p then we have set
-	         DR_MISALIGNMENT which is only done if we know it at compiler
-	         time, so it is safe to assume target alignment is constant.
-	       */
-	      unsigned int target_align =
-		DR_TARGET_ALIGNMENT (dr0_info).to_constant ();
-	      npeel = ((mis & (target_align - 1))
-		       / vect_get_scalar_dr_size (dr0_info));
-            }
 
-	  /* For interleaved data access every iteration accesses all the
-	     members of the group, therefore we divide the number of iterations
-	     by the group size.  */
-	  if (STMT_VINFO_GROUPED_ACCESS (stmt_info))
-	    npeel /= DR_GROUP_SIZE (stmt_info);
+	      /* The target alignment is constant for a reference with
+		 compile-time DR_MISALIGNMENT.  */
+	      unsigned int target_align
+		= DR_TARGET_ALIGNMENT (dr0_info).to_constant ();
+	      npeel = ((mis & (target_align - 1))
+		       / vect_get_peeling_step (dr0_info));
+	    }
 
           if (dump_enabled_p ())
             dump_printf_loc (MSG_NOTE, vect_location,
@@ -2736,6 +2862,8 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
       /* Check if all datarefs are supportable and log.  */
       if (do_peeling
 	  && npeel == 0
+	  && !try_peeling_with_versioning
+	  && speculative_reads_aligned
 	  && known_alignment_for_access_p (dr0_info,
 					   STMT_VINFO_VECTYPE (stmt_info)))
 	return opt_result::success ();
@@ -2789,55 +2917,11 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
 	      < assumed_vf + max_peel)
 	    do_peeling = false;
 	}
-
-      if (do_peeling)
-        {
-          /* (1.2) Update the DR_MISALIGNMENT of each data reference DR_i.
-             If the misalignment of DR_i is identical to that of dr0 then set
-             DR_MISALIGNMENT (DR_i) to zero.  If the misalignment of DR_i and
-             dr0 are known at compile time then increment DR_MISALIGNMENT (DR_i)
-             by the peeling factor times the element size of DR_i (MOD the
-             vectorization factor times the size).  Otherwise, the
-             misalignment of DR_i must be set to unknown.  */
-	  FOR_EACH_VEC_ELT (datarefs, i, dr)
-	    if (dr != dr0_info->dr)
-	      {
-		dr_vec_info *dr_info = loop_vinfo->lookup_dr (dr);
-		if (!vect_relevant_for_alignment_p (dr_info))
-		  continue;
-
-		vect_update_misalignment_for_peel (dr_info, dr0_info, npeel);
-	      }
-	}
-
-      if (do_peeling && !try_peeling_with_versioning)
-	{
-	  /* Update data structures if peeling will be applied alone.  */
-          LOOP_VINFO_UNALIGNED_DR (loop_vinfo) = dr0_info;
-          if (npeel)
-            LOOP_VINFO_PEELING_FOR_ALIGNMENT (loop_vinfo) = npeel;
-          else
-	    LOOP_VINFO_PEELING_FOR_ALIGNMENT (loop_vinfo) = -1;
-	  SET_DR_MISALIGNMENT (dr0_info,
-			       vect_dr_misalign_for_aligned_access (dr0_info));
-	  if (dump_enabled_p ())
-            {
-              dump_printf_loc (MSG_NOTE, vect_location,
-                               "Alignment of access forced using peeling.\n");
-              dump_printf_loc (MSG_NOTE, vect_location,
-                               "Peeling for alignment will be applied.\n");
-            }
-
-	  /* The inside-loop cost will be accounted for in vectorizable_load
-	     and vectorizable_store correctly with adjusted alignments.
-	     Drop the body_cst_vec on the floor here.  */
-	  return opt_result::success ();
-        }
     }
 
   /* (2) Versioning to force alignment.  */
 
-  /* Try versioning if:
+  /* Try versioning when peeling alone is insufficient and:
      1) optimize loop for speed and the cost-model is not cheap
      2) there is at least one unsupported misaligned data ref with an unknown
         misalignment, and
@@ -2845,7 +2929,8 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
      4) the number of runtime alignment checks is within reason.  */
 
   do_versioning
-    = (optimize_loop_nest_for_speed_p (loop)
+    = ((!do_peeling || try_peeling_with_versioning)
+       && optimize_loop_nest_for_speed_p (loop)
        && !loop->inner /* FORNOW */
        && loop_cost_model (loop) > VECT_COST_MODEL_CHEAP);
 
@@ -2867,12 +2952,13 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
 	  tree vectype = STMT_VINFO_VECTYPE (stmt_info);
 	  bool negative = tree_int_cst_compare (DR_STEP (dr),
 						size_zero_node) < 0;
-	  poly_int64 off = 0;
-	  if (negative)
-	    off = ((TYPE_VECTOR_SUBPARTS (vectype) - 1)
-		   * -TREE_INT_CST_LOW (TYPE_SIZE_UNIT (TREE_TYPE (vectype))));
-	  int misalignment;
-	  if ((misalignment = dr_misalignment (dr_info, vectype, off)) == 0)
+	  poly_int64 off
+	    = vect_get_misalign_offset (negative, vectype, stmt_info, loop_vinfo);
+	  int misalignment
+	    = (do_peeling && dr_info != dr0_info
+	       ? vect_get_peeling_misalignment (dr_info, dr0_info, npeel, off)
+	       : dr_misalignment (dr_info, vectype, off));
+	  if (misalignment == 0)
 	    continue;
 
 	  enum dr_alignment_support supportable_dr_alignment
@@ -2932,6 +3018,45 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
   if (try_peeling_with_versioning && !do_versioning)
     do_peeling = false;
 
+  if (do_peeling)
+    {
+      /* Peeling and any required versioning have now been accepted.
+	 Update the other references before marking the references
+	 aligned by peeling or versioning.  */
+      for (data_reference *dr : datarefs)
+	{
+	  dr_vec_info *dr_info = loop_vinfo->lookup_dr (dr);
+	  if (dr != dr0_info->dr && vect_relevant_for_alignment_p (dr_info))
+	    vect_update_misalignment_for_peel (loop_vinfo, dr_info,
+					       dr0_info, npeel);
+	}
+
+      if (!do_versioning)
+	{
+	  /* Update data structures if peeling will be applied alone.  */
+	  LOOP_VINFO_UNALIGNED_DR (loop_vinfo) = dr0_info;
+	  if (npeel)
+	    LOOP_VINFO_PEELING_FOR_ALIGNMENT (loop_vinfo) = npeel;
+	  else
+	    LOOP_VINFO_PEELING_FOR_ALIGNMENT (loop_vinfo) = -1;
+	  SET_DR_MISALIGNMENT (dr0_info,
+			       vect_dr_misalign_for_aligned_access (loop_vinfo,
+								    dr0_info));
+	  if (dump_enabled_p ())
+	    {
+	      dump_printf_loc (MSG_NOTE, vect_location,
+			       "Alignment of access forced using peeling.\n");
+	      dump_printf_loc (MSG_NOTE, vect_location,
+			       "Peeling for alignment will be applied.\n");
+	    }
+
+	  /* The inside-loop cost will be accounted for in vectorizable_load
+	     and vectorizable_store correctly with adjusted alignments.
+	     Drop the body_cst_vec on the floor here.  */
+	  return opt_result::success ();
+	}
+    }
+
   if (do_versioning)
     {
       const vec<stmt_vec_info> &may_misalign_stmts
@@ -2945,7 +3070,8 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
         {
 	  dr_vec_info *dr_info = STMT_VINFO_DR_INFO (stmt_info);
 	  SET_DR_MISALIGNMENT (dr_info,
-			       vect_dr_misalign_for_aligned_access (dr_info));
+			       vect_dr_misalign_for_aligned_access (loop_vinfo,
+								    dr_info));
 	  if (dump_enabled_p ())
             dump_printf_loc (MSG_NOTE, vect_location,
                              "Alignment of access forced using versioning.\n");
@@ -2979,6 +3105,10 @@ vect_enhance_data_refs_alignment (loop_vec_info loop_vinfo)
 
   /* This point is reached if neither peeling nor versioning is being done.  */
   gcc_assert (! (do_peeling || do_versioning));
+
+  if (!speculative_reads_aligned)
+    return opt_result::failure_at
+      (vect_location, "cannot align speculative backward access");
 
   return opt_result::success ();
 }
@@ -4704,6 +4834,141 @@ vect_describe_gather_scatter_call (stmt_vec_info stmt_info,
   info->memory_type = TREE_TYPE (DR_REF (dr));
 }
 
+/* Return true if the gather load offset OFF is the same for all lanes of
+   each vector of N = CONST_NUNITS lanes in LOOP.  This assumes every vector
+   starts at a scalar iteration S with S % N == 0; the caller must check that
+   against peeling and epilogue loops.  N rather than the vectorization
+   factor is the chunk size: vector copy J covers the scalar iterations
+   S + J * N to S + J * N + N - 1, and the vectorization factor is a multiple
+   of N.  If the offset is uniform, the gather can use a scalar load plus
+   broadcast instead of a full emulated gather.
+
+   For example, with i = {0, +, 1}, N = 4 and a load of a[i >> 2]:
+
+     chunk 0: i = {0,1,2,3} -> i >> 2 = {0,0,0,0}
+     chunk 1: i = {4,5,6,7} -> i >> 2 = {1,1,1,1}
+
+   OFF must be i OP k with k an INTEGER_CST and the SCEV of i must be
+   {B, +, 1} with B >= 0, B % N == 0 and N < 2^precision of i, so that
+   each chunk is m * N to m * N + N - 1.  N is a power of two, N = 2^p.
+   Then:
+   * i >> k is uniform iff N - 1 < 2^k.
+   * i / k is uniform iff k % N == 0.  N - 1 < k is not enough for a
+     divisor that is not a power of two (N = 4, k = 5: chunk {4,5,6,7}
+     gives {0,1,1,1}).  A signed i must not wrap: with -fwrapv it can
+     become negative, and division truncates toward zero, so
+     {-8,-7,-6,-5} / 4 gives {-2,-1,-1,-1}.
+   * i & k is uniform iff (k & (N - 1)) == 0.  The low p bits of i vary
+     across the lanes of a chunk and the higher bits are fixed (N = 8,
+     chunk 5: i = 40 to 47, binary 101000 to 101111), so i & k is the same
+     on every lane iff k has none of the low p bits set.  */
+
+bool
+vect_check_gather_load_offset_uniform (class loop *loop,
+				       HOST_WIDE_INT const_nunits,
+				       tree off)
+{
+  /* Check ensures that the offset is an SSA_NAME which is qualified for
+     uniform detection.  */
+  if (!off || TREE_CODE (off) != SSA_NAME)
+    return false;
+  tree chrec1 = NULL_TREE, rhs1 = NULL_TREE, rhs2 = NULL_TREE;
+  gimple *def_stmt = SSA_NAME_DEF_STMT (off);
+  if (!is_gimple_assign (def_stmt))
+    return false;
+  tree_code op_code = ERROR_MARK;
+  op_code = gimple_assign_rhs_code (def_stmt);
+  if (op_code != BIT_AND_EXPR && op_code != TRUNC_DIV_EXPR
+      && op_code != RSHIFT_EXPR)
+    return false;
+  rhs1 = gimple_assign_rhs1 (def_stmt);
+  rhs2 = gimple_assign_rhs2 (def_stmt);
+  /* Strict check for operand 2 to be constant.  */
+  if (TREE_CODE (rhs2) != INTEGER_CST)
+    return false;
+  /* OFF can be defined by a pattern stmt, whose operands need not be in
+     the IL.  */
+  if (TREE_CODE (rhs1) != SSA_NAME
+      || SSA_NAME_IS_DEFAULT_DEF (rhs1)
+      || !gimple_bb (SSA_NAME_DEF_STMT (rhs1)))
+    return false;
+  if (dump_enabled_p ())
+    dump_printf_loc (MSG_NOTE, vect_location,
+		     "offset uniformity check at vector nunits=%wd\n",
+		     const_nunits);
+  chrec1 = analyze_scalar_evolution
+	   (gimple_bb (SSA_NAME_DEF_STMT (rhs1))->loop_father, rhs1);
+  chrec1 = instantiate_parameters (loop, chrec1);
+  if (!chrec1 || chrec1 == chrec_dont_know)
+    return false;
+  /* Strict check for operand 1 to be poly rec in LOOP.  */
+  if (TREE_CODE (chrec1) != POLYNOMIAL_CHREC
+      || CHREC_VARIABLE (chrec1) != (unsigned) loop->num)
+    return false;
+  tree scev_base = CHREC_LEFT (chrec1);
+  tree scev_step = CHREC_RIGHT (chrec1);
+  /* Valid for {B, +, 1} induction pattern now.
+     TODO Extend to handle general case.  */
+  if (TREE_CODE (scev_base) != INTEGER_CST
+      || TREE_CODE (scev_step) != INTEGER_CST
+      || !integer_onep (scev_step)
+      || tree_int_cst_sgn (scev_base) < 0)
+    {
+      if (dump_enabled_p ())
+	dump_printf_loc (MSG_NOTE, vect_location,
+			 "cannot determine uniformity"
+			 " because of non-constant or negative base or non-one"
+			 " step\n");
+      return false;
+    }
+  /* N must be below 2^precision of i: otherwise N truncates to 0 below
+     and i wraps within a single vector.  */
+  if (exact_log2 (const_nunits) >= (int) TYPE_PRECISION (TREE_TYPE (rhs1)))
+    return false;
+  /* Convert SCEV components and operands to wide_int for uniformity analysis.
+     These values are used to determine if the gather load offset is uniform
+     across vector lanes based on the operation type (RSHIFT, TRUNC_DIV, or
+     BIT_AND) and the relationship between the vector number of lanes and the
+     operand.  */
+  wide_int rhs_wi = wi::to_wide (rhs2);
+  unsigned prec = TYPE_PRECISION (TREE_TYPE (rhs1));
+  unsigned int base_prec = TYPE_PRECISION (TREE_TYPE (scev_base));
+  wide_int base_wi = wi::to_wide (scev_base);
+  wide_int vf_m1 = wi::uhwi (const_nunits - 1, prec);
+  wide_int vf_base = wi::uhwi (const_nunits, base_prec);
+  /* {B,+,1} has the {0,+,1} chunk shape iff B is a multiple of N.
+     All three operators need this, so reject once.  */
+  if (!wi::eq_p (wi::umod_trunc (base_wi, vf_base), wi::zero (base_prec)))
+    return false;
+  bool is_uniform = false;
+  if (op_code == RSHIFT_EXPR)
+    {
+      wide_int pow2_k = wi::lshift (wi::one (prec), rhs_wi);
+      if (tree_int_cst_sgn (rhs2) >= 0 && wi::ltu_p (vf_m1, pow2_k))
+	is_uniform = true;
+    }
+  else if (op_code == TRUNC_DIV_EXPR
+	   && !(!TYPE_UNSIGNED (TREE_TYPE (rhs1))
+		&& TYPE_OVERFLOW_WRAPS (TREE_TYPE (rhs1))))
+    {
+      wide_int vf_wi = wi::uhwi (const_nunits, prec);
+      if (wi::eq_p (wi::umod_trunc (rhs_wi, vf_wi), wi::zero (prec)))
+	is_uniform = true;
+    }
+  else if (op_code == BIT_AND_EXPR)
+    {
+      wide_int mask_m1 = wi::bit_and (rhs_wi, vf_m1);
+      if (wi::eq_p (mask_m1, wi::zero (prec)))
+	is_uniform = true;
+    }
+  if (is_uniform && dump_enabled_p ())
+    dump_printf_loc (MSG_OPTIMIZED_LOCATIONS, vect_location,
+		     "gather offset is uniform across %wd vector lanes, "
+		     "broadcast optimization possible\n",
+		     const_nunits);
+  return is_uniform;
+}
+
 /* Return true if a non-affine read or write in STMT_INFO is suitable for a
    gather load or scatter store with VECTYPE.  Describe the operation in *INFO
    if so.  If it is suitable and ELSVALS is nonzero store the supported else
@@ -4764,9 +5029,9 @@ vect_check_gather_scatter (stmt_vec_info stmt_info, tree vectype,
       && integer_zerop (TREE_OPERAND (base, 1))
       && !expr_invariant_in_loop_p (loop, TREE_OPERAND (base, 0)))
     {
-      gimple *def_stmt = SSA_NAME_DEF_STMT (TREE_OPERAND (base, 0));
-      if (is_gimple_assign (def_stmt)
-	  && gimple_assign_rhs_code (def_stmt) == ADDR_EXPR)
+      auto *def_stmt
+	= dyn_cast<gassign *> (SSA_NAME_DEF_STMT (TREE_OPERAND (base, 0)));
+      if (def_stmt && gimple_assign_rhs_code (def_stmt) == ADDR_EXPR)
 	base = TREE_OPERAND (gimple_assign_rhs1 (def_stmt), 0);
     }
 
@@ -4843,12 +5108,11 @@ vect_check_gather_scatter (stmt_vec_info stmt_info, tree vectype,
 
       if (TREE_CODE (off) == SSA_NAME)
 	{
-	  gimple *def_stmt = SSA_NAME_DEF_STMT (off);
-
 	  if (expr_invariant_in_loop_p (loop, off))
 	    return false;
 
-	  if (gimple_code (def_stmt) != GIMPLE_ASSIGN)
+	  auto *def_stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (off));
+	  if (!def_stmt)
 	    break;
 
 	  op0 = gimple_assign_rhs1 (def_stmt);
@@ -5046,7 +5310,8 @@ vect_check_gather_scatter (stmt_vec_info stmt_info, tree vectype,
 opt_result
 vect_find_stmt_data_reference (loop_p loop, gimple *stmt,
 			       vec<data_reference_p> *datarefs,
-			       vec<int> *dataref_groups, int group_id)
+			       vec<int> *dataref_groups, int group_id,
+			       bool record_nowrap_assumptions_p)
 {
   /* We can ignore clobbers for dataref analysis - they are removed during
      loop vectorization and BB vectorization checks dependences with a
@@ -5065,7 +5330,8 @@ vect_find_stmt_data_reference (loop_p loop, gimple *stmt,
 				   stmt);
 
   auto_vec<data_reference_p, 2> refs;
-  opt_result res = find_data_references_in_stmt (loop, stmt, &refs, true);
+  opt_result res = find_data_references_in_stmt (loop, stmt, &refs,
+						 record_nowrap_assumptions_p);
   if (!res)
     return res;
 
@@ -5123,7 +5389,7 @@ vect_find_stmt_data_reference (loop_p loop, gimple *stmt,
       struct data_reference *newdr
 	= create_data_ref (NULL, loop_containing_stmt (stmt), DR_REF (dr), stmt,
 			   DR_IS_READ (dr), DR_IS_CONDITIONAL_IN_STMT (dr),
-			   true);
+			   record_nowrap_assumptions_p);
       if (DR_BASE_ADDRESS (newdr)
 	  && DR_OFFSET (newdr)
 	  && DR_INIT (newdr)
@@ -5156,10 +5422,11 @@ vect_find_stmt_data_reference (loop_p loop, gimple *stmt,
 	    {
 	      gimple *def = SSA_NAME_DEF_STMT (off);
 	      /* Look through widening conversion.  */
-	      if (is_gimple_assign (def)
-		  && CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (def)))
+	      gassign *conv = dyn_cast<gassign *> (def);
+	      if (conv
+		  && CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (conv)))
 		{
-		  tree rhs1 = gimple_assign_rhs1 (def);
+		  tree rhs1 = gimple_assign_rhs1 (conv);
 		  if (TREE_CODE (rhs1) == SSA_NAME
 		      && INTEGRAL_TYPE_P (TREE_TYPE (rhs1))
 		      && (TYPE_PRECISION (TREE_TYPE (off))
@@ -6024,21 +6291,40 @@ bump_vector_ptr (vec_info *vinfo,
 }
 
 
-/* Copy memory reference info such as base/clique from the SRC reference
+/* Copy memory reference info such as base/clique from the SRC stmts reference
    to the DEST MEM_REF.  */
 
 void
-vect_copy_ref_info (tree dest, tree src)
+vect_copy_ref_info (tree dest, stmt_vec_info src)
 {
   if (TREE_CODE (dest) != MEM_REF)
     return;
 
-  tree src_base = src;
+  tree src_base = DR_REF (STMT_VINFO_DR_INFO (src)->dr);
   while (handled_component_p (src_base))
     src_base = TREE_OPERAND (src_base, 0);
   if (TREE_CODE (src_base) != MEM_REF
       && TREE_CODE (src_base) != TARGET_MEM_REF)
     return;
+
+  if (MR_DEPENDENCE_CLIQUE (src_base) == 0)
+    return;
+
+  /* Verify the restrict information is consistent across the group.  */
+  if (STMT_VINFO_GROUPED_ACCESS (src))
+    for (auto si = DR_GROUP_FIRST_ELEMENT (src); si;
+	 si = DR_GROUP_NEXT_ELEMENT (si))
+      {
+	tree base2 = DR_REF (STMT_VINFO_DR_INFO (si)->dr);
+	while (handled_component_p (base2))
+	  base2 = TREE_OPERAND (base2, 0);
+	if (TREE_CODE (base2) != MEM_REF
+	    && TREE_CODE (base2) != TARGET_MEM_REF)
+	  return;
+	if (MR_DEPENDENCE_CLIQUE (base2) != MR_DEPENDENCE_CLIQUE (src_base)
+	    || MR_DEPENDENCE_BASE (base2) != MR_DEPENDENCE_BASE (src_base))
+	  return;
+      }
 
   MR_DEPENDENCE_CLIQUE (dest) = MR_DEPENDENCE_CLIQUE (src_base);
   MR_DEPENDENCE_BASE (dest) = MR_DEPENDENCE_BASE (src_base);
@@ -6417,7 +6703,7 @@ vect_setup_realignment (vec_info *vinfo, stmt_vec_info stmt_info, tree vectype,
       data_ref
 	= build2 (MEM_REF, TREE_TYPE (vec_dest), new_temp,
 		  build_int_cst (reference_alias_ptr_type (DR_REF (dr)), 0));
-      vect_copy_ref_info (data_ref, DR_REF (dr));
+      vect_copy_ref_info (data_ref, stmt_info);
       new_stmt = gimple_build_assign (vec_dest, data_ref);
       new_temp = make_ssa_name (vec_dest, new_stmt);
       gimple_assign_set_lhs (new_stmt, new_temp);

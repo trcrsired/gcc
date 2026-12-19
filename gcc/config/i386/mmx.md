@@ -703,7 +703,8 @@
   [(set (match_operand:V2SF 0 "register_operand" "=x,x,x")
 	(absneg:V2SF
 	  (match_operand:V2SF 1 "register_operand" "0,x,x")))
-   (use (match_operand:V2SF 2 "nonimmediate_operand" "x,0,x"))]
+   (use (unspec:V2SF [(match_operand:V2SF 2 "nonimmediate_operand" "x,0,x")]
+		     <absneg_mask>))]
   "TARGET_MMX_WITH_SSE"
   "#"
   "&& reload_completed"
@@ -720,7 +721,8 @@
 	(neg:V2SF
 	  (abs:V2SF
 	    (match_operand:V2SF 1 "register_operand" "0,x,x"))))
-   (use (match_operand:V2SF 2 "nonimmediate_operand" "x,0,x"))]
+   (use (unspec:V2SF [(match_operand:V2SF 2 "nonimmediate_operand" "x,0,x")]
+		     UNSPEC_NEG_MASK))]
   "TARGET_MMX_WITH_SSE"
   "#"
   "&& reload_completed"
@@ -731,6 +733,19 @@
     std::swap (operands[1], operands[2]);
 }
   [(set_attr "isa" "noavx,noavx,avx")])
+
+;; -(-fabs (x)): combine simplifies the NEG of *mmx_nabsv2sf2 into an ABS,
+;; but keeps the USE of the sign mask of the NEG.  Expand it again as an
+;; ABS, with its own mask.
+(define_insn_and_split "*mmx_absv2sf2_neg_mask"
+  [(set (match_operand:V2SF 0 "register_operand")
+	(abs:V2SF (match_operand:V2SF 1 "register_operand")))
+   (use (unspec:V2SF [(match_operand:V2SF 2)] UNSPEC_NEG_MASK))]
+  "TARGET_MMX_WITH_SSE && ix86_pre_reload_split ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  "ix86_expand_fp_absneg_operator (ABS, V2SFmode, operands); DONE;")
 
 (define_expand "<insn>v2sf3"
   [(set (match_operand:V2SF 0 "register_operand")
@@ -2264,7 +2279,9 @@
   [(set (match_operand:VHBF_32_64 0 "register_operand" "=x,x,x")
 	(absneg:VHBF_32_64
 	  (match_operand:VHBF_32_64 1 "register_operand" "0,x,x")))
-   (use (match_operand:VHBF_32_64 2 "register_operand" "x,0,x"))]
+   (use (unspec:VHBF_32_64
+	  [(match_operand:VHBF_32_64 2 "register_operand" "x,0,x")]
+	  <absneg_mask>))]
   "TARGET_SSE"
   "#"
   "&& reload_completed"
@@ -2281,12 +2298,25 @@
 	(neg:VHBF_32_64
 	  (abs:VHBF_32_64
 	    (match_operand:VHBF_32_64 1 "register_operand" "0,x,x"))))
-   (use (match_operand:VHBF_32_64 2 "register_operand" "x,0,x"))]
+   (use (unspec:VHBF_32_64
+	  [(match_operand:VHBF_32_64 2 "register_operand" "x,0,x")]
+	  UNSPEC_NEG_MASK))]
   "TARGET_SSE"
   "#"
   "&& reload_completed"
   [(set (match_dup 0)
 	(ior:<MODE> (match_dup 1) (match_dup 2)))])
+
+;; Likewise for -(-fabs (x)) from *mmx_nabs<mode>2.
+(define_insn_and_split "*mmx_abs<mode>2_neg_mask"
+  [(set (match_operand:VHBF_32_64 0 "register_operand")
+	(abs:VHBF_32_64 (match_operand:VHBF_32_64 1 "register_operand")))
+   (use (unspec:VHBF_32_64 [(match_operand:VHBF_32_64 2)] UNSPEC_NEG_MASK))]
+  "TARGET_SSE && ix86_pre_reload_split ()"
+  "#"
+  "&& 1"
+  [(const_int 0)]
+  "ix86_expand_fp_absneg_operator (ABS, <MODE>mode, operands); DONE;")
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;
@@ -3050,7 +3080,7 @@
   rtx op1 = gen_reg_rtx (V8HImode);
   rtx op0 = gen_reg_rtx (V8HFmode);
 
-  rtx (*gen_movd_sse) (rtx, rtx)
+  rtx_insn *(*gen_movd_sse) (rtx, rtx)
     = gen_mov<mov_to_sse_suffix>_<mmxintvecmodelower>_to_sse;
   emit_insn (gen_movd_sse (op1, operands[1]));
 
@@ -4331,15 +4361,57 @@
 })
 
 (define_expand "vcond_mask_<mode><mmxintvecmodelower>"
-  [(set (match_operand:MMXMODE124 0 "register_operand")
-	(vec_merge:MMXMODE124
-	  (match_operand:MMXMODE124 1 "vector_or_const_vector_operand")
-	  (match_operand:MMXMODE124 2 "vector_or_const_vector_operand")
+  [(set (match_operand:MMXMODEI 0 "register_operand")
+	(vec_merge:MMXMODEI
+	  (match_operand:MMXMODEI 1 "vector_or_const_vector_operand")
+	  (match_operand:MMXMODEI 2 "vector_or_const_vector_operand")
 	  (match_operand:<mmxintvecmode> 3 "register_operand")))]
   "TARGET_MMX_WITH_SSE"
 {
   ix86_expand_sse_movcc (operands[0], operands[3],
 			 operands[1], operands[2]);
+  DONE;
+})
+
+(define_expand "vcond_mask_v2sfv2si"
+  [(set (match_operand:V2SF 0 "register_operand")
+	(vec_merge:V2SF
+	  (match_operand:V2SF 1 "vector_or_const_vector_operand")
+	  (match_operand:V2SF 2 "vector_or_const_vector_operand")
+	  (match_operand:V2SI 3 "register_operand")))]
+  "TARGET_MMX_WITH_SSE"
+{
+  /* Without vec_cmpv2sfv2si no min or max can be formed, so widening
+     would only add zero extensions.  */
+  if (!ix86_partial_vec_fp_math)
+    {
+      ix86_expand_sse_movcc (operands[0], operands[3],
+			     operands[1], operands[2]);
+      DONE;
+    }
+
+  /* Do the select in V4SFmode on operands widened the same way as
+     vec_cmpv2sfv2si widens its operands, so that combine can turn a
+     select of the compared values into a min or max.  */
+  rtx ops[2];
+  for (int i = 0; i < 2; i++)
+    {
+      rtx op = operands[i + 1];
+      /* Widen a constant with zeros, so that a zero arm is still
+	 CONST0_RTX for ix86_expand_sse_movcc.  */
+      if (CONST_VECTOR_P (op))
+	ops[i] = simplify_gen_binary (VEC_CONCAT, V4SFmode, op,
+				      CONST0_RTX (V2SFmode));
+      else
+	{
+	  ops[i] = gen_reg_rtx (V4SFmode);
+	  emit_insn (gen_movq_v2sf_to_sse (ops[i], op));
+	}
+    }
+  rtx tmp = gen_reg_rtx (V4SFmode);
+  rtx mask = force_lowpart_subreg (V4SImode, operands[3], V2SImode);
+  ix86_expand_sse_movcc (tmp, mask, ops[0], ops[1]);
+  emit_move_insn (operands[0], lowpart_subreg (V2SFmode, tmp, V4SFmode));
   DONE;
 })
 
@@ -6570,7 +6642,7 @@
  "TARGET_MMX_WITH_SSE"
 {
   rtx tmp = gen_reg_rtx (<MODE>mode);
-  ix86_expand_reduc (gen_<code><mode>3, tmp, operands[1]);
+  ix86_expand_reduc (gen_insn_<code><mode>3, tmp, operands[1]);
   emit_insn (gen_vec_extract<mode><mmxscalarmodelower> (operands[0],
 						       tmp, const0_rtx));
   DONE;
@@ -6610,7 +6682,7 @@
  "TARGET_MMX_WITH_SSE"
 {
   rtx tmp = gen_reg_rtx (V4HImode);
-  ix86_expand_reduc (gen_addv4hi3, tmp, operands[1]);
+  ix86_expand_reduc (gen_insn_addv4hi3, tmp, operands[1]);
   emit_insn (gen_vec_extractv4hihi (operands[0], tmp, const0_rtx));
   DONE;
 })
@@ -6622,7 +6694,7 @@
   "TARGET_MMX_WITH_SSE"
 {
   rtx tmp = gen_reg_rtx (V4HImode);
-  ix86_expand_reduc (gen_<code>v4hi3, tmp, operands[1]);
+  ix86_expand_reduc (gen_insn_<code>v4hi3, tmp, operands[1]);
   emit_insn (gen_vec_extractv4hihi (operands[0], tmp, const0_rtx));
   DONE;
 })
@@ -6634,7 +6706,7 @@
   "TARGET_SSE4_1"
 {
   rtx tmp = gen_reg_rtx (V4QImode);
-  ix86_expand_reduc (gen_<code>v4qi3, tmp, operands[1]);
+  ix86_expand_reduc (gen_insn_<code>v4qi3, tmp, operands[1]);
   emit_insn (gen_vec_extractv4qiqi (operands[0], tmp, const0_rtx));
   DONE;
 })
@@ -6646,7 +6718,7 @@
   "TARGET_MMX_WITH_SSE && TARGET_SSE4_1"
 {
   rtx tmp = gen_reg_rtx (V4HImode);
-  ix86_expand_reduc (gen_<code>v4hi3, tmp, operands[1]);
+  ix86_expand_reduc (gen_insn_<code>v4hi3, tmp, operands[1]);
   emit_insn (gen_vec_extractv4hihi (operands[0], tmp, const0_rtx));
   DONE;
 })
@@ -6658,7 +6730,7 @@
   "TARGET_SSE4_1"
 {
   rtx tmp = gen_reg_rtx (V4QImode);
-  ix86_expand_reduc (gen_<code>v4qi3, tmp, operands[1]);
+  ix86_expand_reduc (gen_insn_<code>v4qi3, tmp, operands[1]);
   emit_insn (gen_vec_extractv4qiqi (operands[0], tmp, const0_rtx));
   DONE;
 })

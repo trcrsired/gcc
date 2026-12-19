@@ -19,6 +19,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #define IN_TARGET_CODE 1
+#define INCLUDE_ALGORITHM
 
 #include "config.h"
 #include "system.h"
@@ -3066,7 +3067,7 @@ void
 avr_final_prescan_insn (rtx_insn *insn, rtx * /*operands*/,
 			int /*num_operands*/)
 {
-  avr_insn_location = LOCATION_LOCUS (INSN_LOCATION (insn));
+  avr_insn_location = LOCATION_LOCUS (insn->location ());
 
   if (avr_log.rtx_costs)
     {
@@ -3484,10 +3485,10 @@ _reg_unused_after (rtx_insn *insn, rtx reg, bool look_at_insn)
 	    return false;
 	}
 
-      if (code == CALL_INSN)
+      if (auto call = dyn_cast<rtx_call_insn *> (insn))
 	{
 	  rtx tem;
-	  for (tem = CALL_INSN_FUNCTION_USAGE (insn); tem; tem = XEXP (tem, 1))
+	  for (tem = CALL_INSN_FUNCTION_USAGE (call); tem; tem = XEXP (tem, 1))
 	    if (GET_CODE (XEXP (tem, 0)) == USE
 		&& REG_P (XEXP (XEXP (tem, 0), 0))
 		&& reg_overlap_mentioned_p (reg, XEXP (XEXP (tem, 0), 0)))
@@ -3684,7 +3685,7 @@ avr_out_lpm_no_lpmx (rtx_insn *insn, rtx *xop, int *plen)
 	    {
 	      avr_asm_len ("%4lpm $ push %3 $ adiw %2,1", xop, plen, 3);
 	      avr_asm_len ("%4lpm $ mov %D0,%3", xop, plen, 2);
-	      avr_asm_len ("pop $C0", xop, plen, 1);
+	      avr_asm_len ("pop %C0", xop, plen, 1);
 	    }
 
 	  break; /* 4 */
@@ -3850,9 +3851,10 @@ avr_out_lpm (rtx_insn *insn, rtx *op, int *plen)
 		       "%4lpm %B0,%a2+", xop, plen, 2);
 
 	  if (REGNO (dest) == REG_Z - 2)
+	    // Save byte 2 in %5 before we smash Z.
 	    avr_asm_len ("%4lpm %5,%a2+" CR_TAB
-			 "%4lpm %C0,%a2" CR_TAB
-			 "mov %D0,%5", xop, plen, 3);
+			 "%4lpm %D0,%a2" CR_TAB
+			 "mov %C0,%5", xop, plen, 3);
 	  else
 	    {
 	      avr_asm_len ("%4lpm %C0,%a2+" CR_TAB
@@ -11979,7 +11981,8 @@ avr_addr_space_for_artificial_rodata (tree /*type*/,
 {
   return avr_rodata_in_flash_p ()
     ? ADDR_SPACE_GENERIC
-    : avropt_n_flash > 1 ? ADDR_SPACE_FLASHX : ADDR_SPACE_FLASH;
+    : ((addr_space_t) (avropt_n_flash > 1
+		       ? ADDR_SPACE_FLASHX : ADDR_SPACE_FLASH));
 }
 
 
@@ -14909,7 +14912,7 @@ avr_output_addr_vec (rtx_insn *labl, rtx table)
 
   for (int idx = 0; idx < vlen; idx++)
     {
-      int value = CODE_LABEL_NUMBER (XEXP (XVECEXP (table, 0, idx), 0));
+      int value = CODE_LABEL_NUMBER (label_ref_label (XVECEXP (table, 0, idx)));
 
       if (AVR_HAVE_JMP_CALL)
 	fprintf (stream, "\t.word gs(.L%d)\n", value);
@@ -15693,7 +15696,7 @@ avr_move_fixed_operands (rtx *op, rtx *hreg, unsigned mask)
    move the contents of respective pseudos to their hard regs.  */
 
 bool
-avr_emit3_fix_outputs (rtx (*gen)(rtx,rtx,rtx), rtx *op,
+avr_emit3_fix_outputs (rtx_insn *(*gen)(rtx,rtx,rtx), rtx *op,
 		       unsigned opmask, unsigned rmask)
 {
   const int n = 3;
@@ -16521,7 +16524,7 @@ avr_ftype_strlen (addr_space_t as)
 {
   tree const_AS_char_node
     = build_qualified_type (char_type_node,
-			    TYPE_QUAL_CONST | ENCODE_QUAL_ADDR_SPACE (as));
+			    qualifier_set {TYPE_QUAL_CONST, as});
   tree const_AS_ptr_type_node
     = build_pointer_type_for_mode (const_AS_char_node,
 				   avr_addr_space_pointer_mode (as), false);
@@ -16578,8 +16581,7 @@ avr_init_builtins (void)
 
   tree const_memx_void_node
     = build_qualified_type (void_type_node,
-			    TYPE_QUAL_CONST
-			    | ENCODE_QUAL_ADDR_SPACE (ADDR_SPACE_MEMX));
+			    qualifier_set {TYPE_QUAL_CONST, ADDR_SPACE_MEMX});
 
   tree const_memx_ptr_type_node
     = build_pointer_type_for_mode (const_memx_void_node, PSImode, false);

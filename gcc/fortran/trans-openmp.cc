@@ -53,6 +53,7 @@ along with GCC; see the file COPYING3.  If not see
 #undef GCC_DIAG_STYLE
 #define GCC_DIAG_STYLE __gcc_tdiag__
 #include "diagnostic-core.h"
+#include "diagnostic.h"  /* For global_dc.  */
 #undef GCC_DIAG_STYLE
 #define GCC_DIAG_STYLE __gcc_gfc__
 #include "attribs.h"
@@ -494,10 +495,11 @@ gfc_is_polymorphic_nonptr (tree type)
   return GFC_CLASS_TYPE_P (type);
 }
 
-/* Return true if TYPE is a class container for a POINTER entity.  */
+/* If TYPE is a class container, return 'p', 'a' or 't' for a POINTER,
+   ALLOCATABLE or other entity (cf. gfc_build_class_symbol), else 0.  */
 
-static bool
-gfc_is_class_pointer_type (tree type)
+static char
+gfc_class_container_kind (tree type)
 {
   tree name;
   const char *s;
@@ -506,16 +508,16 @@ gfc_is_class_pointer_type (tree type)
     type = TREE_TYPE (type);
 
   if (!GFC_CLASS_TYPE_P (type))
-    return false;
+    return 0;
 
   name = TYPE_NAME (type);
   if (name && TREE_CODE (name) == TYPE_DECL)
     name = DECL_NAME (name);
   if (!name)
-    return false;
+    return 0;
 
   s = IDENTIFIER_POINTER (name);
-  return startswith (s, "__class_") && s[strlen (s) - 1] == 'p';
+  return startswith (s, "__class_") ? s[strlen (s) - 1] : 0;
 }
 
 /* Return true if TYPE is unlimited polymorphic but not with pointer attribute;
@@ -556,7 +558,40 @@ gfc_omp_allocatable_p (tree decl)
     type = TREE_TYPE (type);
 
   if (GFC_DESCRIPTOR_TYPE_P (type)
-      && GFC_TYPE_ARRAY_AKIND (type) == GFC_ARRAY_ALLOCATABLE)
+      && (GFC_TYPE_ARRAY_AKIND (type) == GFC_ARRAY_ALLOCATABLE
+	  || GFC_TYPE_ARRAY_AKIND (type) == GFC_ARRAY_ASSUMED_RANK_ALLOCATABLE))
+    return true;
+
+  if (gfc_class_container_kind (type) == 'a')
+    return true;
+
+  return false;
+}
+
+
+/* Return true if the DECL is for a pointer array or scalar.  */
+
+bool
+gfc_omp_pointer_p (tree decl)
+{
+  if (!DECL_P (decl))
+    return false;
+
+  if (GFC_DECL_GET_SCALAR_POINTER (decl))
+    return true;
+
+  tree type = TREE_TYPE (decl);
+  if (gfc_omp_privatize_by_reference (decl))
+    type = TREE_TYPE (type);
+
+  if (GFC_DESCRIPTOR_TYPE_P (type)
+      && (GFC_TYPE_ARRAY_AKIND (type) == GFC_ARRAY_POINTER
+	  || GFC_TYPE_ARRAY_AKIND (type) == GFC_ARRAY_POINTER_CONT
+	  || GFC_TYPE_ARRAY_AKIND (type) == GFC_ARRAY_ASSUMED_RANK_POINTER
+	  || GFC_TYPE_ARRAY_AKIND (type) == GFC_ARRAY_ASSUMED_RANK_POINTER_CONT))
+    return true;
+
+  if (gfc_class_container_kind (type) == 'p')
     return true;
 
   return false;
@@ -584,6 +619,19 @@ gfc_omp_private_outer_ref (tree decl)
     return true;
 
   return false;
+}
+
+/* Return true if CLAUSE privatizes a decl that gfc_omp_private_outer_ref
+   accepts, but without an outer reference: gimplify adds such a clause for
+   an addressable decl local to a SIMD body, which the body itself
+   initializes and finalizes.  */
+
+static bool
+gfc_omp_body_local_private_p (tree clause)
+{
+  return (OMP_CLAUSE_CODE (clause) == OMP_CLAUSE_PRIVATE
+	  && !OMP_CLAUSE_PRIVATE_OUTER_REF (clause)
+	  && gfc_omp_private_outer_ref (OMP_CLAUSE_DECL (clause)));
 }
 
 /* Callback for gfc_omp_unshare_expr.  */
@@ -839,6 +887,9 @@ gfc_omp_clause_default_ctor (tree clause, tree decl, tree outer)
       gcc_unreachable ();
     }
 
+  if (gfc_omp_body_local_private_p (clause))
+    return NULL_TREE;
+
   if ((! GFC_DESCRIPTOR_TYPE_P (type)
        || GFC_TYPE_ARRAY_AKIND (type) != GFC_ARRAY_ALLOCATABLE)
       && (!GFC_DECL_GET_SCALAR_ALLOCATABLE (OMP_CLAUSE_DECL (clause))
@@ -971,7 +1022,7 @@ gfc_omp_clause_copy_ctor (tree clause, tree dest, tree src)
   if (DECL_P (orig_decl)
       && (GFC_DECL_ASSOCIATE_VAR_P (orig_decl)
 	  || GFC_DECL_GET_SCALAR_POINTER (orig_decl)
-	  || gfc_is_class_pointer_type (decl_type)))
+	  || gfc_class_container_kind (decl_type) == 'p'))
     return build2 (MODIFY_EXPR, TREE_TYPE (dest), dest, src);
 
   if (gfc_is_polymorphic_nonptr (decl_type))
@@ -1495,7 +1546,15 @@ gfc_omp_clause_dtor (tree clause, tree decl)
   if (DECL_P (orig_decl)
       && (GFC_DECL_ASSOCIATE_VAR_P (orig_decl)
 	  || GFC_DECL_GET_SCALAR_POINTER (orig_decl)
-	  || gfc_is_class_pointer_type (decl_type)))
+	  || gfc_class_container_kind (decl_type) == 'p'))
+    return NULL_TREE;
+  if (gfc_omp_body_local_private_p (clause))
+    return NULL_TREE;
+  /* Only gfc_omp_clause_copy_ctor gives a nonallocatable CLASS copy data of
+     its own.  */
+  if (gfc_class_container_kind (decl_type) == 't'
+      && OMP_CLAUSE_CODE (clause) != OMP_CLAUSE_FIRSTPRIVATE
+      && OMP_CLAUSE_CODE (clause) != OMP_CLAUSE_LINEAR)
     return NULL_TREE;
   if (gfc_is_polymorphic_nonptr (decl_type))
     {
@@ -1731,7 +1790,7 @@ gfc_omp_finish_clause (tree c, gimple_seq *pre_p, bool openacc)
       bool always_modifier = false;
 
       if (!openacc
-	  && !(TYPE_QUALS (TREE_TYPE (ptr)) & TYPE_QUAL_RESTRICT))
+	  && !TYPE_QUALS (TREE_TYPE (ptr)).has (TYPE_QUAL_RESTRICT))
 	always_modifier = true;
 
       if (present)
@@ -2687,21 +2746,25 @@ bool
 gfc_omp_scalar_p (tree decl, bool ptr_alloc_ok)
 {
   tree type = TREE_TYPE (decl);
-  if (TREE_CODE (type) == REFERENCE_TYPE)
+
+  if (gfc_omp_privatize_by_reference (decl))
     type = TREE_TYPE (type);
-  if (TREE_CODE (type) == POINTER_TYPE)
+
+  if (GFC_DECL_GET_SCALAR_ALLOCATABLE (decl)
+      || GFC_DECL_GET_SCALAR_POINTER (decl))
     {
-      if (GFC_DECL_GET_SCALAR_ALLOCATABLE (decl)
-	  || GFC_DECL_GET_SCALAR_POINTER (decl))
-	{
-	  if (!ptr_alloc_ok)
-	    return false;
-	  type = TREE_TYPE (type);
-	}
-      if (GFC_ARRAY_TYPE_P (type)
-	  || GFC_CLASS_TYPE_P (type))
+      if (!ptr_alloc_ok)
 	return false;
+      if (POINTER_TYPE_P (type) && !VOID_TYPE_P (TREE_TYPE (type)))
+	type = TREE_TYPE (type);
+      /* Special case: pointer/allocatable dummy argument to an ENTRY
+	 function, but only if not optional - as the optional case is
+	 already handled by 'gfc_omp_privatize_by_reference' returning 'true'. */
+      if (POINTER_TYPE_P (type) && !VOID_TYPE_P (TREE_TYPE (type)))
+	type = TREE_TYPE (type);
     }
+  if (GFC_ARRAY_TYPE_P (type) || GFC_CLASS_TYPE_P (type))
+    return false;
   if ((TREE_CODE (type) == ARRAY_TYPE || TREE_CODE (type) == INTEGER_TYPE)
       && TYPE_STRING_FLAG (type))
     return false;
@@ -3355,13 +3418,12 @@ static vec<tree, va_heap, vl_embed> *doacross_steps;
 /* Map an array section or array element.
    BLOCK will hold any output statements generated; if there are iterators,
      it's a block for the current iterator group.
-   OP is the construct containing the map clause.
+   ORT is the OpenMP region type of the construct containing the map clause.
    N is the entry that appears in the clause namelist.  It may contain iterator
      variables.
    DECL is the base object associated with the namelist entry.  It can be an
      array descriptor, a bare array, or pointer to an array.
    ELEMENT is true for an array element, false for an array section.
-   OPENMP is true for OpenMP, false for OpenACC.
    PTR_KIND is the map operation.
    NODE is an input operand representing the map clause.
    NODE2, NODE3, and NODE4 are output operands that will hold new map clauses
@@ -3372,12 +3434,15 @@ static vec<tree, va_heap, vl_embed> *doacross_steps;
      TREE_CHAIN.  */
 
 static void
-gfc_trans_omp_array_section (stmtblock_t *block, gfc_exec_op op,
+gfc_trans_omp_array_section (stmtblock_t *block, gfc_omp_region_type ort,
 			     gfc_omp_namelist *n, tree decl, bool element,
-			     bool openmp, gomp_map_kind ptr_kind, tree &node,
+			     gomp_map_kind ptr_kind, tree &node,
 			     tree &node2, tree &node3, tree &node4,
 			     tree iterator)
 {
+  bool openmp = (ort < GFC_ORT_ACC);
+  bool omp_exit_data = (ort == GFC_ORT_OMP_EXIT_DATA);
+  bool oacc_exit_data = (ort == GFC_ORT_ACC_EXIT_DATA);
   gfc_se se;
   /* PTR is the array expression from n->expr.  If iterators are this
      involved expression can involve iterator variables.  BASE points to the
@@ -3444,7 +3509,9 @@ gfc_trans_omp_array_section (stmtblock_t *block, gfc_exec_op op,
   if (POINTER_TYPE_P (TREE_TYPE (decl))
       && GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (TREE_TYPE (decl)))
       && ptr_kind == GOMP_MAP_POINTER
-      && op != EXEC_OMP_TARGET_EXIT_DATA
+      && !omp_exit_data
+      && OMP_CLAUSE_MAP_KIND (node) != GOMP_MAP_ATTACH
+      && OMP_CLAUSE_MAP_KIND (node) != GOMP_MAP_DETACH
       && OMP_CLAUSE_MAP_KIND (node) != GOMP_MAP_RELEASE
       && OMP_CLAUSE_MAP_KIND (node) != GOMP_MAP_DELETE)
 
@@ -3465,8 +3532,7 @@ gfc_trans_omp_array_section (stmtblock_t *block, gfc_exec_op op,
       gomp_map_kind map_kind;
       if (OMP_CLAUSE_MAP_KIND (node) == GOMP_MAP_DELETE)
 	map_kind = OMP_CLAUSE_MAP_KIND (node);
-      else if (op == EXEC_OMP_TARGET_EXIT_DATA
-	       || OMP_CLAUSE_MAP_KIND (node) == GOMP_MAP_RELEASE)
+      else if (omp_exit_data || OMP_CLAUSE_MAP_KIND (node) == GOMP_MAP_RELEASE)
 	map_kind = GOMP_MAP_RELEASE;
       else
 	map_kind = GOMP_MAP_TO;
@@ -3486,8 +3552,8 @@ gfc_trans_omp_array_section (stmtblock_t *block, gfc_exec_op op,
       OMP_CLAUSE_SIZE (node2) = TYPE_SIZE_UNIT (type);
       if (OMP_CLAUSE_MAP_KIND (node) == GOMP_MAP_DELETE
 	  || OMP_CLAUSE_MAP_KIND (node) == GOMP_MAP_RELEASE
-	  || op == EXEC_OMP_TARGET_EXIT_DATA
-	  || op == EXEC_OACC_EXIT_DATA)
+	  || omp_exit_data
+	  || oacc_exit_data)
 	{
 	  gomp_map_kind map_kind
 	    = OMP_CLAUSE_MAP_KIND (node) == GOMP_MAP_DELETE ? GOMP_MAP_DELETE
@@ -3750,7 +3816,8 @@ get_symbol_rooted_namelist (hash_map<gfc_symbol *,
 static bool
 gfc_map_array_descriptor (
   tree &node, tree &node2, tree &node3, tree &node4, tree descr, bool openacc,
-  location_t map_loc, stmtblock_t *block, gfc_exec_op op, gfc_omp_namelist *n,
+  location_t map_loc, stmtblock_t *block, gfc_omp_region_type ort,
+  gfc_omp_namelist *n,
   hash_map<gfc_symbol *, gfc_omp_namelist *> *&sym_rooted_nl, gfc_se se,
   gfc_omp_clauses *clauses, bool mid_desc_p)
 {
@@ -3781,9 +3848,9 @@ gfc_map_array_descriptor (
 	       ? GOMP_MAP_ALWAYS_TO
 	       : GOMP_MAP_TO);
     }
-  else if (n->u.map.op == OMP_MAP_RELEASE || n->u.map.op == OMP_MAP_DELETE)
+  else if (map_kind == GOMP_MAP_RELEASE || map_kind == GOMP_MAP_DELETE)
     ;
-  else if (op == EXEC_OMP_TARGET_EXIT_DATA || op == EXEC_OACC_EXIT_DATA)
+  else if (ort == GFC_ORT_OMP_EXIT_DATA || ort == GFC_ORT_ACC_EXIT_DATA)
     map_kind = GOMP_MAP_RELEASE;
   else if (mid_desc_p)
     {
@@ -3921,9 +3988,11 @@ gfc_map_array_descriptor (
 
 static tree
 gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
-		       locus where, bool declare_simd = false,
-		       bool openacc = false, gfc_exec_op op = EXEC_NOP)
+		       locus where, gfc_omp_region_type ort = GFC_ORT_OMP)
 {
+  bool declare_simd = (ort == GFC_ORT_OMP_DECLARE_SIMD);
+  bool openacc = (ort >= GFC_ORT_ACC);
+  bool omp_exit_data = (ort == GFC_ORT_OMP_EXIT_DATA);
   tree omp_clauses = NULL_TREE, prev_clauses, chunk_size, c;
   tree iterator = NULL_TREE;
   tree tree_block = NULL_TREE;
@@ -4429,6 +4498,9 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 			       ? n->u3.udm->requested_mapper_id : "default",
 			       n->sym->name, &n->where);
 
+		  // Remove 'always' from storage/alloc/release as being pointless.
+		  if (n->u.map.always && (n->u.map.op & ~0x3) == 0)
+		    n->u.map.always = false;
 		  // Remove duplicates
 		  bool skip = false;
 		  for (gfc_omp_namelist *n2 = n->next; n2 != NULL;
@@ -4437,18 +4509,38 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 		      if (n2->sym == n->sym
 			  && gfc_dep_compare_expr (n2->expr, n->expr) == 0)
 			{
-			  if (n2->u.map.op == n->u.map.op)
+			  if (n2->u.map.always && (n2->u.map.op & ~0x3) == 0)
+			    n2->u.map.always = false;
+			  /* Only look at OpenMP modifiers; keep order to
+			     make it easier for the ME to merge those.
+			     Namely, excluded are:
+			     'close' - OpenMP but only a hint.
+			     'force' - OpenACC, only
+			     'readonly' - OpenACC, only  */
+			  if (n2->u.map.always == n->u.map.always
+			      && n2->u.map.delete_p == n->u.map.delete_p
+			      && n2->u.map.present == n->u.map.present
+			      && n2->u.map.self == n->u.map.self)
 			    {
-			      skip = true;
-			      break;
-			    }
-			  else if ((n2->u.map.op & ~OMP_MAP_TOFROM)
-				   == (n->u.map.op & ~OMP_MAP_TOFROM))
-			    {
-			      n2->u.map.op = (enum gfc_omp_map_op) (
-				n->u.map.op | n2->u.map.op);
-			      skip = true;
-			      break;
+			      if (n2->u.map.op == n->u.map.op)
+				{
+				  skip = true;
+				  break;
+				}
+			      else if ((n2->u.map.op & ~0xF)
+					== (n->u.map.op & ~0xF))
+				{
+				  /* It is alloc/release/storage (last two bits)
+				     or to/from/tofrom (next two bits). Merge!
+				     Alloc/release will become storage (= 0)
+				     and 'to | from' is tofrom; 0xC = b1100. */
+				  n2->u.map.op
+				    = (enum gfc_omp_map_op)
+				      ((n->u.map.op & 0xC)
+				       | (n2->u.map.op & 0xC));
+				  skip = true;
+				  break;
+				}
 			    }
 			}
 		    }
@@ -4495,92 +4587,76 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 	      if (n->u.map.readonly)
 		OMP_CLAUSE_MAP_READONLY (node) = 1;
 
+	      bool map_exiting = (ort == GFC_ORT_OMP_EXIT_DATA
+				  || ort == GFC_ORT_ACC_EXIT_DATA);
+	      if (n->u.map.self)
+		sorry_at (map_loc, "%<self%> modifier");
+	      if (n->u.map.delete_p
+		  && (!map_exiting
+		      || (n->u.map.op != OMP_MAP_STORAGE
+			  && n->u.map.op != OMP_MAP_RELEASE)))
+		sorry_at (map_loc,
+			  "%<delete%> modifier only supported with map type "
+			  "%<storage%> or %<release%> on map-exiting "
+			  "constructs");
+	      else if (n->u.map.present && map_exiting)
+		sorry_at (map_loc,
+			  "%<present%> modifier on map-exiting constructs");
+	      /* Note: 'close' modifier is ignored.  */
+	      gomp_map_kind main_map_kind;
 	      switch (n->u.map.op)
 		{
 		case OMP_MAP_ALLOC:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_ALLOC);
-		  break;
-		case OMP_MAP_IF_PRESENT:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_IF_PRESENT);
-		  break;
-		case OMP_MAP_ATTACH:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_ATTACH);
+		case OMP_MAP_RELEASE:
+		case OMP_MAP_STORAGE:
+		  main_map_kind = (n->u.map.delete_p
+				   ? GOMP_MAP_DELETE
+				   : map_exiting ? GOMP_MAP_RELEASE
+				   : n->u.map.force ? GOMP_MAP_FORCE_ALLOC
+				   : n->u.map.present ? GOMP_MAP_PRESENT_ALLOC
+				   : GOMP_MAP_ALLOC);
 		  break;
 		case OMP_MAP_TO:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_TO);
+		  main_map_kind = (n->u.map.always && n->u.map.present
+				   ? GOMP_MAP_ALWAYS_PRESENT_TO
+				   : n->u.map.always ? GOMP_MAP_ALWAYS_TO
+				   : n->u.map.present ? GOMP_MAP_PRESENT_TO
+				   : n->u.map.force ? GOMP_MAP_FORCE_TO
+				   : GOMP_MAP_TO);
+		  always_modifier |= n->u.map.always;
 		  break;
 		case OMP_MAP_FROM:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_FROM);
+		  main_map_kind = (n->u.map.always && n->u.map.present
+				   ? GOMP_MAP_ALWAYS_PRESENT_FROM
+				   : n->u.map.always ? GOMP_MAP_ALWAYS_FROM
+				   : n->u.map.present ? GOMP_MAP_PRESENT_FROM
+				   : n->u.map.force ? GOMP_MAP_FORCE_FROM
+				   : GOMP_MAP_FROM);
+		  always_modifier |= n->u.map.always;
 		  break;
 		case OMP_MAP_TOFROM:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_TOFROM);
+		  main_map_kind = (n->u.map.always && n->u.map.present
+				   ? GOMP_MAP_ALWAYS_PRESENT_TOFROM
+				   : n->u.map.always ? GOMP_MAP_ALWAYS_TOFROM
+				   : n->u.map.present ? GOMP_MAP_PRESENT_TOFROM
+				   : n->u.map.force ? GOMP_MAP_FORCE_TOFROM
+				   : GOMP_MAP_TOFROM);
+		  always_modifier |= n->u.map.always;
 		  break;
-		case OMP_MAP_ALWAYS_TO:
-		  always_modifier = true;
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_ALWAYS_TO);
-		  break;
-		case OMP_MAP_ALWAYS_FROM:
-		  always_modifier = true;
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_ALWAYS_FROM);
-		  break;
-		case OMP_MAP_ALWAYS_TOFROM:
-		  always_modifier = true;
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_ALWAYS_TOFROM);
-		  break;
-		case OMP_MAP_PRESENT_ALLOC:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_PRESENT_ALLOC);
-		  break;
-		case OMP_MAP_PRESENT_TO:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_PRESENT_TO);
-		  break;
-		case OMP_MAP_PRESENT_FROM:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_PRESENT_FROM);
-		  break;
-		case OMP_MAP_PRESENT_TOFROM:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_PRESENT_TOFROM);
-		  break;
-		case OMP_MAP_ALWAYS_PRESENT_TO:
-		  always_modifier = true;
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_ALWAYS_PRESENT_TO);
-		  break;
-		case OMP_MAP_ALWAYS_PRESENT_FROM:
-		  always_modifier = true;
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_ALWAYS_PRESENT_FROM);
-		  break;
-		case OMP_MAP_ALWAYS_PRESENT_TOFROM:
-		  always_modifier = true;
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_ALWAYS_PRESENT_TOFROM);
-		  break;
-		case OMP_MAP_RELEASE:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_RELEASE);
-		  break;
-		case OMP_MAP_DELETE:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_DELETE);
-		  break;
-		case OMP_MAP_DETACH:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_DETACH);
-		  break;
-		case OMP_MAP_FORCE_ALLOC:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_FORCE_ALLOC);
-		  break;
-		case OMP_MAP_FORCE_TO:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_FORCE_TO);
-		  break;
-		case OMP_MAP_FORCE_FROM:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_FORCE_FROM);
-		  break;
-		case OMP_MAP_FORCE_TOFROM:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_FORCE_TOFROM);
-		  break;
+		case OMP_MAP_IF_PRESENT: main_map_kind = GOMP_MAP_IF_PRESENT; break;
+		case OMP_MAP_ATTACH: main_map_kind = GOMP_MAP_ATTACH; break;
+		case OMP_MAP_DETACH: main_map_kind = GOMP_MAP_DETACH; break;
+		case OMP_MAP_UNSET: main_map_kind = GOMP_MAP_UNSET; break;
 		case OMP_MAP_FORCE_PRESENT:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_FORCE_PRESENT);
+		  main_map_kind = GOMP_MAP_FORCE_PRESENT;
 		  break;
 		case OMP_MAP_FORCE_DEVICEPTR:
-		  OMP_CLAUSE_SET_MAP_KIND (node, GOMP_MAP_FORCE_DEVICEPTR);
+		  main_map_kind = GOMP_MAP_FORCE_DEVICEPTR;
 		  break;
 		default:
 		  gcc_unreachable ();
 		}
+	      OMP_CLAUSE_SET_MAP_KIND (node, main_map_kind);
 
 	      tree decl = gfc_trans_omp_variable (n->sym, false);
 	      if (DECL_P (decl))
@@ -4623,8 +4699,8 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 			  || n->sym->attr.omp_declare_target_link
 			  || n->sym->attr.omp_declare_target_local)
 		      && (always_modifier || n->sym->attr.pointer)
-		      && op != EXEC_OMP_TARGET_EXIT_DATA
-		      && n->u.map.op != OMP_MAP_DELETE
+		      && !omp_exit_data
+		      && !(map_exiting && n->u.map.delete_p)
 		      && n->u.map.op != OMP_MAP_RELEASE)
 		    {
 		      gcc_assert (n->sym->ts.u.cl->backend_decl);
@@ -4707,14 +4783,13 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 			  goto finalize_map_clause;
 			}
 		      /* For descriptor types, the unmapping happens below.  */
-		      if (op != EXEC_OMP_TARGET_EXIT_DATA
+		      if (!omp_exit_data
 			  || !GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (decl)))
 			{
 			  enum gomp_map_kind gmk = GOMP_MAP_POINTER;
-			  if (op == EXEC_OMP_TARGET_EXIT_DATA
-			      && n->u.map.op == OMP_MAP_DELETE)
+			  if (omp_exit_data && n->u.map.delete_p)
 			    gmk = GOMP_MAP_DELETE;
-			  else if (op == EXEC_OMP_TARGET_EXIT_DATA)
+			  else if (omp_exit_data)
 			    gmk = GOMP_MAP_RELEASE;
 			  tree size;
 			  if (gmk == GOMP_MAP_RELEASE || gmk == GOMP_MAP_DELETE)
@@ -4733,10 +4808,9 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 			      || GFC_DECL_GET_SCALAR_ALLOCATABLE (orig_decl)))
 			{
 			  enum gomp_map_kind gmk;
-			  if (op == EXEC_OMP_TARGET_EXIT_DATA
-			      && n->u.map.op == OMP_MAP_DELETE)
+			  if (omp_exit_data && n->u.map.delete_p)
 			    gmk = GOMP_MAP_DELETE;
-			  else if (op == EXEC_OMP_TARGET_EXIT_DATA)
+			  else if (omp_exit_data)
 			    gmk = GOMP_MAP_RELEASE;
 			  else
 			    gmk = GOMP_MAP_POINTER;
@@ -4766,17 +4840,16 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 		      node2 = build_omp_clause (map_loc, OMP_CLAUSE_MAP);
 		      OMP_CLAUSE_DECL (node2) = decl;
 		      OMP_CLAUSE_SIZE (node2) = TYPE_SIZE_UNIT (type);
-		      if (n->u.map.op == OMP_MAP_DELETE)
+		      if (map_exiting && n->u.map.delete_p)
 			map_kind = GOMP_MAP_DELETE;
-		      else if (op == EXEC_OMP_TARGET_EXIT_DATA
-			       || n->u.map.op == OMP_MAP_RELEASE)
+		      else if (omp_exit_data || n->u.map.op == OMP_MAP_RELEASE)
 			map_kind = GOMP_MAP_RELEASE;
 		      else
 			map_kind = GOMP_MAP_TO_PSET;
 		      OMP_CLAUSE_SET_MAP_KIND (node2, map_kind);
 
-		      if (op != EXEC_OMP_TARGET_EXIT_DATA
-			  && n->u.map.op != OMP_MAP_DELETE
+		      if (!omp_exit_data
+			  && !(map_exiting && n->u.map.delete_p)
 			  && n->u.map.op != OMP_MAP_RELEASE)
 			{
 			  node3 = build_omp_clause (map_loc, OMP_CLAUSE_MAP);
@@ -5002,9 +5075,9 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 		      && !(POINTER_TYPE_P (type)
 			   && GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (type))))
 		    k = GOMP_MAP_FIRSTPRIVATE_POINTER;
-		  gfc_trans_omp_array_section (&iter_block, op, n, decl,
-					       element, !openacc, k,
-					       node, node2, node3, node4,
+		  gfc_trans_omp_array_section (&iter_block,
+					       ort, n, decl, element,
+					       k, node, node2, node3, node4,
 					       iterator);
 		}
 	      else if (n->expr
@@ -5062,9 +5135,9 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 					       se.string_length),
 					   TYPE_SIZE_UNIT (tmp));
 			  gomp_map_kind kind;
-			  if (n->u.map.op == OMP_MAP_DELETE)
+			  if (map_exiting && n->u.map.delete_p)
 			    kind = GOMP_MAP_DELETE;
-			  else if (op == EXEC_OMP_TARGET_EXIT_DATA)
+			  else if (omp_exit_data)
 			    kind = GOMP_MAP_RELEASE;
 			  else
 			    kind = GOMP_MAP_TO;
@@ -5281,7 +5354,7 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 			{
 			  bool drop_mapping = gfc_map_array_descriptor (
 			    node, node2, node3, node4, inner, openacc, map_loc,
-			    &iter_block, op, n, sym_rooted_nl, se, clauses,
+			    &iter_block, ort, n, sym_rooted_nl, se, clauses,
 			    false);
 			  if (drop_mapping)
 			    continue;
@@ -5294,8 +5367,8 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 		      /* An array element or section.  */
 		      bool element = lastref->u.ar.type == AR_ELEMENT;
 		      gomp_map_kind kind = GOMP_MAP_ATTACH_DETACH;
-		      gfc_trans_omp_array_section (&iter_block, op, n, inner,
-						   element, !openacc, kind,
+		      gfc_trans_omp_array_section (&iter_block, ort, n, inner,
+						   element, kind,
 						   node, node2, node3, node4,
 						   iterator);
 		    }
@@ -5316,7 +5389,7 @@ gfc_trans_omp_clauses (stmtblock_t *block, gfc_omp_clauses *clauses,
 			  gfc_map_array_descriptor (node1, node2, node3, node4,
 						    mid_descr[i], openacc,
 						    map_loc, &iter_block,
-						    op, n,
+						    ort, n,
 						    sym_rooted_nl, se, clauses,
 						    true);
 
@@ -6486,7 +6559,7 @@ gfc_trans_oacc_construct (gfc_code *code)
 
   gfc_start_block (&block);
   oacc_clauses = gfc_trans_omp_clauses (&block, code->ext.omp_clauses,
-					code->loc, false, true);
+					code->loc, GFC_ORT_ACC);
   pushlevel ();
   stmt = gfc_trans_omp_code (code->block->next, true);
   stmt = build3_v (BIND_EXPR, NULL, stmt, poplevel (1, 0));
@@ -6527,8 +6600,11 @@ gfc_trans_oacc_executable_directive (gfc_code *code)
     }
 
   gfc_start_block (&block);
-  oacc_clauses = gfc_trans_omp_clauses (&block, code->ext.omp_clauses,
-					code->loc, false, true, code->op);
+  oacc_clauses
+    = gfc_trans_omp_clauses (&block, code->ext.omp_clauses, code->loc,
+			     construct_code == OACC_EXIT_DATA
+			     ? GFC_ORT_ACC_EXIT_DATA
+			     : GFC_ORT_ACC);
   stmt = build1_loc (input_location, construct_code, void_type_node,
 		     oacc_clauses);
   gfc_add_expr_to_block (&block, stmt);
@@ -7590,6 +7666,16 @@ gfc_trans_omp_do (gfc_code *code, gfc_exec_op op, stmtblock_t *pblock,
 	      if (local_dovar != dovar)
 		dovar_found = 3;
 	    }
+	  else if (local_dovar != dovar
+		   && !code->ext.iterator->var->symtree->n.sym->attr.pointer)
+	    {
+	      /* The body sets DOVAR from the counter, so it is no longer the
+		 predetermined lastprivate iteration variable.  */
+	      tmp = build_omp_clause (input_location, OMP_CLAUSE_LASTPRIVATE);
+	      OMP_CLAUSE_DECL (tmp) = dovar_decl;
+	      omp_clauses = gfc_trans_add_clause (tmp, omp_clauses);
+	      dovar_found = 2;
+	    }
 	}
       else if (!dovar_found && local_dovar != dovar)
 	{
@@ -7843,7 +7929,7 @@ gfc_trans_oacc_combined_directive (gfc_code *code)
       if (construct_code == OACC_KERNELS)
 	construct_clauses.lists[OMP_LIST_REDUCTION] = NULL;
       oacc_clauses = gfc_trans_omp_clauses (&block, &construct_clauses,
-					    code->loc, false, true);
+					    code->loc, GFC_ORT_ACC);
     }
   if (!loop_clauses.seq)
     pblock = &block;
@@ -9873,7 +9959,7 @@ gfc_trans_omp_target_exit_data (gfc_code *code)
 
   gfc_start_block (&block);
   omp_clauses = gfc_trans_omp_clauses (&block, code->ext.omp_clauses,
-				       code->loc, false, false, code->op);
+				       code->loc, GFC_ORT_OMP_EXIT_DATA);
   stmt = build1_loc (input_location, OMP_TARGET_EXIT_DATA, void_type_node,
 		     omp_clauses);
   gfc_add_expr_to_block (&block, stmt);
@@ -10084,7 +10170,7 @@ gfc_trans_oacc_declare (gfc_code *code)
   gfc_start_block (&block);
 
   oacc_clauses = gfc_trans_omp_clauses (&block, code->ext.oacc_declare->clauses,
-					code->loc, false, true);
+					code->loc, GFC_ORT_ACC_DECLARE);
   stmt = gfc_trans_omp_code (code->block->next, true);
   stmt = build2_loc (input_location, construct_code, void_type_node, stmt,
 		     oacc_clauses);
@@ -10267,7 +10353,8 @@ gfc_trans_omp_declare_simd (gfc_namespace *ns)
   gfc_omp_declare_simd *ods;
   for (ods = ns->omp_declare_simd; ods; ods = ods->next)
     {
-      tree c = gfc_trans_omp_clauses (NULL, ods->clauses, ods->where, true);
+      tree c = gfc_trans_omp_clauses (NULL, ods->clauses, ods->where,
+				      GFC_ORT_OMP_DECLARE_SIMD);
       tree fndecl = ns->proc_name->backend_decl;
       if (c != NULL_TREE)
 	c = tree_cons (NULL_TREE, c, NULL_TREE);
@@ -10347,7 +10434,8 @@ gfc_trans_omp_set_selector (gfc_omp_set_selector *gfc_selectors, locus where)
 		  break;
 		case OMP_TRAIT_PROPERTY_CLAUSE_LIST:
 		  properties = gfc_trans_omp_clauses (NULL, otp->clauses,
-						      where, true);
+						      where,
+						      GFC_ORT_OMP_DECLARE_SIMD);
 		  break;
 		default:
 		  gcc_unreachable ();
@@ -10955,4 +11043,2820 @@ gfc_trans_omp_metadirective (gfc_code *code)
   /* TODO: Resolve the metadirective here if possible.   */
 
   return metadirective_tree;
+}
+
+
+/* Lowering of DO CONCURRENT to OpenMP loops (-fdo-concurrent-to-openmp).
+   The front end synthesizes the gfc_code of an equivalent OpenMP construct
+   and hands it to the translation of that construct.  */
+
+/* Number of OpenMP and OpenACC constructs, other than TARGET DATA, around
+   the code being translated, counting DO CONCURRENT constructs lowered to
+   OpenMP.  Written by gfc_trans_code and gfc_trans_omp_do_concurrent.  */
+
+int gfc_omp_construct_depth;
+
+
+/* How the body of a DO CONCURRENT construct uses a variable of unspecified
+   locality: whether it defines the whole variable, whether every
+   iteration executes such a definition, and whether some reference is not
+   preceded by one on every path from the start of the iteration.  */
+
+struct dc_use
+{
+  bool defined;
+  bool udef;
+  bool ref_first;
+};
+
+
+/* Why a DO CONCURRENT construct keeps the serial lowering, or is not
+   offloaded, for -Wdo-concurrent-to-openmp.  */
+
+enum dc_why
+{
+  DC_WHY_NONE,
+  DC_WHY_IO,
+  DC_WHY_DIRECTIVE,
+  DC_WHY_STATIC_LOCAL,
+  DC_WHY_LABEL_ASSIGN,
+  DC_WHY_UNTRACKED_DEF,
+  DC_WHY_ELEMENTAL_DEF,
+  DC_WHY_DYNAMIC_CALL,
+  DC_WHY_SHARED_PART,
+  DC_WHY_MASK,
+  DC_WHY_REF_BEFORE_DEF,
+  DC_WHY_NOT_PRIVATIZABLE,
+  DC_WHY_DEVICE_CALL,
+  DC_WHY_DEVICE_VAR,
+  DC_WHY_DEVICE_TYPE,
+  DC_WHY_DEVICE_REDUCE,
+  DC_WHY_DEVICE_CONDITIONAL
+};
+
+struct dc_reason
+{
+  enum dc_why why;
+  gfc_symbol *sym;
+  gfc_typespec *ts;
+  locus where;
+};
+
+
+/* Record WHY, about SYM at WHERE, in R unless R holds a reason already.  */
+
+static void
+dc_note (dc_reason *r, enum dc_why why, gfc_symbol *sym, locus *where)
+{
+  if (r->why != DC_WHY_NONE)
+    return;
+  r->why = why;
+  r->sym = sym;
+  r->ts = NULL;
+  r->where = *where;
+}
+
+
+/* A definition of a part of variable SYM: designator E, of whose
+   references those before END select the part.  */
+
+struct dc_part
+{
+  gfc_symbol *sym;
+  gfc_expr *e;
+  gfc_ref *end;
+};
+
+
+/* Variable VAR, which a subscript of the part definition DEF
+   references.  */
+
+struct dc_part_var
+{
+  gfc_symbol *var;
+  gfc_expr *def;
+};
+
+
+/* How the body uses a variable of which it defines parts.  SHARED_DEF
+   defines a part that another iteration may also define.  PLAIN: such a
+   definition is not an assignment whose value references the part.
+   DEFINED: a definition precedes the code being walked.  REF_AFTER_DEF:
+   a reference follows a definition.  UNSAFE_DEF: a definition is not an
+   assignment statement outside loops.  FIXED: such a part does not
+   depend on an index-name.  */
+
+struct dc_part_use
+{
+  gfc_expr *shared_def;
+  bool plain, defined, ref_after_def, unsafe_def, fixed;
+};
+
+
+/* A subscript EXPR of dimension DIM of reference REF of a designator,
+   counted from the start of its references, that has a different value
+   for each value of index-name ORIGIN.  */
+
+struct dc_pin
+{
+  int ref, dim;
+  gfc_expr *expr;
+  gfc_symbol *origin;
+};
+
+
+/* State of the walk over the body of a DO CONCURRENT construct.  */
+
+struct dc_scan
+{
+  gfc_code *dc;
+  /* Index-names of DC, and scalar integer variables that every
+     definition in the body sets to the same expression, which has a
+     different value for each value of one index-name.  INDEX_ORIGIN
+     maps each member to that index-name.  */
+  hash_set<gfc_symbol *> index_syms;
+  hash_map<gfc_symbol *, gfc_symbol *> index_origin;
+  /* Candidates for INDEX_SYMS found by this walk with the expression
+     that defines each, and variables that a definition sets otherwise.  */
+  auto_vec<gfc_symbol *> index_defs;
+  hash_map<gfc_symbol *, gfc_expr *> index_value;
+  hash_set<gfc_symbol *> nonindex_defs;
+  /* Scopes of BLOCK constructs inside DC.  */
+  hash_set<gfc_namespace *> inner;
+  /* Designators that the body defines without referencing them.  */
+  hash_set<gfc_expr *> defs;
+  /* Variables of which the body defines a part or the whole, and whether
+     another name may reach what one definition defines.  */
+  hash_set<gfc_symbol *> defined;
+  bool alias_def;
+  /* Uses of variables of unspecified locality, and the variables in the
+     order of their first use.  */
+  hash_map<gfc_symbol *, dc_use> uses;
+  auto_vec<gfc_symbol *> order;
+  /* Variables whose whole definition precedes the code being walked on
+     every path from the start of the iteration, in the order added.  */
+  hash_set<gfc_symbol *> dom;
+  auto_vec<gfc_symbol *> dom_order;
+  /* The length of DOM_ORDER at the start of the innermost block around
+     the code being walked.  */
+  unsigned body_mark;
+  /* Whole variables that the statement being walked defines.  */
+  auto_vec<gfc_symbol *> pending;
+  /* Number of constructs around the code being walked whose body an
+     iteration may skip or repeat.  */
+  int cond_depth;
+  /* A CYCLE of DC, a GOTO, an arithmetic IF or an EXIT from a construct
+     other than a loop appears in the statement being walked, or before
+     it; the statements after it may be skipped.  */
+  bool branch_here, branched;
+  /* Number of EXIT statements from constructs other than loops.  */
+  int exits;
+  /* The body defines a part of a variable that another iteration may
+     also define.  */
+  bool unindexed_def;
+  /* The definitions of parts that each iteration selects for itself, the
+     variable that may share storage with another of which the body
+     defines such parts, and the variables that the subscripts selecting
+     them reference, which the body must not define.  */
+  auto_vec<dc_part> part_owns;
+  gfc_symbol *alias_part;
+  auto_vec<dc_part_var> part_vars;
+  /* Uses of the variables of which the body defines parts, in the order
+     of their first definition, and those that the statement being walked
+     defines.  */
+  hash_map<gfc_symbol *, dc_part_use> part_uses;
+  auto_vec<gfc_symbol *> part_order;
+  auto_vec<gfc_symbol *> part_pending;
+  /* Number of loops around the code being walked, and whether a label
+     precedes it.  */
+  int loop_depth;
+  bool label_seen;
+  /* The value of the assignment statement being walked.  */
+  gfc_expr *assign_value;
+  /* Scalars of which the body defines parts.  */
+  hash_set<gfc_symbol *> part_def_seen;
+  auto_vec<gfc_symbol *> part_defs;
+  /* The variables that associate names in the body stand for, and
+     whether the body references a Cray pointee, which may share storage
+     with any variable.  */
+  hash_set<gfc_symbol *> assoc_bases;
+  bool cray_ref;
+  /* The body references a variable that offloading does not support.  */
+  bool device_bad;
+  /* The first reason found to keep the construct serial, and to keep it
+     on the host.  */
+  dc_reason host_why, device_why;
+  /* The body references a procedure other than an intrinsic one, one
+     that can see the variables of the procedure containing DC, and one
+     other than an intrinsic or declare target procedure.  */
+  bool calls, internal_calls, host_calls;
+  bool ok;
+};
+
+
+static int
+dc_ignore_expr (gfc_expr **, int *, void *)
+{
+  return 0;
+}
+
+
+/* State of a walk that collects the variables of an expression.  */
+
+struct dc_invariant_walk
+{
+  dc_scan *scan;
+  auto_vec<gfc_symbol *, 4> vars;
+};
+
+
+static int
+dc_variant_ref (gfc_expr **ep, int *, void *data)
+{
+  dc_invariant_walk *w = (dc_invariant_walk *) data;
+  gfc_expr *e = *ep;
+
+  if ((e->expr_type == EXPR_FUNCTION && !e->value.function.isym)
+      || e->expr_type == EXPR_COMPCALL || e->expr_type == EXPR_PPC)
+    return 1;
+  if (e->expr_type == EXPR_VARIABLE)
+    {
+      if (w->scan->index_syms.contains (e->symtree->n.sym))
+	return 1;
+      w->vars.safe_push (e->symtree->n.sym);
+    }
+  return 0;
+}
+
+
+/* True if E has the same value in every iteration, provided that the
+   body does not define the variables it references, which are then
+   appended to VARS if that is not NULL.  */
+
+static bool
+dc_invariant_expr (dc_scan *scan, gfc_expr *e, vec<gfc_symbol *> *vars)
+{
+  dc_invariant_walk w;
+  w.scan = scan;
+  if (gfc_expr_walker (&e, dc_variant_ref, &w) != 0)
+    return false;
+  if (vars)
+    vars->safe_splice (w.vars);
+  return true;
+}
+
+
+static bool
+dc_nonzero_constant (gfc_expr *e)
+{
+  e = gfc_discard_nops (e);
+  return (e->expr_type == EXPR_CONSTANT && e->ts.type == BT_INTEGER
+	  && mpz_sgn (e->value.integer) != 0);
+}
+
+
+/* The index-name for each value of which integer expression E has a
+   different value, or NULL: E is a member of INDEX_SYMS, possibly
+   negated, plus or minus an expression that is the same in every
+   iteration, or times a nonzero constant.  Append the variables of those
+   other operands to VARS if it is not NULL.  */
+
+static gfc_symbol *
+dc_distinct_index (dc_scan *scan, gfc_expr *e, vec<gfc_symbol *> *vars)
+{
+  e = gfc_discard_nops (e);
+  if (e == NULL || e->ts.type != BT_INTEGER)
+    return NULL;
+
+  if (e->expr_type == EXPR_VARIABLE)
+    {
+      gfc_symbol **origin
+	= e->ref ? NULL : scan->index_origin.get (e->symtree->n.sym);
+      return origin ? *origin : NULL;
+    }
+
+  if (e->expr_type != EXPR_OP)
+    return NULL;
+
+  gfc_expr *op1 = e->value.op.op1, *op2 = e->value.op.op2;
+  gfc_symbol *origin;
+  switch (e->value.op.op)
+    {
+    case INTRINSIC_UMINUS:
+      return dc_distinct_index (scan, op1, vars);
+
+    case INTRINSIC_PLUS:
+    case INTRINSIC_MINUS:
+      for (int k = 0; k < 2; k++)
+	{
+	  auto_vec<gfc_symbol *, 4> v;
+	  if ((origin = dc_distinct_index (scan, k ? op2 : op1, &v))
+	      && dc_invariant_expr (scan, k ? op1 : op2, &v))
+	    {
+	      if (vars)
+		vars->safe_splice (v);
+	      return origin;
+	    }
+	}
+      return NULL;
+
+    case INTRINSIC_TIMES:
+      if (dc_nonzero_constant (op2))
+	return dc_distinct_index (scan, op1, vars);
+      if (dc_nonzero_constant (op1))
+	return dc_distinct_index (scan, op2, vars);
+      return NULL;
+
+    default:
+      return NULL;
+    }
+}
+
+
+/* Append to PINS the subscripts of designator E, in references before
+   END, that select a single element with a different index for each
+   value of an index-name, and to VARS the variables they reference.  */
+
+static void
+dc_designator_pins (dc_scan *scan, gfc_expr *e, gfc_ref *end,
+		    vec<dc_pin> *pins, vec<gfc_symbol *> *vars)
+{
+  int n = 0;
+  for (gfc_ref *r = e->ref; r != end; r = r->next, n++)
+    if (r->type == REF_ARRAY
+	&& (r->u.ar.type == AR_ELEMENT || r->u.ar.type == AR_SECTION))
+      for (int d = 0; d < r->u.ar.dimen; d++)
+	{
+	  gfc_expr *s = r->u.ar.start[d];
+	  if (r->u.ar.type == AR_SECTION
+	      && r->u.ar.dimen_type[d] != DIMEN_ELEMENT
+	      && (r->u.ar.dimen_type[d] != DIMEN_RANGE
+		  || !s || !r->u.ar.end[d]
+		  || gfc_dep_compare_expr (s, r->u.ar.end[d]) != 0))
+	    continue;
+	  if (gfc_symbol *origin = dc_distinct_index (scan, s, vars))
+	    pins->safe_push ({n, d, s, origin});
+	}
+    else if (r->type == REF_SUBSTRING && r->u.ss.start && r->u.ss.end
+	     && gfc_dep_compare_expr (r->u.ss.start, r->u.ss.end) == 0)
+      {
+	if (gfc_symbol *origin = dc_distinct_index (scan, r->u.ss.start,
+						    vars))
+	  pins->safe_push ({n, 0, r->u.ss.start, origin});
+      }
+}
+
+
+static int
+dc_index_ref (gfc_expr **e, int *, void *data)
+{
+  dc_scan *scan = (dc_scan *) data;
+
+  return ((*e)->expr_type == EXPR_VARIABLE
+	  && scan->index_syms.contains ((*e)->symtree->n.sym));
+}
+
+
+/* True if a subscript or substring bound of designator E references a
+   member of INDEX_SYMS.  */
+
+static bool
+dc_index_dependent (dc_scan *scan, gfc_expr *e)
+{
+  for (gfc_ref *r = e->ref; r; r = r->next)
+    if (r->type == REF_ARRAY)
+      {
+	for (int i = 0; i < r->u.ar.dimen; i++)
+	  for (gfc_expr *x : { r->u.ar.start[i], r->u.ar.end[i],
+			       r->u.ar.stride[i] })
+	    if (x && gfc_expr_walker (&x, dc_index_ref, scan))
+	      return true;
+      }
+    else if (r->type == REF_SUBSTRING)
+      for (gfc_expr *x : { r->u.ss.start, r->u.ss.end })
+	if (x && gfc_expr_walker (&x, dc_index_ref, scan))
+	  return true;
+
+  return false;
+}
+
+
+/* True if evaluating E references the value of designator TARGET: E is
+   TARGET, or an operand of E or an argument of an elemental intrinsic
+   function in E references it.  */
+
+static bool
+dc_value_refs (gfc_expr *e, gfc_expr *target)
+{
+  if (e == NULL)
+    return false;
+  switch (e->expr_type)
+    {
+    case EXPR_VARIABLE:
+      return gfc_dep_compare_expr (e, target) == 0;
+    case EXPR_OP:
+      return (dc_value_refs (e->value.op.op1, target)
+	      || dc_value_refs (e->value.op.op2, target));
+    case EXPR_FUNCTION:
+      if (e->value.function.isym && e->value.function.isym->elemental)
+	for (gfc_actual_arglist *a = e->value.function.actual; a; a = a->next)
+	  if (dc_value_refs (a->expr, target))
+	    return true;
+      return false;
+    default:
+      return false;
+    }
+}
+
+
+/* True if designator E denotes a whole variable.  */
+
+static bool
+dc_whole_designator (gfc_expr *e)
+{
+  return (e->ref == NULL
+	  || (e->ref->next == NULL && e->ref->type == REF_ARRAY
+	      && e->ref->u.ar.type == AR_FULL));
+}
+
+
+/* The variable that SYM stands for if it is an associate name of one,
+   or SYM.  */
+
+static gfc_symbol *
+dc_assoc_base (gfc_symbol *sym)
+{
+  while (sym->assoc && sym->assoc->target
+	 && sym->assoc->target->expr_type == EXPR_VARIABLE)
+    sym = sym->assoc->target->symtree->n.sym;
+  return sym;
+}
+
+
+/* True if SYM is not an associate name, or is one of the whole variable
+   that dc_assoc_base gives, whose bounds it then has.  */
+
+static bool
+dc_whole_assoc (gfc_symbol *sym)
+{
+  while (sym->assoc && sym->assoc->target
+	 && sym->assoc->target->expr_type == EXPR_VARIABLE)
+    {
+      if (!dc_whole_designator (sym->assoc->target))
+	return false;
+      sym = sym->assoc->target->symtree->n.sym;
+    }
+  return true;
+}
+
+
+/* True if another name in the body may reach the storage of variable SYM
+   that designator E selects.  */
+
+static bool
+dc_may_alias (gfc_symbol *sym, gfc_expr *e)
+{
+  symbol_attribute attr = gfc_expr_attr (e);
+  return (sym->attr.pointer || sym->attr.target || attr.pointer
+	  || attr.target || sym->attr.in_equivalence
+	  || sym->attr.cray_pointee);
+}
+
+
+/* True if no name other than SYM, of which designator E defines a part,
+   reaches the storage that E selects, also in a procedure that the body
+   calls.  */
+
+static bool
+dc_unaliased_local (gfc_symbol *sym, gfc_expr *e)
+{
+  return !(dc_may_alias (sym, e) || sym->attr.in_common
+	   || sym->attr.use_assoc || sym->attr.used_in_submodule
+	   || sym->module);
+}
+
+
+/* True if, for each index-name, PINS and OTHER, the subscripts of two
+   designators of a variable, have one at the same position that is the
+   same expression.  Then the parts that they select in different
+   iterations differ.  */
+
+static bool
+dc_common_pins (dc_scan *scan, vec<dc_pin> &pins, vec<dc_pin> &other)
+{
+  for (gfc_forall_iterator *fa = scan->dc->ext.concur.forall_iterator;
+       fa; fa = fa->next)
+    {
+      bool common = false;
+      for (dc_pin &p : pins)
+	for (dc_pin &q : other)
+	  common |= (p.origin == fa->var->symtree->n.sym
+		     && q.origin == p.origin && p.ref == q.ref
+		     && p.dim == q.dim
+		     && gfc_dep_compare_expr (p.expr, q.expr) == 0);
+      if (!common)
+	return false;
+    }
+  return true;
+}
+
+
+/* True if designator E, in its references before END, selects a part of
+   its variable that no other iteration defines: an element for each
+   index-name, which the other definitions of parts of the variable
+   select at the same positions.  Only one variable that may share
+   storage with another may have such parts defined.  */
+
+static bool
+dc_own_part (dc_scan *scan, gfc_expr *e, gfc_ref *end)
+{
+  auto_vec<dc_pin, 4> pins;
+  auto_vec<gfc_symbol *, 4> vars;
+  dc_designator_pins (scan, e, end, &pins, &vars);
+  if (!dc_common_pins (scan, pins, pins))
+    return false;
+
+  gfc_symbol *sym = e->symtree->n.sym;
+  gfc_symbol *base = dc_assoc_base (sym);
+  for (dc_part &p : scan->part_owns)
+    if (dc_assoc_base (p.sym) == base)
+      {
+	/* Subscripts through two names select the same parts only if both
+	   have the bounds of the variable.  */
+	if (p.sym != sym && (!dc_whole_assoc (p.sym) || !dc_whole_assoc (sym)))
+	  return false;
+	auto_vec<dc_pin, 4> other;
+	dc_designator_pins (scan, p.e, p.end, &other, NULL);
+	if (!dc_common_pins (scan, pins, other))
+	  return false;
+      }
+
+  if (dc_may_alias (base, e))
+    {
+      if (scan->alias_part && scan->alias_part != base)
+	return false;
+      scan->alias_part = base;
+    }
+
+  for (gfc_symbol *var : vars)
+    scan->part_vars.safe_push ({var, e});
+  scan->part_owns.safe_push ({sym, e, end});
+  return true;
+}
+
+
+/* True if SYM appears in the locality spec of type TYPE of the
+   construct.  */
+
+static bool
+dc_in_locality (dc_scan *scan, gfc_symbol *sym, int type)
+{
+  for (gfc_expr_list *el = scan->dc->ext.concur.locality[type];
+       el; el = el->next)
+    if (el->expr->expr_type == EXPR_VARIABLE
+	&& el->expr->symtree->n.sym == sym)
+      return true;
+
+  return false;
+}
+
+
+/* True if the scoping or a locality spec of the construct decides the
+   locality of SYM.  */
+
+static bool
+dc_locality_known (dc_scan *scan, gfc_symbol *sym)
+{
+  for (gfc_forall_iterator *fa = scan->dc->ext.concur.forall_iterator;
+       fa; fa = fa->next)
+    if (fa->var->symtree->n.sym == sym)
+      return true;
+
+  if (scan->inner.contains (sym->ns) && sym->attr.save == SAVE_NONE)
+    return true;
+
+  for (int i = 0; i < LOCALITY_NUM; i++)
+    if (dc_in_locality (scan, sym, i))
+      return true;
+
+  return false;
+}
+
+
+/* True if a variable declared in the scope NS of a BLOCK construct, whose
+   symtree ST is, has static storage: one with the SAVE attribute, given
+   explicitly or by a DATA statement, or one that gfc_finish_var_decl
+   keeps off the stack under -fmax-stack-var-size or -fno-automatic.  */
+
+static bool
+dc_static_local (gfc_namespace *ns, gfc_symtree *st)
+{
+  if (!st)
+    return false;
+
+  gfc_symbol *sym = st->n.sym;
+  if (sym->ns == ns
+      && sym->attr.flavor == FL_VARIABLE
+      && (sym->attr.save != SAVE_NONE || sym->attr.data
+	  || (flag_max_stack_var_size >= 0 && !sym->attr.automatic)))
+    return true;
+
+  return dc_static_local (ns, st->left) || dc_static_local (ns, st->right);
+}
+
+
+/* True if SYM, referenced as a variable, is the result variable of a
+   function that contains the construct.  */
+
+static bool
+dc_result_var (gfc_symbol *sym)
+{
+  if (!sym->attr.function || sym->result != sym)
+    return false;
+
+  for (gfc_namespace *ns = gfc_current_ns; ns; ns = ns->parent)
+    {
+      if (ns->proc_name == sym)
+	return true;
+      for (gfc_entry_list *el = ns->entries; el; el = el->next)
+	if (el->sym == sym)
+	  return true;
+    }
+
+  return false;
+}
+
+
+/* The use record of SYM.  */
+
+static dc_use &
+dc_use_of (dc_scan *scan, gfc_symbol *sym)
+{
+  bool existed;
+  dc_use &use = scan->uses.get_or_insert (sym, &existed);
+
+  if (!existed)
+    {
+      use.defined = use.udef = use.ref_first = false;
+      scan->order.safe_push (sym);
+    }
+
+  return use;
+}
+
+
+/* How a definition of a designator relates to its old value.  */
+
+enum dc_def_kind
+{
+  /* An assignment statement.  */
+  DC_DEF_ASSIGN,
+  /* Another definition, such as an INTENT(OUT) actual argument.  */
+  DC_DEF,
+  /* An INTENT(INOUT) actual argument, which also references the value.  */
+  DC_DEF_REF,
+  /* An allocation, a pointer assignment or an associate-name, whose
+     effect on a whole variable is not tracked.  */
+  DC_DEF_UNTRACKED
+};
+
+
+/* Record that the body defines designator E.  */
+
+static void
+dc_scan_def (dc_scan *scan, gfc_expr *e, enum dc_def_kind kind)
+{
+  if (e == NULL || e->expr_type != EXPR_VARIABLE)
+    return;
+
+  gfc_symbol *sym = e->symtree->n.sym;
+
+  /* A procedure actual argument; it is defined only if it is a procedure
+     pointer.  */
+  if (sym->attr.flavor == FL_PROCEDURE && !dc_result_var (sym))
+    {
+      if (sym->attr.proc_pointer)
+	{
+	  scan->ok = false;
+	  dc_note (&scan->host_why, DC_WHY_UNTRACKED_DEF, sym, &e->where);
+	}
+      return;
+    }
+
+  gfc_symbol *base = dc_assoc_base (sym);
+  scan->defined.add (sym);
+  scan->defined.add (base);
+  if (dc_may_alias (base, e))
+    scan->alias_def = true;
+  if (kind != DC_DEF_REF)
+    scan->defs.add (e);
+
+  if (dc_locality_known (scan, sym))
+    return;
+
+  /* The array spec of an allocation and the bounds of a pointer
+     assignment do not select a part: only the references before the
+     allocated or associated component do.  */
+  bool whole = dc_whole_designator (e);
+  gfc_ref *spec = NULL;
+  if (kind == DC_DEF_UNTRACKED && !whole)
+    {
+      whole = true;
+      for (gfc_ref *r = e->ref; r; r = r->next)
+	if (r->type == REF_COMPONENT)
+	  {
+	    whole = false;
+	    spec = r;
+	  }
+    }
+
+  if (!whole)
+    {
+      bool existed;
+      dc_part_use &pu = scan->part_uses.get_or_insert (base, &existed);
+      if (!existed)
+	scan->part_order.safe_push (base);
+      scan->part_pending.safe_push (base);
+      if (kind != DC_DEF_ASSIGN || scan->loop_depth)
+	pu.unsafe_def = true;
+      /* A part that each iteration selects for itself is defined by that
+	 iteration only; any other part may be shared between
+	 iterations.  */
+      if (!dc_own_part (scan, e, spec))
+	{
+	  if (!pu.shared_def)
+	    pu.shared_def = e;
+	  /* A part that no index-name selects is most often an accumulator
+	     that lacks a REDUCE locality spec.  */
+	  if (!dc_index_dependent (scan, e))
+	    pu.fixed = true;
+	  else if (kind != DC_DEF_ASSIGN
+		   || !dc_value_refs (scan->assign_value, e))
+	    pu.plain = true;
+	}
+      else if (e->rank == 0 && !base->attr.dimension
+	       && !scan->part_def_seen.add (base))
+	scan->part_defs.safe_push (base);
+      return;
+    }
+
+  if (kind == DC_DEF_UNTRACKED)
+    {
+      scan->ok = false;
+      dc_note (&scan->host_why, DC_WHY_UNTRACKED_DEF, sym, &e->where);
+      return;
+    }
+
+  dc_use &use = dc_use_of (scan, sym);
+  use.defined = true;
+  if (kind == DC_DEF_REF && !scan->dom.contains (sym))
+    use.ref_first = true;
+  scan->pending.safe_push (sym);
+}
+
+
+/* Record that the body sets scalar integer variable E from VALUE, or from
+   an unknown value if VALUE is NULL.  */
+
+static void
+dc_scan_index_def (dc_scan *scan, gfc_expr *e, gfc_expr *value)
+{
+  if (e->expr_type != EXPR_VARIABLE || !dc_whole_designator (e))
+    return;
+
+  gfc_symbol *sym = e->symtree->n.sym;
+
+  /* A reference to a LOCAL_INIT variable may see its value from before
+     the construct.  */
+  if (sym->ts.type != BT_INTEGER || e->rank != 0 || !value
+      || !dc_distinct_index (scan, value, NULL)
+      || dc_in_locality (scan, sym, LOCALITY_LOCAL_INIT))
+    {
+      scan->nonindex_defs.add (sym);
+      return;
+    }
+
+  bool existed;
+  gfc_expr *&first = scan->index_value.get_or_insert (sym, &existed);
+  if (!existed)
+    {
+      first = value;
+      scan->index_defs.safe_push (sym);
+    }
+  else if (gfc_dep_compare_expr (first, value) != 0)
+    scan->nonindex_defs.add (sym);
+}
+
+
+/* Record a reference at WHERE to procedure SYM, or to an unknown one if
+   SYM is NULL.  */
+
+static void
+dc_scan_call (dc_scan *scan, gfc_symbol *sym, locus *where)
+{
+  if (sym == NULL
+      || sym->attr.proc == PROC_INTERNAL
+      || sym->attr.proc == PROC_ST_FUNCTION
+      || sym->attr.dummy
+      || sym->attr.proc_pointer)
+    {
+      scan->internal_calls = true;
+      dc_note (&scan->device_why, DC_WHY_DEVICE_CALL, sym, where);
+      /* It may reference the variables of the host.  */
+      for (gfc_symbol *s : scan->part_order)
+	{
+	  dc_part_use *pu = scan->part_uses.get (s);
+	  pu->ref_after_def |= pu->defined;
+	}
+    }
+  else if (!sym->attr.intrinsic)
+    {
+      scan->calls = true;
+      if (!sym->attr.omp_declare_target
+	  || sym->attr.omp_device_type == OMP_DEVICE_TYPE_HOST)
+	{
+	  scan->host_calls = true;
+	  dc_note (&scan->device_why, DC_WHY_DEVICE_CALL, sym, where);
+	}
+    }
+}
+
+
+/* Record the definitions made by the actual arguments of a call to the
+   subroutine CODE.  */
+
+static void
+dc_scan_call_args (dc_scan *scan, gfc_code *code)
+{
+  gfc_actual_arglist *a = code->ext.actual;
+
+  if (code->resolved_isym)
+    {
+      for (gfc_intrinsic_arg *f = code->resolved_isym->formal;
+	   a && f; a = a->next, f = f->next)
+	if (f->intent != INTENT_IN && a->expr)
+	{
+	  dc_scan_def (scan, a->expr,
+		       f->intent == INTENT_OUT ? DC_DEF : DC_DEF_REF);
+	  dc_scan_index_def (scan, a->expr, NULL);
+	}
+      return;
+    }
+
+  gfc_symbol *proc = code->resolved_sym ? code->resolved_sym
+					: code->symtree->n.sym;
+  dc_scan_call (scan, proc, &code->loc);
+
+  gfc_formal_arglist *f = gfc_sym_get_dummy_args (proc);
+  for (; a; a = a->next, f = f ? f->next : NULL)
+    {
+      enum sym_intent intent = f && f->sym ? f->sym->attr.intent
+					   : INTENT_UNKNOWN;
+      if (f && f->sym && f->sym->attr.value)
+	intent = INTENT_IN;
+      if (intent != INTENT_IN && a->expr)
+	{
+	  dc_scan_def (scan, a->expr,
+		       intent == INTENT_OUT ? DC_DEF : DC_DEF_REF);
+	  dc_scan_index_def (scan, a->expr, NULL);
+	}
+      /* lastprivate(conditional:) sees the clobber that
+	 gfc_conv_procedure_call stores to an INTENT(OUT) actual argument,
+	 but an elemental call gets none.  */
+      if (intent == INTENT_OUT && proc->attr.elemental
+	  && a->expr->expr_type == EXPR_VARIABLE && a->expr->rank == 0
+	  && dc_whole_designator (a->expr)
+	  && !dc_locality_known (scan, a->expr->symtree->n.sym))
+	{
+	  scan->ok = false;
+	  dc_note (&scan->host_why, DC_WHY_ELEMENTAL_DEF,
+		   a->expr->symtree->n.sym, &a->expr->where);
+	}
+    }
+}
+
+
+static int
+dc_scan_code (gfc_code **cp, int *, void *data)
+{
+  dc_scan *scan = (dc_scan *) data;
+  gfc_code *c = *cp;
+
+  /* Parallel execution would reorder I/O, and an OpenMP or OpenACC
+     directive in the body could not nest in the synthesized construct.  */
+  if (c->op >= EXEC_OPEN && c->op <= EXEC_FLUSH)
+    {
+      scan->ok = false;
+      dc_note (&scan->host_why, DC_WHY_IO, NULL, &c->loc);
+    }
+  else if (c->op >= EXEC_OACC_KERNELS_LOOP)
+    {
+      scan->ok = false;
+      dc_note (&scan->host_why, DC_WHY_DIRECTIVE, NULL, &c->loc);
+    }
+
+  switch (c->op)
+    {
+    case EXEC_BLOCK:
+      scan->inner.add (c->ext.block.ns);
+      /* All iterations would share a static variable of the block.  */
+      if (dc_static_local (c->ext.block.ns, c->ext.block.ns->sym_root))
+	{
+	  scan->ok = false;
+	  dc_note (&scan->host_why, DC_WHY_STATIC_LOCAL, NULL, &c->loc);
+	}
+      for (gfc_association_list *a = c->ext.block.assoc; a; a = a->next)
+	dc_scan_def (scan, a->target, DC_DEF_UNTRACKED);
+      break;
+
+    case EXEC_DO_CONCURRENT:
+    case EXEC_FORALL:
+      /* An index-name without a type-spec shares the symbol of a variable
+	 outside the construct, but not its value.  */
+      for (gfc_forall_iterator *fa = c->ext.concur.forall_iterator;
+	   fa; fa = fa->next)
+	dc_scan_index_def (scan, fa->var, NULL);
+      break;
+
+    case EXEC_ASSIGN:
+      scan->assign_value = c->expr2;
+      dc_scan_def (scan, c->expr1, DC_DEF_ASSIGN);
+      scan->assign_value = NULL;
+      dc_scan_index_def (scan, c->expr1, c->expr2);
+      break;
+
+    case EXEC_DO:
+      /* The DO variable takes several values in one iteration.  */
+      dc_scan_def (scan, c->ext.iterator->var, DC_DEF);
+      dc_scan_index_def (scan, c->ext.iterator->var, NULL);
+      break;
+
+    case EXEC_CALL:
+    case EXEC_ASSIGN_CALL:
+      dc_scan_call_args (scan, c);
+      break;
+
+    case EXEC_POINTER_ASSIGN:
+      dc_scan_def (scan, c->expr1, DC_DEF_UNTRACKED);
+      break;
+
+    case EXEC_ALLOCATE:
+    case EXEC_DEALLOCATE:
+      for (gfc_alloc *a = c->ext.alloc.list; a; a = a->next)
+	dc_scan_def (scan, a->expr, DC_DEF_UNTRACKED);
+      /* STAT= is always defined, ERRMSG= only on an error.  */
+      if (c->expr1)
+	{
+	  dc_scan_def (scan, c->expr1, DC_DEF);
+	  dc_scan_index_def (scan, c->expr1, NULL);
+	}
+      dc_scan_def (scan, c->expr2, DC_DEF_REF);
+      break;
+
+    case EXEC_COMPCALL:
+    case EXEC_CALL_PPC:
+      scan->ok = false;
+      dc_note (&scan->host_why, DC_WHY_DYNAMIC_CALL, NULL, &c->loc);
+      break;
+
+    case EXEC_LABEL_ASSIGN:
+      scan->ok = false;
+      dc_note (&scan->host_why, DC_WHY_LABEL_ASSIGN, NULL, &c->loc);
+      break;
+
+    case EXEC_CYCLE:
+      if (c->ext.which_construct == scan->dc)
+	scan->branch_here = true;
+      break;
+
+    case EXEC_EXIT:
+      if (c->ext.which_construct->op != EXEC_DO
+	  && c->ext.which_construct->op != EXEC_DO_WHILE
+	  && c->ext.which_construct->op != EXEC_DO_CONCURRENT)
+	{
+	  scan->branch_here = true;
+	  scan->exits++;
+	}
+      break;
+
+    case EXEC_GOTO:
+    case EXEC_ARITHMETIC_IF:
+      scan->branch_here = true;
+      break;
+
+    default:
+      break;
+    }
+
+  return !scan->ok;
+}
+
+
+/* True if the implicit or explicit mapping of SYM to a device is known to
+   work.  An assumed-size array cannot be mapped implicitly, nor can an
+   assumed-rank one that may be associated with one, a variable that
+   shares storage would get a copy of its own, a declare target one other
+   than a link one, and a groupprivate one, has a copy on the device that
+   a map does not reach, and the others would need a deep or
+   pointer-attaching map.  */
+
+static bool
+dc_device_var_ok (gfc_symbol *sym)
+{
+  if ((sym->as && (sym->as->type == AS_ASSUMED_SIZE
+		   || sym->as->type == AS_ASSUMED_RANK))
+      || sym->attr.pointer || sym->attr.proc_pointer
+      || sym->attr.cray_pointer || sym->attr.cray_pointee
+      || sym->attr.codimension || sym->attr.threadprivate
+      || sym->attr.in_common || sym->attr.in_equivalence
+      || (sym->attr.omp_declare_target && sym->attr.flavor == FL_VARIABLE)
+      || sym->attr.omp_declare_target_local || sym->attr.omp_groupprivate
+      || sym->ts.type == BT_CLASS || sym->ts.type == BT_ASSUMED
+      || (sym->ts.type == BT_CHARACTER && sym->ts.deferred))
+    return false;
+
+  if (sym->ts.type == BT_DERIVED
+      && (sym->ts.u.derived->attr.alloc_comp
+	  || sym->ts.u.derived->attr.pointer_comp
+	  || sym->ts.u.derived->attr.proc_pointer_comp
+	  || sym->ts.u.derived->attr.pdt_type))
+    return false;
+
+  return true;
+}
+
+
+/* The REAL or COMPLEX type wider than double precision that TS or one of
+   its components has, or NULL.  amdgcn and nvptx support no wider
+   floating-point mode.  */
+
+static gfc_typespec *
+dc_wide_float (gfc_typespec *ts)
+{
+  if (ts->type == BT_REAL || ts->type == BT_COMPLEX)
+    return ts->kind > 8 ? ts : NULL;
+
+  if (ts->type == BT_DERIVED || ts->type == BT_UNION)
+    for (gfc_component *c = ts->u.derived->components; c; c = c->next)
+      if (!c->attr.pointer && !c->attr.allocatable && !c->attr.proc_pointer)
+	if (gfc_typespec *wide = dc_wide_float (&c->ts))
+	  return wide;
+
+  return NULL;
+}
+
+
+/* Record in R that type TS at WHERE is not supported on the device.  */
+
+static void
+dc_note_type (dc_reason *r, gfc_typespec *ts, locus *where)
+{
+  if (r->why != DC_WHY_NONE)
+    return;
+  dc_note (r, DC_WHY_DEVICE_TYPE, NULL, where);
+  r->ts = ts;
+}
+
+
+static int
+dc_scan_expr (gfc_expr **ep, int *, void *data)
+{
+  dc_scan *scan = (dc_scan *) data;
+  gfc_expr *e = *ep;
+
+  gfc_typespec *wide = dc_wide_float (&e->ts);
+  if (!wide && e->expr_type == EXPR_VARIABLE)
+    wide = dc_wide_float (&e->symtree->n.sym->ts);
+  if (wide)
+    {
+      scan->device_bad = true;
+      dc_note_type (&scan->device_why, wide, &e->where);
+    }
+
+  switch (e->expr_type)
+    {
+    case EXPR_FUNCTION:
+      if (!e->value.function.isym)
+	dc_scan_call (scan, e->value.function.esym
+			    ? e->value.function.esym : e->symtree->n.sym,
+		      &e->where);
+      break;
+
+    case EXPR_COMPCALL:
+    case EXPR_PPC:
+      dc_scan_call (scan, NULL, &e->where);
+      break;
+
+    case EXPR_VARIABLE:
+      {
+	gfc_symbol *sym = e->symtree->n.sym;
+	/* A procedure actual argument may be called.  */
+	if (sym->attr.flavor == FL_PROCEDURE && !dc_result_var (sym))
+	  {
+	    dc_scan_call (scan, sym, &e->where);
+	    break;
+	  }
+	bool var = sym->attr.flavor == FL_VARIABLE || dc_result_var (sym);
+	if (var && dc_assoc_base (sym) != sym)
+	  scan->assoc_bases.add (dc_assoc_base (sym));
+	scan->cray_ref |= var && sym->attr.cray_pointee;
+	if (var && !scan->defs.contains (e))
+	  if (dc_part_use *pu = scan->part_uses.get (dc_assoc_base (sym)))
+	    pu->ref_after_def |= pu->defined;
+	if (var && !dc_device_var_ok (sym))
+	  {
+	    scan->device_bad = true;
+	    dc_note (&scan->device_why, DC_WHY_DEVICE_VAR, sym, &e->where);
+	  }
+	if (var && !scan->defs.contains (e) && !dc_locality_known (scan, sym))
+	  {
+	    dc_use &use = dc_use_of (scan, sym);
+	    if (!scan->dom.contains (sym))
+	      use.ref_first = true;
+	  }
+      }
+      break;
+
+    default:
+      break;
+    }
+
+  return 0;
+}
+
+
+/* True if SYM can be given a private copy of its own in each thread, with
+   firstprivate and lastprivate(conditional:) semantics.  Without calls to
+   procedures that can see it, a local variable is accessed only through
+   the body.  A copy would not share the storage of a COMMON or
+   EQUIVALENCE member, or of the selector of an associate name.  Nor
+   would another name of the variable in the body see the copy: a pointer
+   to a TARGET, an associate name established outside the construct, or
+   a Cray pointee.  */
+
+static bool
+dc_privatizable (dc_scan *scan, gfc_symbol *sym)
+{
+  if (sym->attr.dimension || sym->attr.codimension
+      || sym->attr.allocatable || sym->attr.pointer || sym->attr.target
+      || sym->attr.optional || sym->attr.threadprivate
+      || sym->attr.cray_pointee || sym->attr.function
+      || sym->attr.in_common || sym->attr.in_equivalence
+      || sym->attr.associate_var
+      || (sym->ts.type != BT_INTEGER && sym->ts.type != BT_REAL
+	  && sym->ts.type != BT_COMPLEX && sym->ts.type != BT_LOGICAL))
+    return false;
+
+  if (scan->internal_calls || scan->cray_ref
+      || scan->assoc_bases.contains (sym))
+    return false;
+
+  return (!scan->calls
+	  || DECL_CONTEXT (gfc_get_symbol_decl (sym)) == current_function_decl);
+}
+
+
+/* Forget the variables added to SCAN->dom since its length was MARK.  */
+
+static void
+dc_dom_restore (dc_scan *scan, unsigned mark)
+{
+  for (unsigned i = mark; i < scan->dom_order.length (); i++)
+    scan->dom.remove (scan->dom_order[i]);
+  scan->dom_order.truncate (mark);
+}
+
+
+static bool dc_scan_list (dc_scan *, gfc_code *);
+
+/* Walk statement C of the body: first C without the statements it
+   contains, whose definitions then precede what follows, and then the
+   contained statements.  Only the body of a BLOCK or ASSOCIATE construct
+   runs exactly once.  */
+
+static bool
+dc_scan_stmt (dc_scan *scan, gfc_code *c)
+{
+  gfc_code *next = c->next, *stmt = c, *ns_code = NULL;
+  bool block = c->op == EXEC_BLOCK || c->op == EXEC_CHANGE_TEAM;
+  auto_vec<gfc_code *, 4> bodies;
+
+  /* A label may be reached by a branch that skips definitions, or that
+     repeats references after them, but only from inside its block
+     (F2018 11.1.1).  */
+  if (c->here)
+    {
+      dc_dom_restore (scan, scan->body_mark);
+      scan->label_seen = true;
+    }
+
+  if (block)
+    {
+      ns_code = c->ext.block.ns->code;
+      c->ext.block.ns->code = NULL;
+    }
+  for (gfc_code *b = c->block; b; b = b->block)
+    {
+      bodies.safe_push (b->next);
+      b->next = NULL;
+    }
+  c->next = NULL;
+
+  scan->branch_here = false;
+  scan->pending.truncate (0);
+  gfc_code_walker (&stmt, dc_scan_code, dc_scan_expr, scan);
+
+  c->next = next;
+  if (block)
+    c->ext.block.ns->code = ns_code;
+  unsigned i = 0;
+  for (gfc_code *b = c->block; b; b = b->block)
+    b->next = bodies[i++];
+
+  if (!scan->ok)
+    return false;
+
+  for (gfc_symbol *sym : scan->pending)
+    {
+      if (scan->cond_depth == 0 && !scan->branched)
+	scan->uses.get (sym)->udef = true;
+      if (!scan->dom.add (sym))
+	scan->dom_order.safe_push (sym);
+    }
+  for (gfc_symbol *sym : scan->part_pending)
+    scan->part_uses.get (sym)->defined = true;
+  scan->part_pending.truncate (0);
+  scan->branched |= scan->branch_here;
+
+  if (block)
+    {
+      /* An EXIT from the block skips the definitions after it.  */
+      unsigned mark = scan->dom_order.length ();
+      unsigned outer_mark = scan->body_mark;
+      int exits = scan->exits;
+      scan->body_mark = mark;
+      bool ok = dc_scan_list (scan, ns_code);
+      scan->body_mark = outer_mark;
+      if (!ok)
+	return false;
+      if (scan->exits != exits)
+	dc_dom_restore (scan, mark);
+      return true;
+    }
+
+  bool loop = (c->op == EXEC_DO || c->op == EXEC_DO_WHILE
+	       || c->op == EXEC_DO_CONCURRENT || c->op == EXEC_FORALL);
+  for (gfc_code *body : bodies)
+    {
+      unsigned mark = scan->dom_order.length ();
+      unsigned outer_mark = scan->body_mark;
+      scan->body_mark = mark;
+      scan->cond_depth++;
+      scan->loop_depth += loop;
+      bool ok = dc_scan_list (scan, body);
+      scan->loop_depth -= loop;
+      scan->cond_depth--;
+      scan->body_mark = outer_mark;
+      dc_dom_restore (scan, mark);
+      if (!ok)
+	return false;
+    }
+
+  return true;
+}
+
+
+/* Walk the statements LIST of the body.  */
+
+static bool
+dc_scan_list (dc_scan *scan, gfc_code *list)
+{
+  for (gfc_code *c = list; c; c = c->next)
+    if (!dc_scan_stmt (scan, c))
+      return false;
+
+  return true;
+}
+
+
+static int
+dc_mask_conflict (gfc_expr **ep, int *, void *data)
+{
+  dc_scan *scan = (dc_scan *) data;
+  gfc_expr *e = *ep;
+
+  if (e->expr_type == EXPR_FUNCTION && !e->value.function.isym)
+    return 1;
+  if (e->expr_type == EXPR_COMPCALL || e->expr_type == EXPR_PPC)
+    return 1;
+  if (e->expr_type != EXPR_VARIABLE)
+    return 0;
+
+  gfc_symbol *sym = e->symtree->n.sym;
+  /* A procedure actual argument may be called.  */
+  if (sym->attr.flavor == FL_PROCEDURE && !dc_result_var (sym))
+    return 1;
+
+  /* The body may define the variable through another name, and a Cray
+     pointee may share storage with any variable.  */
+  gfc_symbol *base = dc_assoc_base (sym);
+  if (scan->alias_def && dc_may_alias (base, e))
+    return 1;
+  for (gfc_symbol *d : scan->defined)
+    {
+      gfc_symbol *dbase = dc_assoc_base (d);
+      if (dbase == base || base->attr.cray_pointee
+	  || dbase->attr.cray_pointee)
+	return 1;
+    }
+
+  /* In the body, the name denotes the construct entity.  */
+  static const int specs[] = { LOCALITY_LOCAL, LOCALITY_LOCAL_INIT,
+			       LOCALITY_REDUCE };
+  for (int i : specs)
+    for (gfc_expr_list *el = scan->dc->ext.concur.locality[i];
+	 el; el = el->next)
+      if (el->expr->expr_type == EXPR_VARIABLE
+	  && el->expr->symtree->n.sym == sym)
+	return 1;
+
+  return 0;
+}
+
+
+/* True if the mask of the DO CONCURRENT construct whose body SCAN
+   describes may be evaluated at the start of each iteration.  The mask
+   is evaluated for all index values before the body executes (F2018
+   11.1.7.4.2), so the body must not define what the mask references.  */
+
+static bool
+dc_mask_inline_ok (dc_scan *scan)
+{
+  return gfc_expr_walker (&scan->dc->expr1, dc_mask_conflict, scan) == 0;
+}
+
+
+/* Walk the body of the DO CONCURRENT construct CODE into SCAN, and return
+   whether its variables of unspecified locality and its mask can be
+   handled.  */
+
+static bool
+dc_scan_body (gfc_code *code, dc_scan *scan)
+{
+  scan->dc = code;
+  for (gfc_forall_iterator *fa = code->ext.concur.forall_iterator;
+       fa; fa = fa->next)
+    {
+      gfc_symbol *sym = fa->var->symtree->n.sym;
+      scan->index_syms.add (sym);
+      scan->index_origin.put (sym, sym);
+    }
+
+  /* Each walk adds the variables that the previous one found to be set
+     from INDEX_SYMS only, until none are added.  */
+  for (;;)
+    {
+      scan->index_defs.truncate (0);
+      scan->nonindex_defs.empty ();
+      scan->inner.empty ();
+      scan->defs.empty ();
+      scan->defined.empty ();
+      scan->alias_def = false;
+      scan->uses.empty ();
+      scan->order.truncate (0);
+      scan->dom.empty ();
+      scan->dom_order.truncate (0);
+      scan->body_mark = 0;
+      scan->cond_depth = 0;
+      scan->branched = scan->calls = scan->internal_calls = false;
+      scan->exits = 0;
+      scan->host_calls = false;
+      scan->unindexed_def = scan->device_bad = false;
+      scan->assoc_bases.empty ();
+      scan->cray_ref = false;
+      scan->host_why.why = scan->device_why.why = DC_WHY_NONE;
+      scan->part_def_seen.empty ();
+      scan->part_defs.truncate (0);
+      scan->index_value.empty ();
+      scan->part_owns.truncate (0);
+      scan->alias_part = NULL;
+      scan->part_vars.truncate (0);
+      scan->part_uses.empty ();
+      scan->part_order.truncate (0);
+      scan->part_pending.truncate (0);
+      scan->loop_depth = 0;
+      scan->label_seen = false;
+      scan->assign_value = NULL;
+      scan->ok = true;
+
+      /* The mask is evaluated before the body, which only some
+	 iterations then execute.  */
+      if (code->expr1)
+	{
+	  gfc_expr_walker (&code->expr1, dc_scan_expr, scan);
+	  scan->cond_depth = 1;
+	}
+
+      if (!dc_scan_list (scan, code->block->next))
+	return false;
+
+      bool grew = false;
+      for (gfc_symbol *sym : scan->index_defs)
+	{
+	  if (scan->nonindex_defs.contains (sym)
+	      || scan->index_syms.contains (sym))
+	    continue;
+	  /* An operand that the body defines may repeat a value.  */
+	  auto_vec<gfc_symbol *, 4> vars;
+	  gfc_symbol *origin
+	    = dc_distinct_index (scan, *scan->index_value.get (sym), &vars);
+	  bool varies = false;
+	  for (gfc_symbol *var : vars)
+	    varies |= scan->defined.contains (var);
+	  if (!origin || varies)
+	    continue;
+	  scan->index_syms.add (sym);
+	  scan->index_origin.put (sym, origin);
+	  grew = true;
+	}
+      if (!grew)
+	break;
+    }
+
+  /* A subscript operand that the body defines may select the same
+     element in two iterations.  */
+  for (dc_part_var &pv : scan->part_vars)
+    if (scan->defined.contains (pv.var))
+      {
+	dc_part_use *pu
+	  = scan->part_uses.get (dc_assoc_base (pv.def->symtree->n.sym));
+	if (!pu->shared_def)
+	  pu->shared_def = pv.def;
+	pu->plain = true;
+      }
+
+  /* Another iteration may define a part that this one defines, which is
+     visible only if this iteration then references it (F2018 11.1.7.5).
+     An assignment whose value references the part references it first,
+     so then no other iteration defines it.  After any other definition
+     of such a part, the walk must see every reference, which a Cray
+     pointee may hide, and see each definition run at most once and before
+     every reference.  */
+  for (gfc_symbol *sym : scan->part_order)
+    {
+      dc_part_use *pu = scan->part_uses.get (sym);
+      if (pu->shared_def
+	  && (pu->fixed || !dc_unaliased_local (sym, pu->shared_def)
+	      || scan->cray_ref
+	      || (pu->plain && (pu->ref_after_def || pu->unsafe_def
+				|| scan->label_seen))))
+	{
+	  scan->unindexed_def = true;
+	  dc_note (&scan->host_why, DC_WHY_SHARED_PART,
+		   pu->shared_def->symtree->n.sym, &pu->shared_def->where);
+	  break;
+	}
+    }
+
+  /* A Cray pointee may share storage with any variable, so if it has parts
+     that each iteration selects for itself, no other variable may.  */
+  dc_part *pointee = NULL;
+  for (dc_part &p : scan->part_owns)
+    if (dc_assoc_base (p.sym)->attr.cray_pointee)
+      pointee = &p;
+  if (pointee)
+    for (dc_part &p : scan->part_owns)
+      if (dc_assoc_base (p.sym) != dc_assoc_base (pointee->sym))
+	{
+	  scan->unindexed_def = true;
+	  dc_note (&scan->host_why, DC_WHY_SHARED_PART, pointee->sym,
+		   &pointee->e->where);
+	  break;
+	}
+
+  if (scan->unindexed_def)
+    return false;
+
+  /* A reference in the mask precedes every definition in the body, so
+     check the mask first.  */
+  if (code->expr1 && !dc_mask_inline_ok (scan))
+    {
+      dc_note (&scan->host_why, DC_WHY_MASK, NULL, &code->loc);
+      return false;
+    }
+
+  /* An iteration that references a variable before defining it may only
+     do so if no other iteration defines it (F2018 11.1.7.5).  A reference
+     that a path through the iteration reaches before any definition is
+     most often an accumulation that lacks a REDUCE locality spec, which
+     runs correctly only serially.  */
+  for (gfc_symbol *sym : scan->order)
+    {
+      dc_use *use = scan->uses.get (sym);
+      if (use->defined && use->ref_first)
+	{
+	  dc_note (&scan->host_why, DC_WHY_REF_BEFORE_DEF, sym, &code->loc);
+	  return false;
+	}
+      if (use->defined && !dc_privatizable (scan, sym))
+	{
+	  dc_note (&scan->host_why, DC_WHY_NOT_PRIVATIZABLE, sym, &code->loc);
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+
+/* True if a procedure in the list of sibling namespaces NS, or one that
+   it contains, is a declare target procedure.  */
+
+static bool
+dc_declare_target_proc (gfc_namespace *ns)
+{
+  for (; ns; ns = ns->sibling)
+    if ((ns->proc_name && ns->proc_name->attr.flavor == FL_PROCEDURE
+	 && ns->proc_name->attr.omp_declare_target)
+	|| dc_declare_target_proc (ns->contained))
+      return true;
+  return false;
+}
+
+
+/* True if code in the file may make any of its procedures run on the
+   device: the middle end makes a procedure that a target region or a
+   declare target procedure calls declare target implicitly, and an
+   OpenACC compute construct or routine can do the same.  */
+
+static bool
+dc_file_offloads (void)
+{
+  if (flag_openacc)
+    return true;
+  for (gfc_namespace *ns = gfc_global_ns_list; ns; ns = ns->sibling)
+    if (ns->omp_offload_seen)
+      return true;
+  return dc_declare_target_proc (gfc_global_ns_list);
+}
+
+
+/* The procedure containing the current construct if it may itself run on
+   the device, or NULL: a PURE, ELEMENTAL or declare target procedure, or
+   any procedure if dc_file_offloads.  */
+
+static gfc_symbol *
+dc_maybe_device_proc (void)
+{
+  gfc_symbol *proc = NULL;
+  for (gfc_namespace *ns = gfc_current_ns; ns && !proc; ns = ns->parent)
+    if (ns->proc_name && ns->proc_name->attr.flavor == FL_PROCEDURE)
+      proc = ns->proc_name;
+
+  if (proc
+      && (proc->attr.pure || proc->attr.implicit_pure
+	  || proc->attr.elemental || proc->attr.omp_declare_target
+	  || dc_file_offloads ()))
+    return proc;
+  return NULL;
+}
+
+
+/* The first variable of the REDUCE locality specs LIST that is an
+   INTEGER or UNSIGNED scalar of fewer than four bytes with operation +,
+   IAND, IOR or IEOR, or NULL.  Such a reduction is combined with an
+   atomic fetch-and-operation, which amdgcn lacks for those sizes.  */
+
+static gfc_expr *
+dc_narrow_atomic_reduce (gfc_expr_list *list)
+{
+  gfc_expr *op = NULL;
+
+  for (; list; list = list->next)
+    {
+      gfc_expr *e = list->expr;
+      if (e->expr_type != EXPR_VARIABLE)
+	{
+	  op = e;
+	  continue;
+	}
+
+      gfc_symbol *sym = e->symtree->n.sym;
+      if ((sym->ts.type == BT_INTEGER || sym->ts.type == BT_UNSIGNED)
+	  && sym->ts.kind < 4 && !sym->attr.dimension
+	  && (op->expr_type == EXPR_OP
+	      ? op->value.op.op == INTRINSIC_PLUS
+	      : (op->value.function.isym->id == GFC_ISYM_IAND
+		 || op->value.function.isym->id == GFC_ISYM_IOR
+		 || op->value.function.isym->id == GFC_ISYM_IEOR)))
+	return e;
+    }
+
+  return NULL;
+}
+
+
+/* True if the DO CONCURRENT construct whose body SCAN describes can be
+   offloaded.  A procedure that the body calls must be a declare target
+   procedure, to be available on the device.  Conditional lastprivate is
+   not allowed on DISTRIBUTE.  */
+
+static bool
+dc_device_ok (dc_scan *scan)
+{
+  if (scan->device_bad || scan->host_calls || scan->internal_calls)
+    return false;
+
+  for (int i = 0; i < LOCALITY_NUM; i++)
+    for (gfc_expr_list *el = scan->dc->ext.concur.locality[i];
+	 el; el = el->next)
+      if (el->expr->expr_type == EXPR_VARIABLE
+	  && !dc_device_var_ok (el->expr->symtree->n.sym))
+	{
+	  dc_note (&scan->device_why, DC_WHY_DEVICE_VAR,
+		   el->expr->symtree->n.sym, &el->expr->where);
+	  return false;
+	}
+
+  gfc_expr_list *reduce = scan->dc->ext.concur.locality[LOCALITY_REDUCE];
+  if (gfc_expr *e = dc_narrow_atomic_reduce (reduce))
+    {
+      dc_note (&scan->device_why, DC_WHY_DEVICE_REDUCE, e->symtree->n.sym,
+	       &e->where);
+      return false;
+    }
+
+  for (gfc_symbol *sym : scan->order)
+    {
+      dc_use *use = scan->uses.get (sym);
+      if (use->defined && !use->udef)
+	{
+	  dc_note (&scan->device_why, DC_WHY_DEVICE_CONDITIONAL, sym,
+		   &scan->dc->loc);
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+
+
+/* Warn why a DO CONCURRENT construct is not lowered to OpenMP, or, if
+   DEVICE, not offloaded, for reason R.  */
+
+static void
+dc_warn (dc_reason *r, bool device)
+{
+  const char *name = r->sym ? r->sym->name : NULL;
+  int opt = OPT_Wdo_concurrent_to_openmp;
+
+  switch (r->why)
+    {
+    case DC_WHY_IO:
+      gfc_warning (opt, "Input/output statement at %L keeps DO CONCURRENT "
+		   "serial", &r->where);
+      break;
+    case DC_WHY_DIRECTIVE:
+      gfc_warning (opt, "OpenMP or OpenACC directive at %L keeps DO "
+		   "CONCURRENT serial", &r->where);
+      break;
+    case DC_WHY_STATIC_LOCAL:
+      gfc_warning (opt, "Variable with static storage in the BLOCK construct "
+		   "at %L keeps DO CONCURRENT serial", &r->where);
+      break;
+    case DC_WHY_LABEL_ASSIGN:
+      gfc_warning (opt, "ASSIGN statement at %L keeps DO CONCURRENT serial",
+		   &r->where);
+      break;
+    case DC_WHY_UNTRACKED_DEF:
+      gfc_warning (opt, "Allocation, pointer assignment or association of "
+		   "%qs at %L keeps DO CONCURRENT serial", name, &r->where);
+      break;
+    case DC_WHY_ELEMENTAL_DEF:
+      gfc_warning (opt, "Definition of %qs by the elemental call at %L "
+		   "keeps DO CONCURRENT serial; consider a LOCAL locality "
+		   "spec", name, &r->where);
+      break;
+    case DC_WHY_DYNAMIC_CALL:
+      gfc_warning (opt, "Call through a procedure pointer or binding at %L "
+		   "keeps DO CONCURRENT serial", &r->where);
+      break;
+    case DC_WHY_SHARED_PART:
+      gfc_warning (opt, "Definition of %qs at %L, which another iteration "
+		   "may also define, keeps DO CONCURRENT serial; consider a "
+		   "LOCAL locality spec", name, &r->where);
+      break;
+    case DC_WHY_MASK:
+      gfc_warning (opt, "DO CONCURRENT at %L stays serial because its body "
+		   "defines a variable that its mask references, or the mask "
+		   "references a procedure", &r->where);
+      break;
+    case DC_WHY_REF_BEFORE_DEF:
+      gfc_warning (opt, "DO CONCURRENT at %L references %qs before every "
+		   "iteration defines it, so it stays serial; consider a "
+		   "REDUCE or LOCAL locality spec", &r->where, name);
+      break;
+    case DC_WHY_NOT_PRIVATIZABLE:
+      gfc_warning (opt, "DO CONCURRENT at %L defines %qs, which cannot be "
+		   "given a private copy, so it stays serial; consider a "
+		   "LOCAL locality spec", &r->where, name);
+      break;
+    case DC_WHY_DEVICE_CALL:
+      if (name)
+	gfc_warning (opt, "Reference to %qs at %L keeps DO CONCURRENT on "
+		     "the host; no declare target directive makes it "
+		     "available on the device", name, &r->where);
+      else
+	gfc_warning (opt, "Call through a procedure pointer or binding at %L "
+		     "keeps DO CONCURRENT on the host", &r->where);
+      break;
+    case DC_WHY_DEVICE_VAR:
+      gfc_warning (opt, "Variable %qs at %L cannot be mapped implicitly, so "
+		   "DO CONCURRENT runs on the host", name, &r->where);
+      break;
+    case DC_WHY_DEVICE_TYPE:
+      gfc_warning (opt, "Type %s at %L is not supported on the device, so "
+		   "DO CONCURRENT runs on the host", gfc_typename (r->ts),
+		   &r->where);
+      break;
+    case DC_WHY_DEVICE_REDUCE:
+      gfc_warning (opt, "Reduction of %qs at %L is not supported on the "
+		   "device for its kind and operation, so DO CONCURRENT runs "
+		   "on the host", name, &r->where);
+      break;
+    case DC_WHY_DEVICE_CONDITIONAL:
+      gfc_warning (opt, "DO CONCURRENT at %L runs on the host because only "
+		   "some iterations may define %qs", &r->where, name);
+      break;
+    case DC_WHY_NONE:
+      gcc_assert (!device);
+      break;
+    }
+}
+
+
+/* State of the search for a branch into a DO CONCURRENT construct.  */
+
+struct dc_entry
+{
+  gfc_code *dc;
+  hash_set<gfc_st_label *> labels;
+  gfc_code *branch;
+};
+
+
+static int
+dc_add_label (gfc_code **cp, int *, void *data)
+{
+  if ((*cp)->here)
+    ((dc_entry *) data)->labels.add ((*cp)->here);
+  return 0;
+}
+
+
+static bool
+dc_entry_label (dc_entry *s, gfc_st_label *label)
+{
+  return label && s->labels.contains (label);
+}
+
+
+static int
+dc_find_entry (gfc_code **cp, int *walk_subtrees, void *data)
+{
+  dc_entry *s = (dc_entry *) data;
+  gfc_code *c = *cp;
+
+  if (c == s->dc)
+    {
+      *walk_subtrees = 0;
+      return 0;
+    }
+
+  bool entry = (dc_entry_label (s, c->label1) || dc_entry_label (s, c->label2)
+		|| dc_entry_label (s, c->label3));
+  /* The label list of an assigned GOTO.  */
+  if (c->op == EXEC_GOTO)
+    for (gfc_code *b = c->block; b; b = b->block)
+      entry |= dc_entry_label (s, b->label1);
+  /* The ERR=, END= and EOR= labels of an input/output statement.  */
+  switch (c->op)
+    {
+    case EXEC_READ:
+    case EXEC_WRITE:
+      entry |= (dc_entry_label (s, c->ext.dt->err)
+		|| dc_entry_label (s, c->ext.dt->end)
+		|| dc_entry_label (s, c->ext.dt->eor));
+      break;
+    case EXEC_OPEN:
+      entry |= dc_entry_label (s, c->ext.open->err);
+      break;
+    case EXEC_CLOSE:
+      entry |= dc_entry_label (s, c->ext.close->err);
+      break;
+    case EXEC_BACKSPACE:
+    case EXEC_ENDFILE:
+    case EXEC_REWIND:
+    case EXEC_FLUSH:
+      entry |= dc_entry_label (s, c->ext.filepos->err);
+      break;
+    case EXEC_INQUIRE:
+      entry |= dc_entry_label (s, c->ext.inquire->err);
+      break;
+    case EXEC_WAIT:
+      entry |= (dc_entry_label (s, c->ext.wait->err)
+		|| dc_entry_label (s, c->ext.wait->end)
+		|| dc_entry_label (s, c->ext.wait->eor));
+      break;
+    default:
+      break;
+    }
+  /* The alternate return labels of a CALL.  */
+  if (c->op == EXEC_CALL)
+    for (gfc_actual_arglist *a = c->ext.actual; a; a = a->next)
+      entry |= dc_entry_label (s, a->label);
+
+  if (entry)
+    s->branch = c;
+  return entry;
+}
+
+
+/* A statement outside the DO CONCURRENT construct CODE that branches into
+   it, or NULL.  Branching into a block is a legacy extension; an OpenMP
+   construct cannot be entered that way.  */
+
+static gfc_code *
+dc_branch_into (gfc_code *code)
+{
+  dc_entry s;
+  s.dc = code;
+  s.branch = NULL;
+  gfc_code_walker (&code->block->next, dc_add_label, dc_ignore_expr, &s);
+  if (s.labels.is_empty ())
+    return NULL;
+
+  gfc_namespace *ns = gfc_current_ns;
+  while (ns->construct_entities && ns->parent)
+    ns = ns->parent;
+  gfc_code_walker (&ns->code, dc_find_entry, dc_ignore_expr, &s);
+  return s.branch;
+}
+
+
+static int
+dc_threadprivate_expr (gfc_expr **ep, int *, void *data)
+{
+  gfc_expr *e = *ep;
+  if (e->expr_type != EXPR_VARIABLE || !e->symtree->n.sym->attr.threadprivate)
+    return 0;
+  *(gfc_expr **) data = e;
+  return 1;
+}
+
+
+/* Walk the array bounds and character lengths of the variables declared
+   in the scope NS of a BLOCK construct, whose symtree ST is, with
+   dc_threadprivate_expr.  */
+
+static int
+dc_threadprivate_spec (gfc_namespace *ns, gfc_symtree *st, gfc_expr **found)
+{
+  if (!st)
+    return 0;
+
+  gfc_symbol *sym = st->n.sym;
+  if (sym->ns == ns && sym->attr.flavor == FL_VARIABLE)
+    {
+      if (sym->as)
+	for (int i = 0; i < sym->as->rank + sym->as->corank; i++)
+	  if (gfc_expr_walker (&sym->as->lower[i], dc_threadprivate_expr, found)
+	      || gfc_expr_walker (&sym->as->upper[i], dc_threadprivate_expr,
+				  found))
+	    return 1;
+      if (sym->ts.type == BT_CHARACTER && sym->ts.u.cl
+	  && gfc_expr_walker (&sym->ts.u.cl->length, dc_threadprivate_expr,
+			      found))
+	return 1;
+    }
+
+  return (dc_threadprivate_spec (ns, st->left, found)
+	  || dc_threadprivate_spec (ns, st->right, found));
+}
+
+
+static int
+dc_threadprivate_code (gfc_code **cp, int *, void *data)
+{
+  gfc_code *c = *cp;
+  if (c->op != EXEC_BLOCK)
+    return 0;
+  return dc_threadprivate_spec (c->ext.block.ns, c->ext.block.ns->sym_root,
+				(gfc_expr **) data);
+}
+
+
+/* The first reference to a threadprivate variable in the DO CONCURRENT
+   construct CODE, or NULL.  Each thread of the team would see its own
+   copy of the variable.  */
+
+static gfc_expr *
+dc_threadprivate_ref (gfc_code *code)
+{
+  gfc_expr *found = NULL;
+  if (!gfc_expr_walker (&code->expr1, dc_threadprivate_expr, &found))
+    gfc_code_walker (&code->block->next, dc_threadprivate_code,
+		     dc_threadprivate_expr, &found);
+  return found;
+}
+
+
+/* True if the OpenMP clauses that dc_build_clauses makes of the SHARED
+   and REDUCE locality specs of the DO CONCURRENT construct CODE are valid.
+   An associate name, a Cray pointee or a threadprivate variable cannot
+   appear in them, and a character variable or a pointer in a reduction.  */
+
+static bool
+dc_locality_ok (gfc_code *code)
+{
+  static const int listed[] = { LOCALITY_SHARED, LOCALITY_REDUCE };
+  for (int i : listed)
+    for (gfc_expr_list *el = code->ext.concur.locality[i]; el; el = el->next)
+      {
+	if (el->expr->expr_type != EXPR_VARIABLE)
+	  continue;
+	gfc_symbol *sym = el->expr->symtree->n.sym;
+	if (sym->attr.associate_var || sym->attr.cray_pointee
+	    || sym->attr.threadprivate
+	    || (i == LOCALITY_REDUCE
+		&& (sym->attr.pointer || sym->ts.type == BT_CHARACTER)))
+	  return false;
+      }
+
+  return true;
+}
+
+
+/* Return how the DO CONCURRENT construct CODE is lowered to OpenMP;
+   GFC_DC_OMP_NONE keeps the serial lowering.  */
+
+enum gfc_dc_to_omp
+gfc_dc_omp_lowering (gfc_code *code)
+{
+  gcc_assert (code->op == EXEC_DO_CONCURRENT);
+
+  if (flag_do_concurrent_to_openmp == GFC_DC_OMP_NONE
+      || gfc_omp_construct_depth > 0
+      || code->ext.concur.forall_iterator == NULL)
+    return GFC_DC_OMP_NONE;
+
+  if (!dc_locality_ok (code))
+    {
+      gfc_warning (OPT_Wdo_concurrent_to_openmp, "DO CONCURRENT at %L stays "
+		   "serial because a variable of its SHARED or REDUCE "
+		   "locality spec cannot appear in an OpenMP clause",
+		   &code->loc);
+      return GFC_DC_OMP_NONE;
+    }
+
+  /* The OpenMP loop would not honor these directives.  */
+  for (gfc_forall_iterator *fa = code->ext.concur.forall_iterator;
+       fa; fa = fa->next)
+    if (fa->annot.unroll || fa->annot.novector)
+      {
+	gfc_warning (OPT_Wdo_concurrent_to_openmp, "DO CONCURRENT at %L "
+		     "with !GCC$ UNROLL or NOVECTOR stays serial", &code->loc);
+	return GFC_DC_OMP_NONE;
+      }
+
+  if (gfc_expr *e = dc_threadprivate_ref (code))
+    {
+      gfc_warning (OPT_Wdo_concurrent_to_openmp, "Reference to threadprivate "
+		   "variable %qs at %L keeps DO CONCURRENT serial",
+		   e->symtree->n.sym->name, &e->where);
+      return GFC_DC_OMP_NONE;
+    }
+
+  dc_scan scan;
+  if (!dc_scan_body (code, &scan))
+    {
+      dc_warn (&scan.host_why, false);
+      return GFC_DC_OMP_NONE;
+    }
+
+  if (gfc_code *branch = dc_branch_into (code))
+    {
+      gfc_warning (OPT_Wdo_concurrent_to_openmp, "DO CONCURRENT at %L "
+		   "stays serial because the statement at %L branches into "
+		   "it", &code->loc, &branch->loc);
+      return GFC_DC_OMP_NONE;
+    }
+
+  if (flag_do_concurrent_to_openmp == GFC_DC_OMP_DEVICE)
+    {
+      if (dc_device_ok (&scan))
+	return GFC_DC_OMP_DEVICE;
+      dc_warn (&scan.device_why, true);
+    }
+
+  return GFC_DC_OMP_HOST;
+}
+
+
+/* Convert a locality-spec list of variables into an OpenMP namelist.  */
+
+static gfc_omp_namelist *
+dc_namelist_from_locality (gfc_expr_list *list)
+{
+  gfc_omp_namelist *head = NULL, **tail = &head;
+
+  for (; list; list = list->next)
+    {
+      gfc_omp_namelist *n = gfc_get_omp_namelist ();
+
+      n->sym = list->expr->symtree->n.sym;
+      n->where = list->expr->where;
+      *tail = n;
+      tail = &n->next;
+    }
+
+  return head;
+}
+
+
+/* Map the reduce-operation OP of a REDUCE locality spec to OpenMP.  */
+
+static gfc_omp_reduction_op
+dc_reduction_op (gfc_expr *op)
+{
+  if (op->expr_type == EXPR_OP)
+    switch (op->value.op.op)
+      {
+      case INTRINSIC_PLUS: return OMP_REDUCTION_PLUS;
+      case INTRINSIC_TIMES: return OMP_REDUCTION_TIMES;
+      case INTRINSIC_AND: return OMP_REDUCTION_AND;
+      case INTRINSIC_OR: return OMP_REDUCTION_OR;
+      case INTRINSIC_EQV: return OMP_REDUCTION_EQV;
+      case INTRINSIC_NEQV: return OMP_REDUCTION_NEQV;
+      default: gcc_unreachable ();
+      }
+
+  switch (op->value.function.isym->id)
+    {
+    case GFC_ISYM_MIN: return OMP_REDUCTION_MIN;
+    case GFC_ISYM_MAX: return OMP_REDUCTION_MAX;
+    case GFC_ISYM_IAND: return OMP_REDUCTION_IAND;
+    case GFC_ISYM_IOR: return OMP_REDUCTION_IOR;
+    case GFC_ISYM_IEOR: return OMP_REDUCTION_IEOR;
+    default: gcc_unreachable ();
+    }
+}
+
+
+/* Convert the REDUCE locality specs LIST into an OpenMP reduction
+   namelist.  Each reduce-operation in LIST precedes its variables.  */
+
+static gfc_omp_namelist *
+dc_namelist_from_reduce (gfc_expr_list *list)
+{
+  gfc_omp_namelist *head = NULL, **tail = &head;
+  gfc_omp_reduction_op op = OMP_REDUCTION_NONE;
+
+  for (; list; list = list->next)
+    {
+      if (list->expr->expr_type != EXPR_VARIABLE)
+	{
+	  op = dc_reduction_op (list->expr);
+	  continue;
+	}
+
+      gfc_omp_namelist *n = gfc_get_omp_namelist ();
+
+      n->sym = list->expr->symtree->n.sym;
+      n->where = list->expr->where;
+      n->u.reduction_op = op;
+      *tail = n;
+      tail = &n->next;
+    }
+
+  return head;
+}
+
+
+/* True if a target construct that references SYM maps it implicitly
+   rather than making it firstprivate.  */
+
+static bool
+dc_mapped_implicitly (gfc_symbol *sym)
+{
+  tree decl = gfc_trans_omp_variable (sym, false);
+  return (gfc_omp_allocatable_p (decl) || gfc_omp_scalar_target_p (decl)
+	  || !gfc_omp_scalar_p (decl, false));
+}
+
+
+/* Build the gfc_omp_clauses of the OpenMP loop for CODE, whose body SCAN
+   describes.  F2018 C1123 forbids a concurrent-limit or concurrent-step
+   from referencing an index-name of the same construct, so the nest is
+   rectangular.  LOCAL and LOCAL_INIT need no clause:
+   gfc_trans_do_concurrent_iteration declares those variables inside the
+   loop body.
+
+   A variable of unspecified locality that the body defines as a whole
+   needs a copy per iteration, but keeps the value from the one iteration
+   that defines it, or its value if none does (F2018 11.1.7.5):
+   conditional lastprivate.  Without the modifier, its value would be
+   unspecified after a construct without iterations.  DISTRIBUTE does
+   not allow the modifier, so on a device every iteration must define the
+   variable (see dc_device_ok), and gfc_trans_omp_do_concurrent skips a
+   construct without iterations.
+
+   If DEVICE, the variables that the body defines in place are mapped
+   tofrom: OpenMP makes scalars firstprivate on a target construct by
+   default, and a SHARED one too.  What the body does not define, and the
+   outer variable of a LOCAL_INIT spec, is mapped to: it needs no copying
+   back, and its storage may be read-only, as that of a constant actual
+   argument is.  */
+
+static gfc_omp_clauses *
+dc_build_clauses (gfc_code *code, dc_scan *scan, int collapse, bool device)
+{
+  gfc_omp_clauses *clauses = gfc_get_omp_clauses ();
+
+  clauses->collapse = collapse;
+  clauses->default_sharing = OMP_DEFAULT_SHARED;
+  clauses->loc = code->loc;
+  clauses->lists[OMP_LIST_SHARED]
+    = dc_namelist_from_locality (code->ext.concur.locality[LOCALITY_SHARED]);
+  clauses->lists[OMP_LIST_REDUCTION]
+    = dc_namelist_from_reduce (code->ext.concur.locality[LOCALITY_REDUCE]);
+
+  gfc_omp_namelist **lp = &clauses->lists[OMP_LIST_LASTPRIVATE];
+  for (gfc_symbol *sym : scan->order)
+    {
+      dc_use *use = scan->uses.get (sym);
+      if (!use->defined)
+	continue;
+
+      *lp = gfc_get_omp_namelist ();
+      (*lp)->sym = sym;
+      (*lp)->where = code->loc;
+      (*lp)->u.lastprivate_conditional = !device;
+      lp = &(*lp)->next;
+    }
+
+  if (device)
+    {
+      gfc_omp_namelist **mp = &clauses->lists[OMP_LIST_MAP];
+      auto add_map = [&] (gfc_symbol *sym, locus *where, bool defined)
+	{
+	  *mp = gfc_get_omp_namelist ();
+	  (*mp)->sym = sym;
+	  (*mp)->where = *where;
+	  (*mp)->u.map.op = defined ? OMP_MAP_TOFROM : OMP_MAP_TO;
+	  mp = &(*mp)->next;
+	};
+      for (gfc_expr_list *el = code->ext.concur.locality[LOCALITY_SHARED];
+	   el; el = el->next)
+	add_map (el->expr->symtree->n.sym, &el->expr->where,
+		 scan->defined.contains (el->expr->symtree->n.sym));
+      for (gfc_expr_list *el = code->ext.concur.locality[LOCALITY_LOCAL_INIT];
+	   el; el = el->next)
+	if (dc_mapped_implicitly (el->expr->symtree->n.sym))
+	  add_map (el->expr->symtree->n.sym, &el->expr->where, false);
+      for (gfc_symbol *sym : scan->part_defs)
+	if (!dc_locality_known (scan, sym))
+	  add_map (sym, &code->loc, true);
+      for (gfc_symbol *sym : scan->order)
+	if (!scan->defined.contains (sym) && dc_mapped_implicitly (sym))
+	  add_map (sym, &code->loc, false);
+    }
+
+  return clauses;
+}
+
+
+/* Point every CYCLE in the statement list C that targets construct FROM
+   at construct TO instead.  */
+
+static void
+dc_retarget_cycle (gfc_code *c, gfc_code *from, gfc_code *to)
+{
+  for (; c; c = c->next)
+    {
+      if (c->op == EXEC_CYCLE && c->ext.which_construct == from)
+	c->ext.which_construct = to;
+
+      if (c->op == EXEC_BLOCK && c->ext.block.ns)
+	dc_retarget_cycle (c->ext.block.ns->code, from, to);
+
+      for (gfc_code *b = c->block; b; b = b->block)
+	dc_retarget_cycle (b->next, from, to);
+    }
+}
+
+
+/* Evaluate the concurrent-limits and concurrent-steps of the DO
+   CONCURRENT construct CODE into BLOCK, before the construct
+   (F2018 11.1.7.4.2), and push their values to VALS, three per
+   concurrent-control.  */
+
+static void
+dc_eval_limits (gfc_code *code, vec<tree> *vals, stmtblock_t *block)
+{
+  for (gfc_forall_iterator *fa = code->ext.concur.forall_iterator;
+       fa; fa = fa->next)
+    {
+      tree type = gfc_typenode_for_spec (&fa->var->symtree->n.sym->ts);
+      gfc_expr *e[3] = { fa->start, fa->end, fa->stride };
+
+      for (int i = 0; i < 3; i++)
+	{
+	  gfc_se se;
+	  gfc_init_se (&se, NULL);
+	  gfc_conv_expr_val (&se, e[i]);
+	  gfc_add_block_to_block (block, &se.pre);
+	  vals->safe_push (gfc_evaluate_now (fold_convert (type, se.expr),
+					     block));
+	  gfc_add_block_to_block (block, &se.post);
+	}
+    }
+}
+
+
+/* An expression for VAL, the value of the concurrent-limit or
+   concurrent-step E, that a temporary symbol holds, or E if VAL is a
+   constant.  A new expression is pushed to MADE.  */
+
+static gfc_expr *
+dc_limit_expr (gfc_expr *e, tree val, vec<gfc_expr *> *made)
+{
+  if (CONSTANT_CLASS_P (val))
+    return e;
+
+  gfc_symbol *sym = gfc_new_symbol ("dc_limit", NULL);
+  sym->ts = e->ts;
+  sym->attr.flavor = FL_VARIABLE;
+  sym->attr.referenced = 1;
+  sym->attr.temporary = 1;
+  sym->backend_decl = val;
+
+  gfc_symtree *root = NULL;
+  gfc_symtree *st = gfc_new_symtree (&root, sym->name);
+  st->n.sym = sym;
+  gfc_expr *v = gfc_get_variable_expr (st);
+  v->where = e->where;
+  made->safe_push (v);
+  return v;
+}
+
+
+/* Return a condition that the DO CONCURRENT construct whose limits and
+   steps dc_eval_limits evaluated to VALS has iterations.  */
+
+static tree
+dc_has_iterations (vec<tree> &vals)
+{
+  tree cond = boolean_true_node;
+
+  for (unsigned k = 0; k < vals.length (); k += 3)
+    {
+      tree *val = &vals[k];
+      tree type = TREE_TYPE (val[0]);
+      tree up = fold_build2_loc (input_location, LE_EXPR, logical_type_node,
+				 val[0], val[1]);
+      tree down = fold_build2_loc (input_location, GE_EXPR,
+				   logical_type_node, val[0], val[1]);
+      tree pos = fold_build2_loc (input_location, GT_EXPR, logical_type_node,
+				  val[2], build_zero_cst (type));
+      tree c = fold_build3_loc (input_location, COND_EXPR, logical_type_node,
+				pos, up, down);
+      cond = fold_build2_loc (input_location, TRUTH_ANDIF_EXPR,
+			      logical_type_node, cond, c);
+    }
+
+  return cond;
+}
+
+
+/* Fewest iterations for which an offloaded construct runs on the device
+   when its data is not there.  */
+
+static const unsigned dc_device_min_iterations = 32;
+
+
+/* A condition that is true if the DO CONCURRENT construct whose limits
+   and steps dc_eval_limits evaluated to VALS has at least LIMIT
+   iterations.  Partial counts are evaluated into BLOCK.  */
+
+static tree
+dc_min_iterations (vec<tree> &vals, unsigned limit, stmtblock_t *block)
+{
+  tree itype = gfc_array_index_type;
+  tree lim = build_int_cst (itype, limit);
+  tree total = build_int_cst (itype, 1);
+
+  for (unsigned k = 0; k < vals.length (); k += 3)
+    {
+      tree *val = &vals[k];
+      tree type = TREE_TYPE (val[0]);
+      tree utype = unsigned_type_for (type);
+
+      /* The number of steps, computed without overflow.  */
+      tree pos = fold_build2 (GT_EXPR, logical_type_node, val[2],
+			      build_zero_cst (type));
+      tree start = fold_convert (utype, val[0]);
+      tree end = fold_convert (utype, val[1]);
+      tree step = fold_convert (utype, val[2]);
+      tree nonempty
+	= fold_build3 (COND_EXPR, logical_type_node, pos,
+		       fold_build2 (LE_EXPR, logical_type_node, val[0], val[1]),
+		       fold_build2 (GE_EXPR, logical_type_node, val[0],
+				    val[1]));
+      tree span = fold_build3 (COND_EXPR, utype, pos,
+			       fold_build2 (MINUS_EXPR, utype, end, start),
+			       fold_build2 (MINUS_EXPR, utype, start, end));
+      step = fold_build3 (COND_EXPR, utype, pos, step,
+			  fold_build1 (NEGATE_EXPR, utype, step));
+      tree steps = fold_build2 (TRUNC_DIV_EXPR, utype, span, step);
+      steps = fold_build2 (MIN_EXPR, utype, steps,
+			   build_int_cst (utype, limit - 1));
+      tree count = fold_build2 (PLUS_EXPR, itype,
+				fold_convert (itype, steps),
+				build_int_cst (itype, 1));
+      count = fold_build3 (COND_EXPR, itype, nonempty, count,
+			   build_zero_cst (itype));
+      total = fold_build2 (MIN_EXPR, itype,
+			   fold_build2 (MULT_EXPR, itype, total, count), lim);
+      total = gfc_evaluate_now (total, block);
+    }
+
+  return fold_build2 (GE_EXPR, logical_type_node, total, lim);
+}
+
+
+/* The variables of a DO CONCURRENT construct that a target construct for
+   it would map, in the order of their first appearance.  */
+
+struct dc_mapped_vars
+{
+  dc_scan *scan;
+  hash_set<gfc_symbol *> seen;
+  /* The symtrees of the first references, which name a renamed
+     use-associated variable by its local name.  */
+  auto_vec<gfc_symtree *> vars;
+  /* A variable whose presence is not checked is referenced.  */
+  bool unchecked;
+};
+
+static void
+dc_add_mapped_var (dc_mapped_vars *m, gfc_symtree *st)
+{
+  if (!m->seen.add (st->n.sym))
+    m->vars.safe_push (st);
+}
+
+static int
+dc_mapped_var_r (gfc_expr **ep, int *, void *data)
+{
+  dc_mapped_vars *m = (dc_mapped_vars *) data;
+  if ((*ep)->expr_type == EXPR_VARIABLE)
+    {
+      gfc_symbol *sym = (*ep)->symtree->n.sym;
+      if (sym->attr.flavor == FL_VARIABLE && !dc_locality_known (m->scan, sym))
+	{
+	  /* A firstprivate scalar is not mapped.  */
+	  if (m->scan->defined.contains (sym)
+	      || sym->attr.omp_declare_target
+	      || dc_mapped_implicitly (sym))
+	    dc_add_mapped_var (m, (*ep)->symtree);
+	}
+      else if (sym->attr.flavor == FL_PROCEDURE)
+	/* The result of the function, referenced by its name.  */
+	m->unchecked = true;
+    }
+  return 0;
+}
+
+/* A condition that is true if a variable that the DO CONCURRENT construct
+   CODE, scanned into SCAN, would map is present on the default device;
+   the addresses are evaluated into BLOCK.  A construct that calls a
+   procedure may reach declare target variables through it, so for it
+   the condition is true.  */
+
+static tree
+dc_any_present (gfc_code *code, dc_scan *scan, stmtblock_t *block)
+{
+  if (scan->calls)
+    return logical_true_node;
+
+  dc_mapped_vars m;
+  m.scan = scan;
+  m.unchecked = false;
+  static const int mapped[] = { LOCALITY_SHARED, LOCALITY_REDUCE,
+				LOCALITY_LOCAL_INIT };
+  for (int i : mapped)
+    for (gfc_expr_list *el = code->ext.concur.locality[i]; el; el = el->next)
+      if (el->expr->expr_type == EXPR_VARIABLE)
+	dc_add_mapped_var (&m, el->expr->symtree);
+  if (code->expr1)
+    gfc_expr_walker (&code->expr1, dc_mapped_var_r, &m);
+  gfc_code_walker (&code->block->next, gfc_dummy_code_callback,
+		   dc_mapped_var_r, &m);
+  if (m.unchecked)
+    return logical_true_node;
+
+  tree cond = NULL_TREE;
+  for (gfc_symtree *st : m.vars)
+    {
+      gfc_symbol *sym = st->n.sym;
+      gfc_expr *e = gfc_get_variable_expr (st);
+      /* For the locus of a bounds check.  */
+      e->where = code->loc;
+      gfc_se se;
+      gfc_init_se (&se, NULL);
+      tree addr;
+      if (e->rank)
+	{
+	  gfc_conv_expr_descriptor (&se, e);
+	  addr = gfc_conv_descriptor_data_get (se.expr);
+	}
+      else
+	{
+	  gfc_conv_expr_reference (&se, e);
+	  addr = se.expr;
+	}
+      gfc_free_expr (e);
+
+      tree tmp = gfc_create_var (const_ptr_type_node, "dc_addr");
+      stmtblock_t inner;
+      gfc_init_block (&inner);
+      gfc_add_block_to_block (&inner, &se.pre);
+      gfc_add_modify (&inner, tmp, fold_convert (const_ptr_type_node, addr));
+      gfc_add_block_to_block (&inner, &se.post);
+      tree set = gfc_finish_block (&inner);
+      if (sym->attr.dummy && sym->attr.optional)
+	set = build3_v (COND_EXPR, gfc_conv_expr_present (sym), set,
+			build2_v (MODIFY_EXPR, tmp,
+				  build_zero_cst (const_ptr_type_node)));
+      gfc_add_expr_to_block (block, set);
+
+      /* omp_default_device (OpenMP 6.0, 3.8.1).  */
+      tree c = build_call_expr_loc (input_location,
+				    gfor_fndecl_omp_target_is_present, 2,
+				    tmp, build_int_cst (integer_type_node, -5));
+      c = fold_build2 (NE_EXPR, logical_type_node, c, integer_zero_node);
+      cond = (cond ? fold_build2 (TRUTH_ORIF_EXPR, logical_type_node, cond, c)
+	      : c);
+    }
+
+  if (!cond)
+    return logical_false_node;
+
+  /* On the initial device, omp_target_is_present is always true.  */
+  tree dev = build_call_expr_loc (input_location,
+				  builtin_decl_explicit
+				    (BUILT_IN_OMP_GET_DEFAULT_DEVICE), 0);
+  tree host = build_call_expr_loc (input_location,
+				   builtin_decl_explicit
+				     (BUILT_IN_OMP_GET_INITIAL_DEVICE), 0);
+  return fold_build2 (TRUTH_ANDIF_EXPR, logical_type_node,
+		      fold_build2 (NE_EXPR, logical_type_node, dev, host),
+		      cond);
+}
+
+
+static tree
+dc_add_if_r (tree *tp, int *walk_subtrees, void *data)
+{
+  tree t = *tp;
+  if (TREE_CODE (t) == OMP_TARGET || TREE_CODE (t) == OMP_PARALLEL)
+    {
+      tree c = build_omp_clause (EXPR_LOCATION (t), OMP_CLAUSE_IF);
+      OMP_CLAUSE_IF_MODIFIER (c) = ERROR_MARK;
+      OMP_CLAUSE_IF_EXPR (c) = (tree) data;
+      tree *cp = (TREE_CODE (t) == OMP_TARGET ? &OMP_TARGET_CLAUSES (t)
+		  : &OMP_PARALLEL_CLAUSES (t));
+      while (*cp)
+	cp = &OMP_CLAUSE_CHAIN (*cp);
+      *cp = c;
+    }
+  else if (TYPE_P (t) || DECL_P (t) || CONSTANT_CLASS_P (t))
+    *walk_subtrees = 0;
+  return NULL_TREE;
+}
+
+/* Add an if clause with condition COND, evaluated into BLOCK, to the
+   target and parallel constructs in STMT, so that, where it is false, the
+   loop runs in the encountering thread.  */
+
+static void
+dc_add_if (tree stmt, tree cond, stmtblock_t *block)
+{
+  if (integer_nonzerop (cond))
+    return;
+  cond = gfc_evaluate_now (cond, block);
+  walk_tree_without_duplicates (&stmt, dc_add_if_r, cond);
+}
+
+
+/* Translate the DO CONCURRENT construct CODE into an OpenMP loop on the
+   host, or on a device if DEVICE.  */
+
+static tree
+dc_trans_omp (gfc_code *code, bool device)
+{
+  gfc_forall_iterator *fa;
+  gfc_code *par, *iter, *inner = NULL, *first = NULL;
+  int collapse = 0, n = 0;
+  stmtblock_t block;
+  tree stmt;
+  dc_scan scan;
+
+  dc_scan_body (code, &scan);
+  for (fa = code->ext.concur.forall_iterator; fa; fa = fa->next)
+    collapse++;
+
+  gfc_start_block (&block);
+
+  auto_vec<tree> limits;
+  auto_vec<gfc_expr *> limit_exprs;
+  dc_eval_limits (code, &limits, &block);
+
+  /* An index-name has the scope of the construct (F2018 19.4), so give
+     each one a fresh decl, as the serial lowering does.  */
+  gfc_saved_var *saved = XALLOCAVEC (gfc_saved_var, collapse);
+  for (fa = code->ext.concur.forall_iterator; fa; fa = fa->next, n++)
+    {
+      gfc_symbol *sym = fa->var->symtree->n.sym;
+      tree var = gfc_create_var (gfc_typenode_for_spec (&sym->ts), sym->name);
+      gfc_shadow_sym (sym, var, &saved[n]);
+    }
+
+  /* Build the chain of EXEC_DO nodes, one per concurrent-control, that
+     the collapse walk expects.  As in the serial lowering, the last
+     control is the outermost loop; index_interchange orders the controls
+     for that.  The iterators alias expressions owned by CODE, except
+     those in LIMIT_EXPRS; only those and the synthesized nodes are freed
+     below.  */
+  auto_vec<gfc_forall_iterator *> controls;
+  for (fa = code->ext.concur.forall_iterator; fa; fa = fa->next)
+    controls.safe_push (fa);
+  for (int k = collapse - 1; k >= 0; k--)
+    {
+      gfc_forall_iterator *ctl = controls[k];
+      gfc_code *d = gfc_get_code (EXEC_DO);
+      gfc_iterator *it = gfc_get_iterator ();
+
+      it->var = ctl->var;
+      it->start = dc_limit_expr (ctl->start, limits[3 * k], &limit_exprs);
+      it->end = dc_limit_expr (ctl->end, limits[3 * k + 1], &limit_exprs);
+      it->step = dc_limit_expr (ctl->stride, limits[3 * k + 2],
+				&limit_exprs);
+      it->annot = ctl->annot;
+
+      d->loc = code->loc;
+      d->ext.iterator = it;
+      d->block = gfc_get_code (EXEC_DO);
+      d->block->loc = code->loc;
+
+      if (inner)
+	inner->block->next = d;
+      else
+	first = d;
+      inner = d;
+    }
+
+  /* The innermost loop runs one iteration of CODE: a DO CONCURRENT
+     without concurrent-controls that shares CODE's mask, body and
+     locality specs, and that a CYCLE of CODE targets meanwhile.  */
+  iter = gfc_get_code (EXEC_DO_CONCURRENT);
+  iter->loc = code->loc;
+  iter->expr1 = code->expr1;
+  iter->block = code->block;
+  memcpy (iter->ext.concur.locality, code->ext.concur.locality,
+	  sizeof (iter->ext.concur.locality));
+  inner->block->next = iter;
+  dc_retarget_cycle (code->block->next, code, iter);
+
+  /* 'parallel do simd': the SIMD part keeps the vectorization that the
+     serial lowering gets from its implicit IVDEP annotation.  On a
+     device, the same under 'target teams distribute'.  */
+  gfc_exec_op op = (device ? EXEC_OMP_TARGET_TEAMS_DISTRIBUTE_PARALLEL_DO_SIMD
+		    : EXEC_OMP_PARALLEL_DO_SIMD);
+
+  par = gfc_get_code (op);
+  par->loc = code->loc;
+  par->ext.omp_clauses = dc_build_clauses (code, &scan, collapse, device);
+  par->block = gfc_get_code (op);
+  par->block->loc = code->loc;
+  par->block->next = first;
+
+  gfc_omp_construct_depth++;
+  if (device)
+    {
+      stmt = gfc_trans_omp_target (par);
+      omp_requires_mask
+	= (enum omp_requires) (omp_requires_mask
+			       | int (OMP_REQUIRES_TARGET_USED));
+
+      /* Run a construct with few iterations on the host, where it is
+	 faster, unless its data is on the device.  */
+      tree enough = dc_min_iterations (limits, dc_device_min_iterations,
+				       &block);
+      if (!integer_nonzerop (enough))
+	dc_add_if (stmt,
+		   fold_build2 (TRUTH_ORIF_EXPR, logical_type_node, enough,
+				dc_any_present (code, &scan, &block)),
+		   &block);
+
+      /* See dc_build_clauses.  */
+      if (par->ext.omp_clauses->lists[OMP_LIST_LASTPRIVATE])
+	stmt = build3_v (COND_EXPR, dc_has_iterations (limits), stmt,
+			 build_empty_stmt (input_location));
+    }
+  else
+    {
+      stmt = gfc_trans_omp_parallel_do_simd (par, NULL, NULL);
+      /* A single iteration gains nothing from a team of threads.  */
+      dc_add_if (stmt, dc_min_iterations (limits, 2, &block), &block);
+    }
+  gfc_omp_construct_depth--;
+  gfc_add_expr_to_block (&block, stmt);
+
+  dc_retarget_cycle (code->block->next, iter, code);
+  n = 0;
+  for (fa = code->ext.concur.forall_iterator; fa; fa = fa->next, n++)
+    gfc_restore_sym (fa->var->symtree->n.sym, &saved[n]);
+
+  gfc_free_omp_clauses (par->ext.omp_clauses);
+  free (par->block);
+  free (par);
+  for (gfc_code *d = first, *nextd; d; d = nextd)
+    {
+      nextd = d == inner ? NULL : d->block->next;
+      free (d->ext.iterator);
+      free (d->block);
+      free (d);
+    }
+  free (iter);
+  for (gfc_expr *e : limit_exprs)
+    {
+      gfc_symtree *st = e->symtree;
+      gfc_free_expr (e);
+      free (st->n.sym);
+      free (st);
+    }
+
+  return gfc_finish_block (&block);
+}
+
+
+static void
+dc_reset_symtree (gfc_symtree *st, gfc_namespace *ns)
+{
+  if (!st)
+    return;
+  dc_reset_symtree (st->left, ns);
+  dc_reset_symtree (st->right, ns);
+
+  gfc_symbol *sym = st->n.sym;
+  if (!sym || sym->ns != ns)
+    return;
+  if (sym->backend_decl && !TREE_STATIC (sym->backend_decl))
+    sym->backend_decl = NULL_TREE;
+  /* gfc_defer_symbol_init queues a symbol only once.  */
+  sym->tlink = NULL;
+}
+
+static int
+dc_reset_code_decls (gfc_code **c, int *, void *)
+{
+  if ((*c)->here)
+    (*c)->here->backend_decl = NULL_TREE;
+
+  if ((*c)->op == EXEC_BLOCK)
+    {
+      gfc_namespace *ns = (*c)->ext.block.ns;
+      dc_reset_symtree (ns->sym_root, ns);
+      /* The decl of a static entity, which keeps its decl, may use a
+	 constant length.  */
+      for (gfc_charlen *cl = ns->cl_list; cl; cl = cl->next)
+	if (cl->backend_decl && TREE_CODE (cl->backend_decl) != INTEGER_CST)
+	  cl->backend_decl = NULL_TREE;
+      ns->proc_name->tlink = NULL;
+    }
+  return 0;
+}
+
+/* An entity of a BLOCK or ASSOCIATE construct and its attributes, which
+   translating the construct may change.  */
+
+struct dc_saved_attr
+{
+  gfc_symbol *sym;
+  symbol_attribute attr;
+};
+
+static void
+dc_save_symtree (gfc_symtree *st, gfc_namespace *ns,
+		 vec<dc_saved_attr> *saved)
+{
+  if (!st)
+    return;
+  dc_save_symtree (st->left, ns, saved);
+  dc_save_symtree (st->right, ns, saved);
+
+  if (st->n.sym && st->n.sym->ns == ns)
+    saved->safe_push ({ st->n.sym, st->n.sym->attr });
+}
+
+static int
+dc_save_code_attrs (gfc_code **c, int *, void *data)
+{
+  if ((*c)->op == EXEC_BLOCK)
+    dc_save_symtree ((*c)->ext.block.ns->sym_root, (*c)->ext.block.ns,
+		     (vec<dc_saved_attr> *) data);
+  return 0;
+}
+
+/* The length of a CHARACTER expression and its decl, which translating
+   the expression may set.  */
+
+struct dc_saved_cl
+{
+  gfc_charlen *cl;
+  tree decl;
+};
+
+static int
+dc_save_expr_cl (gfc_expr **ep, int *, void *data)
+{
+  gfc_expr *e = *ep;
+  if (e->ts.type == BT_CHARACTER && e->ts.u.cl)
+    ((vec<dc_saved_cl> *) data)->safe_push ({ e->ts.u.cl,
+					      e->ts.u.cl->backend_decl });
+  return 0;
+}
+
+/* Clear the decls that translating the body of CODE gave its labels and
+   the automatic entities of its BLOCK and ASSOCIATE constructs, so that
+   it can be translated again.  */
+
+static void
+dc_reset_body_decls (gfc_code *code)
+{
+  gfc_code_walker (&code->block->next, dc_reset_code_decls, dc_ignore_expr,
+		   NULL);
+}
+
+
+/* Translate the DO CONCURRENT construct CODE into an OpenMP loop on the
+   host, or on a device if KIND is GFC_DC_OMP_DEVICE.  */
+
+tree
+gfc_trans_omp_do_concurrent (gfc_code *code, enum gfc_dc_to_omp kind)
+{
+  if (kind != GFC_DC_OMP_DEVICE || !dc_maybe_device_proc ())
+    return dc_trans_omp (code, kind == GFC_DC_OMP_DEVICE);
+
+  /* A target construct must not be encountered in a target region
+     (OpenMP 5.2, 13.8), so where the procedure runs on the device, run
+     the loop there as on the host.  The condition, device={kind(host)},
+     resolves to a constant in each compiler, which removes the other
+     branch also without optimization.  */
+  auto_vec<dc_saved_attr> saved;
+  auto_vec<dc_saved_cl> saved_cls;
+  gfc_code_walker (&code->block->next, dc_save_code_attrs, dc_ignore_expr,
+		   &saved);
+  gfc_code_walker (&code->block->next, gfc_dummy_code_callback,
+		   dc_save_expr_cl, &saved_cls);
+  if (code->expr1)
+    gfc_expr_walker (&code->expr1, dc_save_expr_cl, &saved_cls);
+  tree device = dc_trans_omp (code, true);
+  /* trans_associate_var clears the ALLOCATABLE attribute of an associate
+     name that it allocates.  */
+  for (dc_saved_attr &s : saved)
+    s.sym->attr = s.attr;
+  /* The decl of a static entity, which keeps its decl, may use a constant
+     length.  */
+  for (dc_saved_cl &s : saved_cls)
+    if (!s.cl->backend_decl || TREE_CODE (s.cl->backend_decl) != INTEGER_CST)
+      s.cl->backend_decl = s.decl;
+  dc_reset_body_decls (code);
+  /* The second translation would repeat the warnings of the first.  */
+  bool inhibit = global_dc->m_inhibit_warnings;
+  global_dc->m_inhibit_warnings = true;
+  tree host = dc_trans_omp (code, false);
+  global_dc->m_inhibit_warnings = inhibit;
+  tree cond = build2 (OMP_TARGET_DEVICE_MATCHES, integer_type_node,
+		      build_int_cst (integer_type_node,
+				     (int) OMP_TRAIT_DEVICE_KIND),
+		      make_trait_property (OMP_TP_NAMELIST_NODE,
+					   get_identifier ("host"),
+					   NULL_TREE));
+  cond = build2_loc (input_location, NE_EXPR, logical_type_node, cond,
+		     integer_zero_node);
+  return build3_v (COND_EXPR, cond, device, host);
 }

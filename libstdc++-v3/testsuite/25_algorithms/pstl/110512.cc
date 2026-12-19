@@ -1,3 +1,4 @@
+// { dg-options "-U_GLIBCXX_USE_TBB_PAR_BACKEND -D_GLIBCXX_USE_TBB_PAR_BACKEND=0 -U_GLIBCXX_USE_OPENMP_PAR_BACKEND -D_GLIBCXX_USE_OPENMP_PAR_BACKEND=0" }
 // { dg-do compile { target c++17 } }
 
 // Bug 110512 - C++20 random access iterators run sequentially with PSTL
@@ -13,9 +14,8 @@ using RAIter = __gnu_test::random_access_iterator_wrapper<float>;
 
 template<typename... Iter>
 constexpr bool all_random_access
-  = __pstl::__internal::__are_random_access_iterators<Iter...>::value;
+  = std::__onedpl::__internal::__is_random_access_iterator_v<Iter...>;
 
-using __pstl::__internal::__are_random_access_iterators;
 static_assert( all_random_access<RAIter> );
 static_assert( all_random_access<int*, RAIter, const long*> );
 static_assert( ! all_random_access<RAIter, FwdIter> );

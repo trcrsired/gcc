@@ -2,11 +2,11 @@
  *                                                                          *
  *                         GNAT COMPILER COMPONENTS                         *
  *                                                                          *
- *                         V X _ S T A C K _ I N F O                        *
+ *                        V X _ S T A C K _ I N F O                         *
  *                                                                          *
  *                          C Implementation File                           *
  *                                                                          *
- *              Copyright (C) 2007-2026  Free Software Foundation, Inc.     *
+ *         Copyright (C) 2007-2026  Free Software Foundation, Inc.          *
  *                                                                          *
  * GNAT is free software;  you can  redistribute it  and/or modify it under *
  * terms of the  GNU General Public License as published  by the Free Soft- *

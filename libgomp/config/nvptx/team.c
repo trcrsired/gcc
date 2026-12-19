@@ -75,7 +75,8 @@ gomp_nvptx_main (void (*fn) (void *), void *fn_data)
       gomp_global_icv.dyn_var = true;
 
       __gomp_team_num = 0;
-      nvptx_thrs = alloca (ntids * sizeof (*nvptx_thrs));
+      nvptx_thrs
+	= (struct gomp_thread *) alloca (ntids * sizeof (*nvptx_thrs));
       memset (nvptx_thrs, 0, ntids * sizeof (*nvptx_thrs));
 
       /* Initialize indirect function support for older libgomp.  */
@@ -87,7 +88,7 @@ gomp_nvptx_main (void (*fn) (void *), void *fn_data)
 #if __PTX_ISA_VERSION_MAJOR__ > 4 \
     || (__PTX_ISA_VERSION_MAJOR__ == 4 && __PTX_ISA_VERSION_MINOR__ >= 1)
       /* Find the low-latency heap details ....  */
-      uint32_t *shared_pool;
+      void *shared_pool;
       uint32_t shared_pool_size = 0;
       asm ("cvta.shared.u64\t%0, __nvptx_lowlat_pool;" : "=r"(shared_pool));
       asm ("mov.u32\t%0, %%dynamic_smem_size;\n"
@@ -96,8 +97,10 @@ gomp_nvptx_main (void (*fn) (void *), void *fn_data)
 #endif
 
       /* Initialize the thread pool.  */
-      struct gomp_thread_pool *pool = alloca (sizeof (*pool));
-      pool->threads = alloca (ntids * sizeof (*pool->threads));
+      struct gomp_thread_pool *pool
+	= (struct gomp_thread_pool *) alloca (sizeof (*pool));
+      pool->threads
+	= (struct gomp_thread **) alloca (ntids * sizeof (*pool->threads));
       for (tid = 0; tid < ntids; tid++)
 	pool->threads[tid] = nvptx_thrs + tid;
       pool->threads_size = ntids;

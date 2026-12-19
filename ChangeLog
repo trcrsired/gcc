@@ -1,3 +1,102 @@
+2026-12-18  Xionghu Luo  <luoxhu@gcc.gnu.org>
+
+	* MAINTAINERS.yml: Drop the inactive flag, use the name Xionghu Luo,
+	and certify luoxhu@gcc.gnu.org and yinyuefengyi@gmail.com under the DCO.
+	* MAINTAINERS: Regenerate.
+
+2026-12-11  Jan Beulich  <jbeulich@suse.com>
+
+	* MAINTAINERS.yml: Update email address.
+	* MAINTAINERS: Re-generate.
+
+2026-12-11  Igor Shevlyakov  <igor.shevlyakov@gmail.com>
+
+	* MAINTAINERS.yml: Move my Tachyum address to inactive_email and
+	inactive_DCO.
+
+2026-12-10  Tomasz Kamiński  <tkaminsk@redhat.com>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add Reviewer: c++ runtime libs role,
+	additional e-mail, and forgeid.
+
+2026-12-09  Luke Zhuang  <luke.zhuang@linux.alibaba.com>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add myself.
+
+2026-12-09  Jue Wang  <juewang@linux.alibaba.com>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add myself.
+
+2026-12-09  Sendao Yan  <yansendao@126.com>
+
+	* MAINTAINERS.yml: Add Sendao Yan.
+	* MAINTAINERS: Regenerate.
+
+2026-12-07  Eugene Rozenfeld  <erozen@amazon.com>
+
+	* MAINTAINERS.yml: Update my email address.
+	* MAINTAINERS: Regenerate.
+
+2026-11-25  Zhiheng Xie  <xiezhiheng@huawei.com>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add myself.
+
+2026-11-20  Sun, Qin  <qin.sun@intel.com>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add myself.
+
+2026-11-17  Zhongteng Gui  <dragon-archer@outlook.com>
+
+	* Makefile.in: Regenerate.
+	* Makefile.tpl (POSTSTAGE1_CXX_EXPORT): Add
+	SYSROOT_CFLAGS_FOR_TARGET.
+	(GCC_FOR_TARGET): Likewise.
+
+2026-11-16  Jiahao Xu  <xujiahao@loongson.cn>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add myself.
+
+2026-11-14  Guo Jie  <guojie@loongson.cn>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add myself.
+
+2026-11-12  Jiawei  <jiawei@iscas.ac.cn>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add myself.
+
+2026-11-12  Alexandre Oliva  <oliva@adacore.com>
+
+	* Makefile.tpl (HOST_EXPORTS, POSTSTAGE1_HOST_EXPORTS): Pass
+	ADAC to sub configures.
+	* Makefile.in: Rebuild.
+	* configure: Rebuild.
+
+2026-11-11  Matt Turner  <mattst88@gmail.com>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add myself.
+
+2026-11-09  Alexandre Oliva  <oliva@adacore.com>
+
+	* configure: Rebuild.
+	* Makefile.tpl (ADAC): New.
+	(STAGE1_FLAGS_TO_PASS): Pass it down.
+	(POSTSTAGE1_FLAGS_TO_PASS): Pass CC.
+	* Makefile.in: Rebuild.
+
+2026-11-09  Ezra Sitorus  <ezra.sitorus@arm.com>
+
+	* MAINTAINERS: Regenerate.
+	* MAINTAINERS.yml: Add myself.
+
 2026-10-22  LIU Hao  <lh_mouse@126.com>
 	    Zhongteng Gui  <dragon-archer@outlook.com>
 

@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 2007-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 2007-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -35,7 +35,7 @@
 -- initialization improved 2002/1/26. As required, the following notice is  --
 -- copied from the original program.                                        --
 --                                                                          --
--- Copyright (C) 1997 - 2002, Makoto Matsumoto and Takuji Nishimura,        --
+--    Copyright (C) 1997 - 2002, Makoto Matsumoto and Takuji Nishimura,     --
 -- All rights reserved.                                                     --
 --                                                                          --
 -- Redistribution and use in source and binary forms, with or without       --

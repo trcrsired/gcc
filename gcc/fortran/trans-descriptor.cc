@@ -646,15 +646,24 @@ gfc_build_dtype_constructor (tree size, int type, int rank)
   tree field;
   vec<constructor_elt, va_gc> *v = NULL;
 
-  gcc_assert (size);
-
-  STRIP_NOPS (size);
-  size = fold_convert (size_type_node, size);
   tree dtype_type_node = get_dtype_type_node ();
-  field = gfc_advance_chain (TYPE_FIELDS (dtype_type_node),
-			     GFC_DTYPE_ELEM_LEN);
-  CONSTRUCTOR_APPEND_ELT (v, field,
-			  fold_convert (TREE_TYPE (field), size));
+  /* Create initialization for the element length field using the SIZE provided
+     as input.  In the scalar unlimited polymorphic case, SIZE is null and the
+     initialization is omitted.  Otherwise, the value provided as SIZE and used
+     here is that of the declared type.  In the polymorphic case (either
+     unlimited or not), the field is expected to be explicitly set at a later
+     time with the actual runtime value, which may be different from the
+     initial value set here.  */
+  if (size)
+    {
+      STRIP_NOPS (size);
+      size = fold_convert (size_type_node, size);
+      field = gfc_advance_chain (TYPE_FIELDS (dtype_type_node),
+				 GFC_DTYPE_ELEM_LEN);
+      CONSTRUCTOR_APPEND_ELT (v, field,
+			      fold_convert (TREE_TYPE (field), size));
+    }
+
   field = gfc_advance_chain (TYPE_FIELDS (dtype_type_node),
 			     GFC_DTYPE_VERSION);
   CONSTRUCTOR_APPEND_ELT (v, field,
@@ -845,24 +854,18 @@ gfc_create_null_actual_descriptor (stmtblock_t *block, gfc_typespec *ts,
 }
 
 
-/* Add code to BLOCK initializing the zero-rank array descriptor DESCR, so that
-   it represents the same data as the pointer-typed middle-end expression SCALAR
-   corresponding to the scalar front-end expression SCALAR_EXPR.  If
-   COND_PRESENCE is set, make the value assigned to the data field either SCALAR
-   or nullptr depending on COND_PRESENCE; otherwise SCALAR unconditionally.
-   This is used to implement the argument association between the actual
-   argument SCALAR_EXPR and an assumed-rank dummy argument.  */
+/* Add code to BLOCK initializing the zero-rank array descriptor DESCR.  Guess
+   the dtype field initialization values using TYPE.  If COND_PRESENCE is set,
+   make the value assigned to the data field either SCALAR or nullptr depending
+   on COND_PRESENCE; otherwise SCALAR unconditionally.  */
 
-void
-gfc_set_descriptor_from_scalar (stmtblock_t *block, tree descr,
-				tree scalar, gfc_expr *scalar_expr,
-				tree cond_presence)
+static void
+set_descriptor_from_scalar (stmtblock_t *block, tree descr, tree type,
+			    tree scalar, tree cond_presence)
 {
-  tree type = gfc_get_scalar_to_descriptor_type (TREE_TYPE (scalar),
-						 gfc_expr_attr (scalar_expr));
   gfc_conv_descriptor_dtype_set (block, descr,
-				 gfc_get_dtype (type));
-  gfc_copy_coarray_desc_part (block, descr, scalar);
+				 gfc_get_dtype_rank_type (0, type));
+
   if (cond_presence)
     scalar = build3_loc (input_location, COND_EXPR,
 			 TREE_TYPE (scalar),
@@ -870,6 +873,26 @@ gfc_set_descriptor_from_scalar (stmtblock_t *block, tree descr,
 			 fold_convert (TREE_TYPE (scalar),
 				       null_pointer_node));
   gfc_conv_descriptor_data_set (block, descr, scalar);
+}
+
+
+/* Add code to BLOCK initializing the zero-rank array descriptor DESCR, so that
+   it represents the same data as the pointer-typed middle-end expression
+   SCALAR.  If COND_PRESENCE is set, make the value assigned to the data field
+   either SCALAR or nullptr depending on COND_PRESENCE; otherwise SCALAR
+   unconditionally.  This is used to implement the argument association between
+   the actual argument SCALAR and an assumed-rank dummy argument.  */
+
+void
+gfc_set_descriptor_from_scalar (stmtblock_t *block, tree descr,
+				tree scalar, tree cond_presence)
+{
+  tree scalar_type = TREE_TYPE (scalar);
+  tree etype = POINTER_TYPE_P (scalar_type)
+	       ? TREE_TYPE (scalar_type)
+	       : scalar_type;
+  set_descriptor_from_scalar (block, descr, etype, scalar, cond_presence);
+  gfc_copy_coarray_desc_part (block, descr, scalar);
 }
 
 
@@ -884,37 +907,137 @@ gfc_set_descriptor_from_scalar (stmtblock_t *block, tree descr, tree scalar)
   tree etype = TREE_TYPE (scalar);
   if (!POINTER_TYPE_P (TREE_TYPE (scalar)))
     scalar = gfc_build_addr_expr (NULL_TREE, scalar);
-  else if (TREE_TYPE (etype) && TREE_CODE (TREE_TYPE (etype)) == ARRAY_TYPE)
-    etype = TREE_TYPE (etype);
-
-  gfc_conv_descriptor_dtype_set (block, descr,
-				 gfc_get_dtype_rank_type (0, etype));
-  gfc_conv_descriptor_data_set (block, descr, scalar);
+  set_descriptor_from_scalar (block, descr, etype, scalar, NULL_TREE);
   gfc_conv_descriptor_span_set (block, descr,
 				gfc_conv_descriptor_elem_len_get (descr));
 }
 
 
+/* Return true if EXPR is a polymorphic reference; otherwise return false.  If
+   CLASS_REF isn't nullptr, set its target to a reference to the class container
+   in the true case, and leave it unmodified in the false case.  If VAL_PTR
+   isn't nullptr, set it to a pointer to the actual data wrapped by the class
+   container similarly.  */
+
+static bool
+is_polymorphic_ref (tree expr, tree *class_ref = nullptr,
+		    tree *val_ptr = nullptr)
+{
+  tree valptr_candidate = NULL_TREE;
+  tree class_pointer = NULL_TREE;
+  tree class_container = NULL_TREE;
+
+  tree e = expr;
+  while (true)
+    {
+      STRIP_NOPS (e);
+      if (TREE_CODE (e) == ADDR_EXPR)
+	;
+      else if (POINTER_TYPE_P (TREE_TYPE (e))
+	       && GFC_CLASS_TYPE_P (TREE_TYPE (TREE_TYPE (e))))
+	{
+	  class_pointer = e;
+	  break;
+	}
+      else if (GFC_CLASS_TYPE_P (TREE_TYPE (e)))
+	{
+	  class_container = e;
+	  break;
+	}
+      else if (TREE_CODE (e) == COMPONENT_REF)
+	{
+	  tree base_obj = TREE_OPERAND (e, 0);
+	  tree field_decl = TREE_OPERAND (e, 1);
+	  tree field_name = DECL_NAME (field_decl);
+	  if (!((GFC_DESCRIPTOR_TYPE_P (TREE_TYPE (base_obj))
+		 && strcmp (IDENTIFIER_POINTER (field_name), "data") == 0)
+		|| (GFC_CLASS_TYPE_P (TREE_TYPE (base_obj))
+		    && strcmp (IDENTIFIER_POINTER (field_name), "_data") == 0)))
+	    return false;
+	}
+      else if (!(TREE_CODE (e) == INDIRECT_REF
+		 || TREE_CODE (e) == ARRAY_REF
+		 || TREE_CODE (e) == POINTER_PLUS_EXPR))
+	return false;
+
+      if (valptr_candidate == nullptr
+	  && TREE_CODE (e) != INDIRECT_REF
+	  && !(GFC_CLASS_TYPE_P (TREE_TYPE (e))
+	       || (POINTER_TYPE_P (TREE_TYPE (e))
+		   && GFC_CLASS_TYPE_P (TREE_TYPE (TREE_TYPE (e))))))
+	valptr_candidate = e;
+
+      e = TREE_OPERAND (e, 0);
+    }
+
+  gcc_assert (class_container != nullptr || class_pointer != nullptr);
+
+  bool valptr_from_class_container = false;
+  if (val_ptr != nullptr)
+    {
+      if (valptr_candidate != nullptr)
+	{
+	  if (POINTER_TYPE_P (TREE_TYPE (valptr_candidate)))
+	    *val_ptr = valptr_candidate;
+	  else
+	    *val_ptr = gfc_build_addr_expr (NULL_TREE, valptr_candidate);
+	}
+      else
+	valptr_from_class_container = true;
+    }
+
+  if (class_container == nullptr
+      && (class_ref != nullptr
+	  || valptr_from_class_container))
+    class_container = build_fold_indirect_ref_loc (input_location,
+						   class_pointer);
+  if (class_ref != nullptr)
+    *class_ref = class_container;
+
+  if (valptr_from_class_container)
+    *val_ptr = gfc_class_data_get (class_container);
+
+  return true;
+}
+
+
 /* Add code to BLOCK initializing the zero-rank array descriptor DESCR, so that
-   it represents the same data as the class descriptor reference SCALAR
-   corresponding to the scalar polymorphic expression SCALAR_EXPR.  This is used
-   to implement the argument association between the actual argument SCALAR_EXPR
-   and an assumed-rank dummy argument.  */
+   it represents the same data as the class descriptor reference SCALAR.  This
+   is used to implement the argument association between the actual argument
+   SCALAR and an assumed-rank dummy argument.  */
 
 void
 gfc_set_descriptor_from_scalar_class (stmtblock_t *block, tree descr,
-				      tree scalar, gfc_expr *scalar_expr)
+				      tree scalar)
 {
-  tree type = gfc_get_scalar_to_descriptor_type (TREE_TYPE (scalar),
-						 gfc_expr_attr (scalar_expr));
-  gfc_conv_descriptor_dtype_set (block, descr,
-				 gfc_get_dtype (type));
+  tree class_ref = nullptr;
+  tree val_ptr = nullptr;
+  bool is_class = is_polymorphic_ref (scalar, &class_ref, &val_ptr);
+  gcc_assert (is_class);
 
-  tree tmp = gfc_class_data_get (scalar);
+  tree tmp = val_ptr;
   if (!POINTER_TYPE_P (TREE_TYPE (tmp)))
     tmp = gfc_build_addr_expr (NULL_TREE, tmp);
 
-  gfc_conv_descriptor_data_set (block, descr, tmp);
+  set_descriptor_from_scalar (block, descr, TREE_TYPE (class_ref), tmp,
+			      NULL_TREE);
+
+  /* Set the elem_len field...  */
+  tree vptr = gfc_class_vptr_get (class_ref);
+  stmtblock_t b;
+  gfc_init_block (&b);
+  tree len = gfc_vptr_size_get (vptr);
+  len = gfc_resize_class_size_with_len (nullptr, class_ref, len);
+  gfc_conv_descriptor_elem_len_set (&b, descr, len);
+  tree len_init = gfc_finish_block (&b);
+  /* ... if the vptr is non-NULL.  */
+  tree vptr_non_null = fold_build2_loc (input_location, NE_EXPR,
+					boolean_type_node, vptr,
+					build_zero_cst (TREE_TYPE (vptr)));
+  len_init = fold_build3_loc (input_location, COND_EXPR, void_type_node,
+			      vptr_non_null, len_init,
+			      build_empty_stmt (input_location));
+  gfc_add_expr_to_block (block, len_init);
 }
 
 

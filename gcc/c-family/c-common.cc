@@ -404,7 +404,7 @@ const struct c_common_resword c_common_reswords[] =
   { "_Nullable",	RID_NULLABLE,  0 },
   { "_Nullable_result",	RID_NULLABLE_RESULT, 0 },
   { "_Atomic",		RID_ATOMIC,    D_CONLY },
-  { "_BitInt",		RID_BITINT,    D_CONLY },
+  { "_BitInt",		RID_BITINT,     0 },
   { "_Bool",		RID_BOOL,      D_CONLY },
   { "_Complex",		RID_COMPLEX,	0 },
   { "_Imaginary",	RID_IMAGINARY, D_CONLY },
@@ -437,6 +437,8 @@ const struct c_common_resword c_common_reswords[] =
   { "__auto_type",	RID_AUTO_TYPE,	D_CONLY },
   { "__builtin_addressof", RID_ADDRESSOF, D_CXXONLY },
   { "__builtin_assoc_barrier", RID_BUILTIN_ASSOC_BARRIER, 0 },
+  { "__builtin_bitcompressg", RID_BUILTIN_BITCOMPRESSG, 0 },
+  { "__builtin_bitexpandg", RID_BUILTIN_BITEXPANDG, 0 },
   { "__builtin_bitreverseg", RID_BUILTIN_BITREVERSEG, 0 },
   { "__builtin_bit_cast", RID_BUILTIN_BIT_CAST, D_CXXONLY },
   { "__builtin_bswapg", RID_BUILTIN_BSWAPG, 0 },
@@ -2968,7 +2970,10 @@ c_common_signed_or_unsigned_type (int unsignedp, tree type)
 
   if (BITINT_TYPE_P (type)
       /* signed _BitInt(1) is invalid before C2Y, avoid creating that.  */
-      && (unsignedp || flag_isoc2y || TYPE_PRECISION (type) > 1))
+      && (unsignedp
+	  || TYPE_PRECISION (type) > 1
+	  || flag_isoc2y
+	  || c_dialect_cxx ()))
     return build_bitint_type (TYPE_PRECISION (type), unsignedp);
 
 #define TYPE_OK(node)							    \
@@ -4018,7 +4023,7 @@ static void def_builtin_1  (enum built_in_function fncode,
 /* Apply the TYPE_QUALS to the new DECL.  */
 
 void
-c_apply_type_quals_to_decl (int type_quals, tree decl)
+c_apply_type_quals_to_decl (cv_qualifier type_quals, tree decl)
 {
   tree type = TREE_TYPE (decl);
 
@@ -4101,8 +4106,9 @@ c_common_get_alias_set (tree t)
 	{
 	  /* There is no signed _BitInt(1) before C2Y.  */
 	  if (TREE_CODE (t) == BITINT_TYPE
+	      && TYPE_PRECISION (t) == 1
 	      && !flag_isoc2y
-	      && TYPE_PRECISION (t) == 1)
+	      && !c_dialect_cxx ())
 	    return -1;
 	  tree t1 = c_common_signed_type (t);
 	  gcc_checking_assert (t != t1);
@@ -7496,7 +7502,8 @@ int
 complete_array_type (tree *ptype, tree initial_value, bool do_default)
 {
   tree maxindex, type, main_type, elt, unqual_elt;
-  int failure = 0, quals;
+  int failure = 0;
+  qualifier_set quals;
   bool overflow_p = false;
 
   maxindex = size_zero_node;
@@ -7590,10 +7597,13 @@ complete_array_type (tree *ptype, tree initial_value, bool do_default)
   type = *ptype;
   elt = TREE_TYPE (type);
   quals = TYPE_QUALS (strip_array_types (elt));
-  if (quals == 0)
+  if (!quals)
     unqual_elt = elt;
   else
-    unqual_elt = c_build_qualified_type (elt, KEEP_QUAL_ADDR_SPACE (quals));
+    unqual_elt = c_build_qualified_type (elt,
+					 /* Keep only the address space.  */
+					 {TYPE_UNQUALIFIED,
+					  quals.addr_space ()});
 
   /* Using build_distinct_type_copy and modifying things afterward instead
      of using build_array_type to create a new type preserves all of the
@@ -7629,7 +7639,7 @@ complete_array_type (tree *ptype, tree initial_value, bool do_default)
 			  TYPE_CANONICAL (TYPE_DOMAIN (main_type)),
 			  TYPE_TYPELESS_STORAGE (main_type));
 
-  if (quals == 0)
+  if (!quals)
     type = main_type;
   else
     type = c_build_qualified_type (main_type, quals);
@@ -8163,9 +8173,9 @@ get_atomic_generic_size (location_t loc, tree function,
 
       {
 	auto_diagnostic_group d;
-	int quals = TYPE_QUALS (TREE_TYPE (type));
+	auto quals = TYPE_QUALS (TREE_TYPE (type));
 	/* Must not write to an argument of a const-qualified type.  */
-	if (outputs & (1 << x) && quals & TYPE_QUAL_CONST)
+	if (outputs & (1 << x) && quals.has (TYPE_QUAL_CONST))
 	  {
 	    if (c_dialect_cxx ())
 	      {
@@ -8182,7 +8192,7 @@ get_atomic_generic_size (location_t loc, tree function,
 		       function);
 	  }
 	/* Only the first argument is allowed to be volatile.  */
-	if (x > 0 && quals & TYPE_QUAL_VOLATILE)
+	if (x > 0 && quals.has (TYPE_QUAL_VOLATILE))
 	  {
 	    if (c_dialect_cxx ())
 	      {
@@ -8785,9 +8795,9 @@ atomic_bitint_fetch_using_cas_loop (location_t loc,
       rhs = build2_loc (loc, code, nonatomic_lhs_type, old, val);
       break;
     case ERROR_MARK:
-      rhs = build2_loc (loc, BIT_AND_EXPR, nonatomic_lhs_type,
-			build1_loc (loc, BIT_NOT_EXPR,
-				    nonatomic_lhs_type, old), val);
+      rhs = build1_loc (loc, BIT_NOT_EXPR, nonatomic_lhs_type,
+			build2_loc (loc, BIT_AND_EXPR, nonatomic_lhs_type,
+				    old, val));
       break;
     default:
       gcc_unreachable ();
@@ -10904,10 +10914,10 @@ c_hardbool_type_attr_1 (tree type, tree *false_value, tree *true_value)
     return attr;
 
   if (false_value)
-    *false_value = TREE_VALUE (TYPE_VALUES (type));
+    *false_value = DECL_INITIAL (TREE_VALUE (TYPE_VALUES (type)));
 
   if (true_value)
-    *true_value = TREE_VALUE (TREE_CHAIN (TYPE_VALUES (type)));
+    *true_value = DECL_INITIAL (TREE_VALUE (TREE_CHAIN (TYPE_VALUES (type))));
 
   return attr;
 }

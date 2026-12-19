@@ -73,8 +73,9 @@ along with GCC; see the file COPYING3.  If not see
   EEW32_INDEX, EEW64_INDEX, SHIFT, DOUBLE_TRUNC, QUAD_TRUNC, QUAD_EMUL,        \
   QUAD_EMUL_SIGNED, QUAD_EMUL_UNSIGNED, QUAD_FIX, QUAD_FIX_SIGNED,             \
   QUAD_FIX_UNSIGNED, OCT_TRUNC, DOUBLE_TRUNC_SCALAR, DOUBLE_TRUNC_SIGNED,      \
-  DOUBLE_TRUNC_UNSIGNED, DOUBLE_TRUNC_UNSIGNED_SCALAR,                         \
-  DOUBLE_TRUNC_BFLOAT_SCALAR, DOUBLE_TRUNC_BFLOAT, DOUBLE_TRUNC_FLOAT, FLOAT,  \
+  DOUBLE_TRUNC_SIGNED_SCALAR, DOUBLE_TRUNC_UNSIGNED,                          \
+  DOUBLE_TRUNC_UNSIGNED_SCALAR, DOUBLE_TRUNC_BFLOAT_SCALAR,                    \
+  DOUBLE_TRUNC_BFLOAT, DOUBLE_TRUNC_FLOAT, FLOAT,                             \
   LMUL1, WLMUL1, QLMUL1, QLMUL1_SIGNED, QLMUL1_UNSIGNED, XFQF, EEW8_INTERPRET, \
   EEW16_INTERPRET, EEW32_INTERPRET, EEW64_INTERPRET, BOOL1_INTERPRET,          \
   BOOL2_INTERPRET, BOOL4_INTERPRET, BOOL8_INTERPRET, BOOL16_INTERPRET,         \
@@ -83,7 +84,8 @@ along with GCC; see the file COPYING3.  If not see
   SIGNED_EEW64_LMUL1_INTERPRET, UNSIGNED_EEW8_LMUL1_INTERPRET,                 \
   UNSIGNED_EEW16_LMUL1_INTERPRET, UNSIGNED_EEW32_LMUL1_INTERPRET,              \
   UNSIGNED_EEW64_LMUL1_INTERPRET, X2, X2_VLMUL_EXT, X4_VLMUL_EXT, X8_VLMUL_EXT,\
-  X16_VLMUL_EXT, X32_VLMUL_EXT, X64_VLMUL_EXT, TUPLE_SUBPART)
+  X16_VLMUL_EXT, X32_VLMUL_EXT, X64_VLMUL_EXT, ZVDOTA_ACC, ZVDOTA_UACC, \
+  ZVDOTA_F32_ACC, FP8E4M3, FP8E5M2, TUPLE_SUBPART)
 #endif
 
 /* Define RVV_VXRM rounding mode enum for fixed-point intrinsics.  */
@@ -126,6 +128,10 @@ DEF_RVV_TYPE (vint8mf8_t, 15, __rvv_int8mf8_t, int8, RVVMF8QI, _i8mf8, _i8,
 	      _e8mf8)
 DEF_RVV_TYPE (vuint8mf8_t, 16, __rvv_uint8mf8_t, uint8, RVVMF8QI, _u8mf8, _u8,
 	      _e8mf8)
+DEF_RVV_TYPE (vfloat8e4m3mf8_t, 21, __rvv_float8e4m3mf8_t, float8e4m3,
+	      RVVMF8QI, _f8e4m3mf8, _f8e4m3, _e8mf8)
+DEF_RVV_TYPE (vfloat8e5m2mf8_t, 21, __rvv_float8e5m2mf8_t, float8e5m2,
+	      RVVMF8QI, _f8e5m2mf8, _f8e5m2, _e8mf8)
 /* Define tuple types for SEW = 8, LMUL = MF8.  */
 DEF_RVV_TUPLE_TYPE (vint8mf8x2_t, 17, __rvv_int8mf8x2_t, vint8mf8_t, int8, 2, _i8mf8x2)
 DEF_RVV_TUPLE_TYPE (vuint8mf8x2_t, 18, __rvv_uint8mf8x2_t, vuint8mf8_t, uint8, 2, _u8mf8x2)
@@ -147,6 +153,10 @@ DEF_RVV_TYPE (vint8mf4_t, 15, __rvv_int8mf4_t, int8, RVVMF4QI, _i8mf4, _i8,
 	      _e8mf4)
 DEF_RVV_TYPE (vuint8mf4_t, 16, __rvv_uint8mf4_t, uint8, RVVMF4QI, _u8mf4, _u8,
 	      _e8mf4)
+DEF_RVV_TYPE (vfloat8e4m3mf4_t, 21, __rvv_float8e4m3mf4_t, float8e4m3,
+	      RVVMF4QI, _f8e4m3mf4, _f8e4m3, _e8mf4)
+DEF_RVV_TYPE (vfloat8e5m2mf4_t, 21, __rvv_float8e5m2mf4_t, float8e5m2,
+	      RVVMF4QI, _f8e5m2mf4, _f8e5m2, _e8mf4)
 /* Define tuple types for SEW = 8, LMUL = MF4.  */
 DEF_RVV_TUPLE_TYPE (vint8mf4x2_t, 17, __rvv_int8mf4x2_t, vint8mf4_t, int8, 2, _i8mf4x2)
 DEF_RVV_TUPLE_TYPE (vuint8mf4x2_t, 18, __rvv_uint8mf4x2_t, vuint8mf4_t, uint8, 2, _u8mf4x2)
@@ -168,6 +178,10 @@ DEF_RVV_TYPE (vint8mf2_t, 15, __rvv_int8mf2_t, int8, RVVMF2QI, _i8mf2, _i8,
 	      _e8mf2)
 DEF_RVV_TYPE (vuint8mf2_t, 16, __rvv_uint8mf2_t, uint8, RVVMF2QI, _u8mf2, _u8,
 	      _e8mf2)
+DEF_RVV_TYPE (vfloat8e4m3mf2_t, 21, __rvv_float8e4m3mf2_t, float8e4m3,
+	      RVVMF2QI, _f8e4m3mf2, _f8e4m3, _e8mf2)
+DEF_RVV_TYPE (vfloat8e5m2mf2_t, 21, __rvv_float8e5m2mf2_t, float8e5m2,
+	      RVVMF2QI, _f8e5m2mf2, _f8e5m2, _e8mf2)
 /* Define tuple types for SEW = 8, LMUL = MF2.  */
 DEF_RVV_TUPLE_TYPE (vint8mf2x2_t, 17, __rvv_int8mf2x2_t, vint8mf2_t, int8, 2, _i8mf2x2)
 DEF_RVV_TUPLE_TYPE (vuint8mf2x2_t, 18, __rvv_uint8mf2x2_t, vuint8mf2_t, uint8, 2, _u8mf2x2)
@@ -188,6 +202,10 @@ DEF_RVV_TUPLE_TYPE (vuint8mf2x8_t, 18, __rvv_uint8mf2x8_t, vuint8mf2_t, uint8, 8
 DEF_RVV_TYPE (vint8m1_t, 14, __rvv_int8m1_t, int8, RVVM1QI, _i8m1, _i8, _e8m1)
 DEF_RVV_TYPE (vuint8m1_t, 15, __rvv_uint8m1_t, uint8, RVVM1QI, _u8m1, _u8,
 	      _e8m1)
+DEF_RVV_TYPE (vfloat8e4m3m1_t, 20, __rvv_float8e4m3m1_t, float8e4m3,
+	      RVVM1QI, _f8e4m3m1, _f8e4m3, _e8m1)
+DEF_RVV_TYPE (vfloat8e5m2m1_t, 20, __rvv_float8e5m2m1_t, float8e5m2,
+	      RVVM1QI, _f8e5m2m1, _f8e5m2, _e8m1)
 /* Define tuple types for SEW = 8, LMUL = M1.  */
 DEF_RVV_TUPLE_TYPE (vint8m1x2_t, 16, __rvv_int8m1x2_t, vint8m1_t, int8, 2, _i8m1x2)
 DEF_RVV_TUPLE_TYPE (vuint8m1x2_t, 17, __rvv_uint8m1x2_t, vuint8m1_t, uint8, 2, _u8m1x2)
@@ -208,6 +226,10 @@ DEF_RVV_TUPLE_TYPE (vuint8m1x8_t, 17, __rvv_uint8m1x8_t, vuint8m1_t, uint8, 8, _
 DEF_RVV_TYPE (vint8m2_t, 14, __rvv_int8m2_t, int8, RVVM2QI, _i8m2, _i8, _e8m2)
 DEF_RVV_TYPE (vuint8m2_t, 15, __rvv_uint8m2_t, uint8, RVVM2QI, _u8m2, _u8,
 	      _e8m2)
+DEF_RVV_TYPE (vfloat8e4m3m2_t, 20, __rvv_float8e4m3m2_t, float8e4m3,
+	      RVVM2QI, _f8e4m3m2, _f8e4m3, _e8m2)
+DEF_RVV_TYPE (vfloat8e5m2m2_t, 20, __rvv_float8e5m2m2_t, float8e5m2,
+	      RVVM2QI, _f8e5m2m2, _f8e5m2, _e8m2)
 /* Define tuple types for SEW = 8, LMUL = M2.  */
 DEF_RVV_TUPLE_TYPE (vint8m2x2_t, 16, __rvv_int8m2x2_t, vint8m2_t, int8, 2, _i8m2x2)
 DEF_RVV_TUPLE_TYPE (vuint8m2x2_t, 17, __rvv_uint8m2x2_t, vuint8m2_t, uint8, 2, _u8m2x2)
@@ -220,6 +242,10 @@ DEF_RVV_TUPLE_TYPE (vuint8m2x4_t, 17, __rvv_uint8m2x4_t, vuint8m2_t, uint8, 4, _
 DEF_RVV_TYPE (vint8m4_t, 14, __rvv_int8m4_t, int8, RVVM4QI, _i8m4, _i8, _e8m4)
 DEF_RVV_TYPE (vuint8m4_t, 15, __rvv_uint8m4_t, uint8, RVVM4QI, _u8m4, _u8,
 	      _e8m4)
+DEF_RVV_TYPE (vfloat8e4m3m4_t, 20, __rvv_float8e4m3m4_t, float8e4m3,
+	      RVVM4QI, _f8e4m3m4, _f8e4m3, _e8m4)
+DEF_RVV_TYPE (vfloat8e5m2m4_t, 20, __rvv_float8e5m2m4_t, float8e5m2,
+	      RVVM4QI, _f8e5m2m4, _f8e5m2, _e8m4)
 /* Define tuple types for SEW = 8, LMUL = M4.  */
 DEF_RVV_TUPLE_TYPE (vint8m4x2_t, 16, __rvv_int8m4x2_t, vint8m4_t, int8, 2, _i8m4x2)
 DEF_RVV_TUPLE_TYPE (vuint8m4x2_t, 17, __rvv_uint8m4x2_t, vuint8m4_t, uint8, 2, _u8m4x2)
@@ -228,6 +254,10 @@ DEF_RVV_TUPLE_TYPE (vuint8m4x2_t, 17, __rvv_uint8m4x2_t, vuint8m4_t, uint8, 2, _
 DEF_RVV_TYPE (vint8m8_t, 14, __rvv_int8m8_t, int8, RVVM8QI, _i8m8, _i8, _e8m8)
 DEF_RVV_TYPE (vuint8m8_t, 15, __rvv_uint8m8_t, uint8, RVVM8QI, _u8m8, _u8,
 	      _e8m8)
+DEF_RVV_TYPE (vfloat8e4m3m8_t, 20, __rvv_float8e4m3m8_t, float8e4m3,
+	      RVVM8QI, _f8e4m3m8, _f8e4m3, _e8m8)
+DEF_RVV_TYPE (vfloat8e5m2m8_t, 20, __rvv_float8e5m2m8_t, float8e5m2,
+	      RVVM8QI, _f8e5m2m8, _f8e5m2, _e8m8)
 
 /* LMUL = 1/4:
    Only enable when TARGET_MIN_VLEN > 32.
@@ -681,6 +711,7 @@ DEF_RVV_BASE_TYPE (vector, builtin_types[type_idx].vector)
 DEF_RVV_BASE_TYPE (scalar, builtin_types[type_idx].scalar)
 DEF_RVV_BASE_TYPE (mask, get_vector_type (type_idx))
 DEF_RVV_BASE_TYPE (signed_vector, get_vector_type (type_idx))
+DEF_RVV_BASE_TYPE (signed_scalar, builtin_types[type_idx - 1].scalar)
 DEF_RVV_BASE_TYPE (unsigned_vector, get_vector_type (type_idx))
 /* According to riscv-vector-builtins-types.def, the unsigned
    type is always the signed type + 1 (They have same SEW and LMUL).
@@ -717,6 +748,7 @@ DEF_RVV_BASE_TYPE (quad_fixed_unsigned_vector, get_vector_type (type_idx))
 DEF_RVV_BASE_TYPE (oct_trunc_vector, get_vector_type (type_idx))
 DEF_RVV_BASE_TYPE (double_trunc_scalar, get_scalar_type (type_idx))
 DEF_RVV_BASE_TYPE (double_trunc_signed_vector, get_vector_type (type_idx))
+DEF_RVV_BASE_TYPE (double_trunc_signed_scalar, get_scalar_type (type_idx))
 DEF_RVV_BASE_TYPE (double_trunc_unsigned_vector, get_vector_type (type_idx))
 DEF_RVV_BASE_TYPE (double_trunc_unsigned_scalar, get_scalar_type (type_idx))
 DEF_RVV_BASE_TYPE (double_trunc_bfloat_scalar, get_scalar_type (type_idx))
@@ -755,11 +787,48 @@ DEF_RVV_BASE_TYPE (vlmul_ext_x8, get_vector_type (type_idx))
 DEF_RVV_BASE_TYPE (vlmul_ext_x16, get_vector_type (type_idx))
 DEF_RVV_BASE_TYPE (vlmul_ext_x32, get_vector_type (type_idx))
 DEF_RVV_BASE_TYPE (vlmul_ext_x64, get_vector_type (type_idx))
+DEF_RVV_BASE_TYPE (zvdota_acc, get_vector_type (type_idx))
+DEF_RVV_BASE_TYPE (zvdota_uacc, get_vector_type (type_idx))
+DEF_RVV_BASE_TYPE (zvdota_f32_acc, get_vector_type (type_idx))
+DEF_RVV_BASE_TYPE (fp8e4m3_vector, get_vector_type (type_idx))
+DEF_RVV_BASE_TYPE (fp8e5m2_vector, get_vector_type (type_idx))
 DEF_RVV_BASE_TYPE (size_ptr, build_pointer_type (size_type_node))
 DEF_RVV_BASE_TYPE (tuple_subpart, get_tuple_subpart_type (type_idx))
 DEF_RVV_BASE_TYPE (xfqf_float, get_xfqf_float_type (type_idx))
 DEF_RVV_BASE_TYPE (scalar_float, get_scalar_float_type (type_idx))
 DEF_RVV_BASE_TYPE (void_const_ptr, const_ptr_type_node)
+DEF_RVV_BASE_TYPE (zvbdota_i8_group,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_u8_group,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_i8_src,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_u8_src,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_i16_group,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_u16_group,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_i16_src,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_u16_src,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_bf16_group,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_bf16_src,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_f8e4m3_group,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_f8e4m3_src,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_f8e5m2_group,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_f8e5m2_src,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_f32_group,
+		   builtin_types[get_function_type_index (type_idx)].vector)
+DEF_RVV_BASE_TYPE (zvbdota_f32_src,
+		   builtin_types[get_function_type_index (type_idx)].vector)
 
 DEF_RVV_VXRM_ENUM (RNU, VXRM_RNU)
 DEF_RVV_VXRM_ENUM (RNE, VXRM_RNE)

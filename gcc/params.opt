@@ -302,7 +302,7 @@ Common Joined UInteger Var(param_ipa_cp_value_list_size) Init(8) Param Optimizat
 Maximum size of a list of values associated with each parameter for interprocedural constant propagation.
 
 -param=ipa-jump-function-lookups=
-Common Joined UInteger Var(param_ipa_jump_function_lookups) Init(8) Param Optimization
+Common Joined UInteger Var(param_ipa_jump_function_lookups) Init(64) Param Optimization
 Maximum number of statements visited during jump function offset discovery.
 
 -param=ipa-max-aa-steps=
@@ -1097,6 +1097,14 @@ A factor for tuning the upper bound that swing modulo scheduler uses for schedul
 Common Joined UInteger Var(param_sms_min_sc) Init(2) IntegerRange(1, 2) Param Optimization
 The minimum value of stage count that swing modulo scheduler generates.
 
+-param=sprintf-fold-ltoa=
+Common Joined UInteger Var(param_sprintf_fold_ltoa) Init(1) IntegerRange(0, 1) Param Optimization
+Allow replacing a call to sprintf with %d or %u directives whose argument is not known at compile time by a call to __gcc_ltoa or __gcc_ultoa in libgcc.
+
+-param=sprintf-fold-max-pieces=
+Common Joined UInteger Var(param_sprintf_fold_max_pieces) Init(5) Param Optimization
+The maximum number of pieces (directives, plain parts and the terminating nul) in the format string of a call to sprintf that is replaced by simpler statements.
+
 -param=sra-max-scalarization-size-Osize=
 Common Joined UInteger Var(param_sra_max_scalarization_size_size) Param Optimization
 Maximum size, in storage units, of an aggregate which should be considered for scalarization when compiling for size.
@@ -1298,6 +1306,10 @@ Bound on number of runtime checks inserted by the vectorizer's loop versioning f
 -param=vect-partial-vector-usage=
 Common Joined UInteger Var(param_vect_partial_vector_usage) Init(2) IntegerRange(0, 2) Param Optimization NoOffload
 Controls how loop vectorizer uses partial vectors.  0 means never, 1 means only for loops whose need to iterate can be removed, 2 means for all loops.  The default value is 2.
+
+-param=vect-bb-prefer-partial-vectors=
+Common Joined UInteger Var(param_vect_bb_prefer_partial_vectors) Init(0) IntegerRange(0, 1) Param Optimization NoOffload
+Whether the basic block vectorizer prefers using partial vectors to splitting groups of isomorphic statements.  0 means no, 1 means yes.  The default value is 0.
 
 -param=vect-inner-loop-cost-factor=
 Common Joined UInteger Var(param_vect_inner_loop_cost_factor) Init(50) IntegerRange(1, 10000) Param Optimization NoOffload

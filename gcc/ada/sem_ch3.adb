@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -1905,7 +1905,7 @@ package body Sem_Ch3 is
                   end if;
                end;
 
-               --  Ada 2005 (AI-251): Decorate internal entity Iface_Subp
+               --  Ada 2005 (AI-251): Decorate internal entity New_Subp
                --  associated with interface types. These entities are
                --  only registered in the list of primitives of its
                --  corresponding tagged type because they are only used

@@ -1379,12 +1379,40 @@ As an extension, GNU C supports named address spaces as
 defined in the N1275 draft of ISO/IEC DTR 18037.  Support for named
 address spaces in GCC will evolve as the draft technical report
 changes.  Calling conventions for any target might also change.  At
-present, only the AVR, PRU, RL78, x86 and Xtensa targets support
+present, only the AVR, BPF, PRU, RL78, x86 and Xtensa targets support
 address spaces other than the generic address space.
 
 Address space identifiers may be used exactly like any other C type
 qualifier (e.g., @code{const} or @code{volatile}).  See the N1275
 document for more details.
+
+@anchor{BPF Named Address Spaces}
+@subsection BPF Named Address Spaces
+@cindex BPF named address spaces
+
+On the BPF target, an object may be declared as living in a BPF arena,
+a region of memory shared between a BPF program and user space.
+
+@table @code
+@cindex @code{__arena} BPF named address space
+@item __arena
+The object lives in an arena.  A pointer qualified with @code{__arena}
+holds the user-space view of an arena address; the kernel view, which
+is what a BPF program can dereference, is a different value, and the
+compiler converts between the two with the @code{addr_space_cast}
+instruction wherever such a pointer is dereferenced or converted.
+
+The arena address space is a subset of the generic address space, so a
+pointer to it converts to a generic pointer without a cast, while the
+other direction requires an explicit cast.
+
+Objects defined in this address space are emitted in a section named
+@code{.addr_space.1}, which is where libbpf looks for the initial
+contents of the arena.
+
+The preprocessor symbol @code{__BPF_FEATURE_ARENA} is
+defined when the arena address space is supported.
+@end table
 
 @anchor{AVR Named Address Spaces}
 @subsection AVR Named Address Spaces
@@ -3685,7 +3713,8 @@ may appear to work, they cannot be depended upon to work reliably and
 are not supported.
 
 Not all targets support this attribute.  Those that do include ARC, ARM,
-AVR, BPF, C-SKY, MCORE, MSP430, NDS32, RISC-V, RL78, RX, and x86.
+AVR, BPF, C-SKY, LoongArch, MCORE, MSP430, NDS32, RISC-V, RL78,
+RX, and x86.
 
 @atindex @code{no_icf}
 @item no_icf
@@ -3693,6 +3722,27 @@ This attribute can be applied to functions or variables.
 
 It prevents the entity from being
 merged with another semantically equivalent function or variable.
+
+@atindex @code{no_implicit_truncation}
+@opindex Wconversion-attribute
+@item no_implicit_truncation
+This attribute applies to integer types, other than enumerations and
+types such as @code{short} and @code{char} that are subject to the
+integer promotions.
+
+If @option{-Wconversion-attribute} (enabled by default) is enabled,
+the compiler warns for implicit conversions from a type with this
+attribute to a narrower integer type.  It also warns for implicit
+conversions in the other direction (from a narrower integer type to a
+type with this attribute) in (non-compound) assignment,
+initialization, argument passing and function return, but not in
+arithmetic.
+
+This attribute is intended to be applied by standard library headers
+to types such as @code{time_t}, to detect code that stores a value of
+such a type in a narrower type such as @code{int}, or uses such a
+narrower type as intermediate storage for a value to be stored in the
+type with the attribute.
 
 @atindex @code{no_instrument_function}
 @cindex functions that should not be instrumented
@@ -9580,6 +9630,46 @@ Enable/disable the generation of the ACEV1 instructions.
 @itemx no-avx10v1aux
 Enable/disable the generation of the AVX10V1AUX instructions.
 
+@atindex @code{target("avx10.3")}, x86
+@item avx10.3
+@itemx no-avx10.3
+Enable/Disable the generation of the AVX10.3 instructions.
+
+@atindex @code{target("avx10bmm")}, x86
+@item avx10bmm
+@itemx no-avx10bmm
+Enable/Disable the generation of the AVX10BMM instructions.
+
+@atindex @code{target("acev2")}, x86
+@item acev2
+@itemx no-acev2
+Enable/disable the generation of the ACEv2 instructions.
+
+@atindex @code{target("aceopfp16")}, x86
+@item aceopfp16
+@itemx no-aceopfp16
+Enable/disable the generation of the ACEOPFP16 instructions.
+
+@atindex @code{target("aceopfp32")}, x86
+@item aceopfp32
+@itemx no-aceopfp32
+Enable/disable the generation of the ACEOPFP32 instructions.
+
+@atindex @code{target("aceopfp64")}, x86
+@item aceopfp64
+@itemx no-aceopfp64
+Enable/disable the generation of the ACEOPFP64 instructions.
+
+@atindex @code{target("avx10vpmldsabflydq")}, x86
+@item avx10vpmldsabflydq
+@itemx no-avx10vpmldsabflydq
+Enable/disable the generation of the AVX10VPMLDSABFLYDQ instructions.
+
+@atindex @code{target("userdoitm")}, x86
+@item userdoitm
+@itemx no-userdoitm
+Enable/Disable the generation of the USER_DOITM instructions.
+
 @atindex @code{target("cld")}, x86
 @item cld
 @itemx no-cld
@@ -12065,6 +12155,12 @@ on all targets.  Other modifiers are hardware dependent.
 For example, the list of supported modifiers for x86 is found at
 @ref{x86Operandmodifiers,x86 Operand modifiers}.
 
+Targets can also provide multi-character modifiers, written as
+@samp{%[@var{modifier}:2]}.  If the operand has a symbolic name, write
+@samp{%[@var{modifier}:@var{asmSymbolicName}]}.
+@samp{%[@var{name}]} without a modifier separator continues to mean the
+operand named @var{name}.
+
 If the C code that follows the @code{asm} makes no use of any of the output 
 operands, use @code{volatile} for the @code{asm} statement to prevent the 
 optimizers from discarding the @code{asm} statement as unneeded 
@@ -12919,6 +13015,7 @@ up''.
 All implicitly popped input registers must be closer to the top of
 the reg-stack than any input that is not implicitly popped.
 
+@item
 It is possible that if an input dies in an @code{asm}, the compiler might
 use the input register for an output reload.  Consider this example:
 
@@ -12966,6 +13063,10 @@ operands may not ``skip'' a register.
 Some @code{asm} statements may need extra stack space for internal
 calculations.  This can be guaranteed by clobbering stack registers
 unrelated to the inputs and outputs.
+
+@item
+Each operand must occupy a single register.  Operands that need
+more, such as complex values, which take two, are not supported.
 
 @end enumerate
 
@@ -18121,6 +18222,46 @@ If @code{int} is 32-bit, both @var{c} and @var{e} will be set to the least signi
 32 bits of the full 64-bit carry-less product result @code{0x222022020000202ULL},
 i.e. @code{0x20000202U}, while @var{d} will be set to the most significant 32 bits
 of the full result, i.e. @code{0x2220220U}.
+
+@enddefbuiltin
+
+@defbuiltin{@var{type} __builtin_bitcompressg (@var{type} @var{x}, @var{type} @var{m})}
+
+This type-generic built-in function returns bit compression (sometimes
+called parallel bit extract) of @var{x} using mask @var{m}.
+@var{type} may be any unsigned integral type.
+For each set bit in @var{m} the corresponding bit in @var{x} is tightly
+packed in the least significant bits of the result.  The bit corresponding
+to least significant set bit of @var{m} is the least significant bit of the
+result.
+
+@smallexample
+  unsigned int x = 0xa96e, m = 0x5fb3;
+  unsigned int r = __builtin_bitcompressg (x, m);
+@end smallexample
+
+@var{r} will be set to @code{0x12a}.
+
+@enddefbuiltin
+
+@defbuiltin{@var{type} __builtin_bitexpandg (@var{type} @var{x}, @var{type} @var{m})}
+
+This type-generic built-in function returns bit expansion (sometimes
+called parallel bit deposit) of @var{x} using mask @var{m}.
+@var{type} may be any unsigned integral type.
+For each set bit in @var{m} a bit from @var{x} starting with least
+significant bit is shifted into the position of the bit in @var{m} and
+bitwise ored into the result.  This is inverse operation for
+@code{__builtin_compressg}, except that bits not set in @var{m} are cleared.
+So @code{__builtin_expandg (__builtin_compressg (@var{x}, @var{m}), @var{m})}
+is always equal to @code{@var{x} & @var{m}}.
+
+@smallexample
+  unsigned int x = 0x12a, m = 0x5fb3;
+  unsigned int r = __builtin_bitexpandg (x, m);
+@end smallexample
+
+@var{r} will be set to @code{0x922}.
 
 @enddefbuiltin
 
@@ -27222,7 +27363,7 @@ vec_t __builtin_galois_field_mult_xts (vec_t, vec_t);
 
 Future ISA of the PowerPC may add new instructions for accelerating SHA
 hash function. GCC provides support for these new instructions through the
-following built-in functions.
+following built-in functions. The __dmr2048 type is a 2048 bit integer type.
 
 @smallexample
 void __builtin_dmsha2hash (__dmr1024*, __dmr1024*, uint1);
@@ -27248,6 +27389,12 @@ void __builtin_dmxxshake128pad (__dmr1024*, vec_t, uint1);
 void __builtin_dmxxsha384512pad (__dmr1024*, vec_t);
 
 void __builtin_dmxxsha224256pad (__dmr1024*, vec_t);
+
+void __builtin_dmsha3hash (__dmr2048*, uint5);
+
+void __builtin_dmsha3dw (__dmr2048*);
+
+void __builtin_dmcryshash (__dmr2048*);
 @end smallexample
 
 @subsubheading PowerPC Vector Integer Multiply High Built-in Functions
@@ -29609,6 +29756,9 @@ Intel Core i7 Diamond Rapids CPU.
 
 @item novalake
 Intel Core i7 Nova Lake CPU.
+
+@item coralrapids
+Intel Core i7 Coral Rapids CPU.
 
 @item bonnell
 Intel Atom Bonnell CPU.
@@ -31980,6 +32130,18 @@ template <> int foo <int> () @{ return 43; @} // Error
 @};
 @end smallexample
 
+@cindex @code{structural_type} type attribute
+@item structural_type
+The @code{structural_type} attribute can be applied to a class type.
+It overrides for the given type the definition of structural types
+in C++ [temp.param], so that it doesn't require that all base classes
+and non-static data members are public.  All other requirements on
+structural types are kept intact, so the class types still have to be
+literal class types with no mutable non-static data members and that
+all base classes and non-static data members have structural types or
+arrays thereof.  This attribute is primarily meant for standard library
+class templates which are declared to be structural types by fiat
+in C++26.
 @end table
 
 @node Function Multiversioning

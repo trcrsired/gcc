@@ -157,9 +157,13 @@ struct direct_internal_fn_info
      same number of elements.  E.g. we can vectorize an IFN_SQRT on
      floats as an IFN_SQRT on vectors of N floats.
 
-     This only needs 1 bit, but occupies the full 16 to ensure a nice
+     This only needs 1 bit, but occupies the full 8 to ensure a nice
      layout.  */
-  unsigned int vectorizable : 16;
+  unsigned int vectorizable : 8;
+  /* The minimum and maximum number of arguments of a call to the
+     function.  */
+  unsigned int nargs_min : 4;
+  unsigned int nargs_max : 4;
 };
 
 extern const direct_internal_fn_info direct_internal_fn_array[IFN_LAST + 1];
@@ -193,6 +197,16 @@ direct_internal_fn (internal_fn fn)
   return direct_internal_fn_array[fn];
 }
 
+/* Return true if a call to FN can have NARGS arguments.  FN must satisfy
+   direct_internal_fn_p.  */
+
+inline bool
+direct_internal_fn_nargs_ok_p (internal_fn fn, unsigned int nargs)
+{
+  const direct_internal_fn_info &info = direct_internal_fn (fn);
+  return nargs >= info.nargs_min && nargs <= info.nargs_max;
+}
+
 extern tree_pair direct_internal_fn_types (internal_fn, tree, tree *);
 extern tree_pair direct_internal_fn_types (internal_fn, gcall *);
 extern bool direct_internal_fn_supported_p (internal_fn, tree_pair,
@@ -222,6 +236,8 @@ extern bool widening_fn_p (code_helper);
 extern bool widening_evenodd_fn_p (code_helper);
 
 extern bool set_edom_supported_p (void);
+extern bool check_internal_fn_args (location_t, internal_fn, unsigned int,
+				    const tree *);
 
 extern internal_fn get_conditional_internal_fn (tree_code);
 extern internal_fn get_conditional_internal_fn (internal_fn);
@@ -290,8 +306,16 @@ extern void expand_BSWAP (internal_fn, gcall *);
 extern void expand_BITREVERSE (internal_fn, gcall *);
 extern void expand_CLMUL (internal_fn, gcall *);
 extern void expand_CLMUL_WIDEN (internal_fn, gcall *);
+extern void expand_BITCOMPRESS (internal_fn, gcall *);
+extern void expand_BITEXPAND (internal_fn, gcall *);
+extern void expand_COND_VEC_CMP (internal_fn, gcall *);
+extern void expand_COND_LEN_VEC_CMP (internal_fn, gcall *);
+
+extern bool expand_cond_vec_cmp_p (tree_code, tree, tree, tree);
+extern bool expand_cond_len_vec_cmp_p (tree_code, tree, tree, tree, tree, tree);
 
 extern bool vectorized_internal_fn_supported_p (internal_fn, tree);
+extern bool ter_replaceable_internal_fn_p (gimple *);
 
 enum {
   ATOMIC_OP_FETCH_CMP_0_EQ = 0,

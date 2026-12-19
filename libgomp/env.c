@@ -52,6 +52,7 @@
 # endif
 #endif
 #include <errno.h>
+#include <assert.h>
 #include "thread-stacksize.h"
 
 #ifndef HAVE_STRTOULL
@@ -119,7 +120,7 @@ unsigned int gomp_num_teams_var;
 int gomp_nteams_var;
 int gomp_teams_thread_limit_var;
 bool gomp_display_affinity_var;
-char *gomp_affinity_format_var = "level %L thread %i affinity %A";
+char *gomp_affinity_format_var = (char *) "level %L thread %i affinity %A";
 size_t gomp_affinity_format_len;
 enum gomp_runtime_usm_t gomp_runtime_usm_var = GOMP_RUNTIME_USM_DISABLED;
 char *goacc_device_type;
@@ -201,7 +202,7 @@ parse_schedule (const char *env, const char *val, void *const params[])
 
   if (monotonic == 1
       || (monotonic == 0 && *schedule == GFS_STATIC))
-    *schedule |= GFS_MONOTONIC;
+    *schedule = (enum gomp_schedule_type) (*schedule | GFS_MONOTONIC);
 
   while (isspace ((unsigned char) *val))
     ++val;
@@ -227,7 +228,7 @@ parse_schedule (const char *env, const char *val, void *const params[])
   if (*end != '\0')
     goto invalid;
 
-  if ((int)value != value)
+  if ((unsigned long) (int) value != value)
     goto invalid;
 
   if (value == 0 && (*schedule & ~GFS_MONOTONIC) != GFS_STATIC)
@@ -387,7 +388,8 @@ parse_unsigned_long_list (const char *env, const char *val,
 		{
 		  unsigned long *n;
 		  nalloced = nalloced ? nalloced * 2 : 16;
-		  n = realloc (values, nalloced * sizeof (unsigned long));
+		  n = (unsigned long *) realloc
+		    (values, nalloced * sizeof (unsigned long));
 		  if (n == NULL)
 		    {
 		      free (values);
@@ -473,7 +475,8 @@ parse_target_offload (const char *env, const char *val, void *const params[])
     ++val;
   if (new_offload != -1 && *val == '\0')
     {
-      *(enum gomp_target_offload_t *) params[0] = new_offload;
+      *(enum gomp_target_offload_t *) params[0]
+	= (enum gomp_target_offload_t) new_offload;
       return true;
     }
 
@@ -495,7 +498,7 @@ parse_bind_var (const char *env, const char *val, void *const params[])
   int i;
   static struct proc_bind_kinds
   {
-    const char name[7];
+    const char name[8];
     const char len;
     omp_proc_bind_t kind;
   } kinds[] =
@@ -545,7 +548,7 @@ parse_bind_var (const char *env, const char *val, void *const params[])
 		{
 		  char *n;
 		  nalloced = nalloced ? nalloced * 2 : 16;
-		  n = realloc (values, nalloced);
+		  n = (char *) realloc (values, nalloced);
 		  if (n == NULL)
 		    {
 		      free (values);
@@ -1322,7 +1325,7 @@ parse_affinity (bool ignore)
 /* These are reminders to add new allocators to parse_allocator.  */
 _Static_assert (GOMP_OMP_PREDEF_ALLOC_MAX == omp_thread_mem_alloc);
 _Static_assert (GOMP_OMPX_PREDEF_ALLOC_MAX == ompx_gnu_managed_mem_alloc);
-_Static_assert (GOMP_OMP_PREDEF_MEMSPACE_MAX == omp_low_lat_mem_space);
+_Static_assert (GOMP_OMP_PREDEF_MEMSPACE_MAX == omp_cgroup_mem_space);
 _Static_assert (GOMP_OMPX_PREDEF_MEMSPACE_MAX == ompx_gnu_managed_mem_space);
 
 /* Parse the OMP_ALLOCATOR environment variable and return the value.  */
@@ -1365,6 +1368,7 @@ parse_allocator (const char *env, const char *val, void *const params[])
   C (omp_const_mem_space, true)
   C (omp_high_bw_mem_space, true)
   C (omp_low_lat_mem_space, true)
+  C (omp_cgroup_mem_space, true)
   C (ompx_gnu_managed_mem_space, true)
 #undef C
   else
@@ -1379,7 +1383,8 @@ parse_allocator (const char *env, const char *val, void *const params[])
 	    ++ntraits;
 	  ++cp;
 	}
-      traits = gomp_alloca (ntraits * sizeof (omp_alloctrait_t));
+      traits = (omp_alloctrait_t *) gomp_alloca (ntraits
+						 * sizeof (omp_alloctrait_t));
       size_t n = 0;
       while (*val != '\0')
 	{
@@ -1481,6 +1486,8 @@ parse_allocator (const char *env, const char *val, void *const params[])
 	case omp_const_mem_space: *ret = omp_const_mem_alloc; break;
 	case omp_high_bw_mem_space: *ret = omp_high_bw_mem_alloc; break;
 	case omp_low_lat_mem_space: *ret = omp_low_lat_mem_alloc; break;
+	case omp_cgroup_mem_space: *ret = omp_cgroup_mem_alloc; break;
+	case ompx_gnu_managed_mem_space: *ret = ompx_gnu_managed_mem_alloc; break;
 	default: __builtin_unreachable ();
       }
   while (isspace ((unsigned char) *val))
@@ -1489,7 +1496,8 @@ parse_allocator (const char *env, const char *val, void *const params[])
     {
       if (ntraits)
 	{
-	  *ret = omp_init_allocator (*ret, ntraits, traits);
+	  assert (memspace);
+	  *ret = omp_init_allocator ((omp_memspace_handle_t) *ret, ntraits, traits);
 	  if (*ret == omp_null_allocator)
 	    {
 	      gomp_error ("Allocator of environment variable %.*s cannot be "
@@ -1549,7 +1557,7 @@ parse_gomp_openacc_dim (void)
 
       errno = 0;
       val = strtol (pos, &eptr, 10);
-      if (errno || eptr == pos || val < 0 || (unsigned)val != val)
+      if (errno || eptr == pos || val < 0 || val > INT_MAX)
 	break;
 
       goacc_default_dims[i] = (int)val;
@@ -1627,7 +1635,7 @@ print_proc_bind (char proc_bind_var, unsigned long len, char **list,
       fputs ("SPREAD", stderr);
       break;
     }
-  for (int i = 1; i < len; i++)
+  for (unsigned long i = 1; i < len; i++)
     switch ((*list)[i])
       {
       case omp_proc_bind_master:
@@ -1664,7 +1672,7 @@ static const struct envvar
 {
   const char *name;
   int name_len;
-  uint8_t flag_vars[3];
+  enum gomp_icvs flag_vars[3];
   uint8_t flag;
   bool (*parse_func) (const char *, const char *, void *const[]);
 } envvars[] = {
@@ -1729,7 +1737,7 @@ static const struct envvar
 
 static const struct host_envvar
 {
-  unsigned char flag_var;
+  enum gomp_icvs flag_var;
   void *dest[3];
   int type_code;
 } host_envvars[] = {
@@ -1771,7 +1779,6 @@ static void
 print_device_specific_icvs (int icv_code)
 {
   struct gomp_icv_list *list = gomp_initial_icv_list;
-  int i;
   char dev_num[INT_MAX_STR_LEN + 1];
 
   while (list != NULL)
@@ -1817,7 +1824,7 @@ print_device_specific_icvs (int icv_code)
 	    break;
 	  fprintf (stderr, "  [%d] OMP_NUM_THREADS = '%lu", list->device_num,
 		   list->icvs.nthreads_var);
-	  for (i = 1; i < list->icvs.nthreads_var_list_len; i++)
+	  for (unsigned long i = 1; i < list->icvs.nthreads_var_list_len; i++)
 	    fprintf (stderr, ",%lu", list->icvs.nthreads_var_list[i]);
 	  fputs ("'\n", stderr);
 	  break;
@@ -1851,7 +1858,6 @@ print_device_specific_icvs (int icv_code)
 void
 omp_display_env (int verbose)
 {
-  int i;
   struct gomp_icv_list *dev
     = gomp_get_initial_icv_item (GOMP_DEVICE_NUM_FOR_DEV);
   struct gomp_icv_list *all
@@ -1883,14 +1889,14 @@ omp_display_env (int verbose)
 
   fprintf (stderr, "  [host] OMP_NUM_THREADS = '%lu",
 	   none->icvs.nthreads_var);
-  for (i = 1; i < none->icvs.nthreads_var_list_len; i++)
+  for (unsigned long i = 1; i < none->icvs.nthreads_var_list_len; i++)
     fprintf (stderr, ",%lu", none->icvs.nthreads_var_list[i]);
   fputs ("'\n", stderr);
   if (all != NULL && gomp_get_icv_flag (all->flags, GOMP_ICV_NTHREADS))
     {
       fprintf (stderr, "  [all] OMP_NUM_THREADS = '%lu",
 	       all->icvs.nthreads_var);
-      for (i = 1; i < all->icvs.nthreads_var_list_len; i++)
+      for (unsigned long i = 1; i < all->icvs.nthreads_var_list_len; i++)
 	fprintf (stderr, ",%lu", all->icvs.nthreads_var_list[i]);
       fputs ("'\n", stderr);
     }
@@ -1898,7 +1904,7 @@ omp_display_env (int verbose)
     {
       fprintf (stderr, "  [device] OMP_NUM_THREADS = '%lu",
 	       dev->icvs.nthreads_var);
-      for (i = 1; i < dev->icvs.nthreads_var_list_len; i++)
+      for (unsigned long i = 1; i < dev->icvs.nthreads_var_list_len; i++)
 	fprintf (stderr, ",%lu", dev->icvs.nthreads_var_list[i]);
       fputs ("'\n", stderr);
     }
@@ -1929,7 +1935,7 @@ omp_display_env (int verbose)
   print_device_specific_icvs (GOMP_ICV_BIND);
 
   fputs ("  [host] OMP_PLACES = '", stderr);
-  for (i = 0; i < gomp_places_list_len; i++)
+  for (unsigned long i = 0; i < gomp_places_list_len; i++)
     {
       fputs ("{", stderr);
       gomp_affinity_print_place (gomp_places_list[i]);
@@ -2018,6 +2024,9 @@ omp_display_env (int verbose)
   fprintf (stderr, "  [host] OMP_ALLOCATOR = '");
   switch (gomp_def_allocator)
     {
+/* These are reminders to add new allocators here as well.  */
+_Static_assert (GOMP_OMP_PREDEF_ALLOC_MAX == omp_thread_mem_alloc);
+_Static_assert (GOMP_OMPX_PREDEF_ALLOC_MAX == ompx_gnu_managed_mem_alloc);
 #define C(v) case v: fputs (#v, stderr); break;
     C (omp_default_mem_alloc)
     C (omp_large_cap_mem_alloc)
@@ -2027,6 +2036,8 @@ omp_display_env (int verbose)
     C (omp_cgroup_mem_alloc)
     C (omp_pteam_mem_alloc)
     C (omp_thread_mem_alloc)
+    C (ompx_gnu_pinned_mem_alloc)
+    C (ompx_gnu_managed_mem_alloc)
 #undef C
     /* For an OMP_ALLOCATOR with traits, '' will be output.  */
     default:
@@ -2315,7 +2326,7 @@ cleanup_env (void)
   if (gomp_def_allocator_envvar != NULL)
     {
       free (gomp_def_allocator_envvar);
-      omp_destroy_allocator (gomp_def_allocator);
+      omp_destroy_allocator ((omp_allocator_handle_t) gomp_def_allocator);
     }
 }
 
@@ -2323,7 +2334,7 @@ static void __attribute__((constructor))
 initialize_env (void)
 {
   char **env;
-  int omp_var, dev_num = 0, dev_num_len = 0, i;
+  int dev_num = 0, dev_num_len = 0, i;
   bool ignore = false;
   char *env_val;
   void *params[3];
@@ -2355,7 +2366,7 @@ initialize_env (void)
 
        /* Name of the environment variable without suffix "OMP_".  */
        char *name = *env + sizeof ("OMP_") - 1;
-       for (omp_var = 0; omp_var < OMP_VAR_CNT; omp_var++)
+       for (size_t omp_var = 0; omp_var < OMP_VAR_CNT; omp_var++)
 	  {
 	    if (startswith (name, envvars[omp_var].name))
 	      {
@@ -2423,7 +2434,7 @@ initialize_env (void)
       }
 
   all = gomp_get_initial_icv_item (GOMP_DEVICE_NUM_FOR_ALL);
-  for (omp_var = 0; omp_var < OMP_HOST_VAR_CNT; omp_var++)
+  for (size_t omp_var = 0; omp_var < OMP_HOST_VAR_CNT; omp_var++)
     {
       if (none != NULL
 	  && gomp_get_icv_flag (none->flags, host_envvars[omp_var].flag_var))
@@ -2495,7 +2506,8 @@ initialize_env (void)
       const char *env = getenv ("OMP_NESTED");
 
       /* OMP_NESTED is deprecated in OpenMP 5.0.  */
-      if (parse_boolean ("OMP_NESTED", env, (void *[]) {&nested}))
+      void *const nested_params[] = {&nested};
+      if (parse_boolean ("OMP_NESTED", env, nested_params))
 	gomp_global_icv.max_active_levels_var
 	  = nested ? gomp_supported_active_levels : 1;
       else if (gomp_nthreads_var_list_len > 1 || gomp_bind_var_list_len > 1)
@@ -2581,10 +2593,12 @@ initialize_env (void)
   if (!(none != NULL && gomp_get_icv_flag (none->flags, GOMP_ICV_STACKSIZE)))
     {
       const char *env = getenv ("GOMP_STACKSIZE");
-      if (env != NULL
-	  && parse_stacksize ("GOMP_STACKSIZE", env,
-			      (void *[]) {&none->icvs.stacksize}))
-	gomp_set_icv_flag (&none->flags, GOMP_ICV_STACKSIZE);
+      if (env != NULL)
+	{
+	  void *const stacksize_params[] = {&none->icvs.stacksize};
+	  if (parse_stacksize ("GOMP_STACKSIZE", env, stacksize_params))
+	    gomp_set_icv_flag (&none->flags, GOMP_ICV_STACKSIZE);
+	}
     }
   if (none != NULL && gomp_get_icv_flag (none->flags, GOMP_ICV_STACKSIZE))
     stacksize = none->icvs.stacksize;
@@ -2602,7 +2616,7 @@ initialize_env (void)
 #ifdef PTHREAD_STACK_MIN
       if (err == EINVAL)
 	{
-	  if (stacksize < PTHREAD_STACK_MIN)
+	  if (stacksize < (unsigned long) PTHREAD_STACK_MIN)
 	    gomp_error ("Stack size less than minimum of %luk",
 			PTHREAD_STACK_MIN / 1024ul
 			+ (PTHREAD_STACK_MIN % 1024 != 0));
@@ -2624,8 +2638,8 @@ initialize_env (void)
 
   /* OpenACC.  */
 
-  if (!parse_int ("ACC_DEVICE_NUM", getenv ("ACC_DEVICE_NUM"),
-		  (void *[]) {&goacc_device_num, (void *) true}))
+  void *const adn_params[] = {&goacc_device_num, (void *) true};
+  if (!parse_int ("ACC_DEVICE_NUM", getenv ("ACC_DEVICE_NUM"), adn_params))
     goacc_device_num = 0;
 
   parse_acc_device_type ();

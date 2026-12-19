@@ -583,6 +583,18 @@ rs6000_target_modify_macros (bool define_p, HOST_WIDE_INT flags)
   if ((flags & OPTION_MASK_FLOAT128_HW) != 0)
     rs6000_define_or_undefine_macro (define_p, "__FLOAT128_HARDWARE__");
 
+  /* 16-bit floating point support.  */
+  if ((flags & OPTION_MASK_FLOAT16) != 0)
+    {
+      rs6000_define_or_undefine_macro (define_p, "__FLOAT16__");
+      rs6000_define_or_undefine_macro (define_p, "__BFLOAT16__");
+
+      if ((flags & OPTION_MASK_P9_VECTOR) != 0)
+	rs6000_define_or_undefine_macro (define_p, "__FLOAT16_HW__");
+
+      if ((flags & OPTION_MASK_POWER10) != 0)
+	rs6000_define_or_undefine_macro (define_p, "__BFLOAT16_HW__");
+    }
   /* Tell the user if we are targeting CELL.  */
   if (rs6000_cpu == PROCESSOR_CELL)
     rs6000_define_or_undefine_macro (define_p, "__PPU__");
@@ -1948,14 +1960,14 @@ altivec_resolve_overloaded_builtin (location_t loc, tree fndecl,
 	 matching further down.  */
       if (POINTER_TYPE_P (decl_type)
 	  && POINTER_TYPE_P (type)
-	  && TYPE_QUALS (TREE_TYPE (type)) != 0)
+	  && TYPE_QUALS (TREE_TYPE (type)).nonempty_p ())
 	{
 	  if (TYPE_READONLY (TREE_TYPE (type))
 	      && !TYPE_READONLY (TREE_TYPE (decl_type)))
 	    warning (0, "passing argument %d of %qE discards %qs "
 		     "qualifier from pointer target type", n + 1, fndecl,
 		     "const");
-	  type = build_qualified_type (TREE_TYPE (type), 0);
+	  type = build_qualified_type (TREE_TYPE (type), TYPE_UNQUALIFIED);
 	  type = build_pointer_type (type);
 	  arg = c_fold_convert (type, arg);
 	}
@@ -1966,7 +1978,7 @@ altivec_resolve_overloaded_builtin (location_t loc, tree fndecl,
 	  && POINTER_TYPE_P (type)
 	  && TYPE_READONLY (TREE_TYPE (type)))
 	{
-	  type = build_qualified_type (TREE_TYPE (type), 0);
+	  type = build_qualified_type (TREE_TYPE (type), TYPE_UNQUALIFIED);
 	  type = build_pointer_type (type);
 	  arg = c_fold_convert (type, arg);
 	}

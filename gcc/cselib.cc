@@ -1765,6 +1765,48 @@ add_mem_for_addr (cselib_val *addr_elt, cselib_val *mem_elt, rtx x)
     }
 }
 
+/* Return the canonical value for the address of X, which is a MEM rtx.
+   If CREATE, make a new value for the address if we haven't seen it
+   before.  Return null if cselib does not record X or if the address
+   has no value.  */
+
+static cselib_val *
+cselib_lookup_mem_addr (rtx x, int create)
+{
+  machine_mode mode = GET_MODE (x);
+
+  if (MEM_VOLATILE_P (x) || mode == BLKmode
+      || !cselib_record_memory
+      || (FLOAT_MODE_P (mode) && flag_float_store))
+    return NULL;
+
+  machine_mode addr_mode = GET_MODE (XEXP (x, 0));
+  if (addr_mode == VOIDmode)
+    addr_mode = Pmode;
+
+  /* Look up the value for the address.  */
+  cselib_val *addr = cselib_lookup (XEXP (x, 0), addr_mode, create, mode);
+  return addr ? canonical_cselib_val (addr) : NULL;
+}
+
+/* Return true if V has a memory location at address ADDR in address
+   space AS.  */
+
+static bool
+cselib_has_mem_loc_p (cselib_val *v, cselib_val *addr, addr_space_t as)
+{
+  for (elt_loc_list *l = v->locs; l; l = l->next)
+    if (MEM_P (l->loc) && MEM_ADDR_SPACE (l->loc) == as)
+      {
+	/* add_mem_for_addr gives each memory location a VALUE address.  */
+	rtx loc_addr = XEXP (l->loc, 0);
+	gcc_checking_assert (GET_CODE (loc_addr) == VALUE);
+	if (canonical_cselib_val (CSELIB_VAL_PTR (loc_addr)) == addr)
+	  return true;
+      }
+  return false;
+}
+
 /* Subroutine of cselib_lookup.  Return a value for X, which is a MEM rtx.
    If CREATE, make a new one if we haven't seen it before.  */
 
@@ -1772,37 +1814,21 @@ static cselib_val *
 cselib_lookup_mem (rtx x, int create)
 {
   machine_mode mode = GET_MODE (x);
-  machine_mode addr_mode;
   cselib_val **slot;
   cselib_val *addr;
   cselib_val *mem_elt;
 
-  if (MEM_VOLATILE_P (x) || mode == BLKmode
-      || !cselib_record_memory
-      || (FLOAT_MODE_P (mode) && flag_float_store))
-    return 0;
-
-  addr_mode = GET_MODE (XEXP (x, 0));
-  if (addr_mode == VOIDmode)
-    addr_mode = Pmode;
-
-  /* Look up the value for the address.  */
-  addr = cselib_lookup (XEXP (x, 0), addr_mode, create, mode);
+  addr = cselib_lookup_mem_addr (x, create);
   if (! addr)
     return 0;
-  addr = canonical_cselib_val (addr);
 
   /* Find a value that describes a value of our mode at that address.  */
-  addr_space_t as = MEM_ADDR_SPACE (x);
   for (elt_list *l = addr->addr_list; l; l = l->next)
-    if (GET_MODE (l->elt->val_rtx) == mode)
+    if (GET_MODE (l->elt->val_rtx) == mode
+	&& cselib_has_mem_loc_p (l->elt, addr, MEM_ADDR_SPACE (x)))
       {
-	for (elt_loc_list *l2 = l->elt->locs; l2; l2 = l2->next)
-	  if (MEM_P (l2->loc) && MEM_ADDR_SPACE (l2->loc) == as)
-	    {
-	      promote_debug_loc (l->elt->locs);
-	      return l->elt;
-	    }
+	promote_debug_loc (l->elt->locs);
+	return l->elt;
       }
 
   if (! create)
@@ -1813,6 +1839,32 @@ cselib_lookup_mem (rtx x, int create)
   slot = cselib_find_slot (mode, x, mem_elt->hash, INSERT, VOIDmode);
   *slot = mem_elt;
   return mem_elt;
+}
+
+/* Add to VALUES the values that describe the contents of X, which is a MEM
+   rtx, in other modes of the same size.  Like cselib_lookup_mem, ignore
+   floating-point modes if -ffloat-store.  */
+
+void
+cselib_lookup_mem_other_modes (rtx x, vec<cselib_val *> &values)
+{
+  cselib_val *addr = cselib_lookup_mem_addr (x, 0);
+  if (!addr)
+    return;
+
+  machine_mode mode = GET_MODE (x);
+  for (elt_list *l = addr->addr_list; l; l = l->next)
+    {
+      machine_mode val_mode = GET_MODE (l->elt->val_rtx);
+      if (val_mode != mode
+	  && known_eq (GET_MODE_SIZE (val_mode), GET_MODE_SIZE (mode))
+	  && !(FLOAT_MODE_P (val_mode) && flag_float_store)
+	  && cselib_has_mem_loc_p (l->elt, addr, MEM_ADDR_SPACE (x)))
+	{
+	  promote_debug_loc (l->elt->locs);
+	  values.safe_push (l->elt);
+	}
+    }
 }
 
 /* Search through the possible substitutions in P.  We prefer a non reg
@@ -3366,9 +3418,9 @@ cselib_process_insn (rtx_insn *insn)
   /* If this is a call instruction, forget anything stored in a
      call clobbered register, or, if this is not a const call, in
      memory.  */
-  if (CALL_P (insn))
+  if (auto call = dyn_cast<rtx_call_insn *> (insn))
     {
-      function_abi callee_abi = insn_callee_abi (insn);
+      function_abi callee_abi = insn_callee_abi (call);
       for (i = 0; i < FIRST_PSEUDO_REGISTER; i++)
 	{
 	  elt_list **l = &REG_VALUES (i);
@@ -3385,14 +3437,14 @@ cselib_process_insn (rtx_insn *insn)
       /* Since it is not clear how cselib is going to be used, be
 	 conservative here and treat looping pure or const functions
 	 as if they were regular functions.  */
-      if (RTL_LOOPING_CONST_OR_PURE_CALL_P (insn)
-	  || !(RTL_CONST_OR_PURE_CALL_P (insn)))
+      if (RTL_LOOPING_CONST_OR_PURE_CALL_P (call)
+	  || !(RTL_CONST_OR_PURE_CALL_P (call)))
 	cselib_invalidate_mem (callmem[0]);
       else
 	{
 	  /* For const/pure calls, invalidate any argument slots because
 	     they are owned by the callee.  */
-	  for (x = CALL_INSN_FUNCTION_USAGE (insn); x; x = XEXP (x, 1))
+	  for (x = CALL_INSN_FUNCTION_USAGE (call); x; x = XEXP (x, 1))
 	    if (GET_CODE (XEXP (x, 0)) == USE
 		&& MEM_P (XEXP (XEXP (x, 0), 0)))
 	      cselib_invalidate_mem (XEXP (XEXP (x, 0), 0));
@@ -3411,9 +3463,9 @@ cselib_process_insn (rtx_insn *insn)
 
   /* Look for any CLOBBERs in CALL_INSN_FUNCTION_USAGE, but only
      after we have processed the insn.  */
-  if (CALL_P (insn))
+  if (auto call = dyn_cast<rtx_call_insn *> (insn))
     {
-      for (x = CALL_INSN_FUNCTION_USAGE (insn); x; x = XEXP (x, 1))
+      for (x = CALL_INSN_FUNCTION_USAGE (call); x; x = XEXP (x, 1))
 	if (GET_CODE (XEXP (x, 0)) == CLOBBER)
 	  cselib_invalidate_rtx (XEXP (XEXP (x, 0), 0));
 

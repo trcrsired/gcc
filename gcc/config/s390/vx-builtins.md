@@ -348,6 +348,8 @@
   "TARGET_VX"
 {
    rtx null_vec = CONST0_RTX(<MODE>mode);
+   rtx tmp1 = gen_reg_rtx (<MODE>mode);
+   rtx tmp2 = gen_reg_rtx (<MODE>mode);
    machine_mode half_mode;
    switch (<MODE>mode)
    {
@@ -356,13 +358,13 @@
      case E_V2DImode: half_mode = V4SImode; break;
      default: gcc_unreachable ();
    }
-   s390_expand_vcond (operands[1], operands[1], null_vec,
+   s390_expand_vcond (tmp1, operands[1], null_vec,
 		      GE, operands[1], null_vec);
-   s390_expand_vcond (operands[2], operands[2], null_vec,
+   s390_expand_vcond (tmp2, operands[2], null_vec,
 		      GE, operands[2], null_vec);
    emit_insn (gen_rtx_SET (operands[0],
 			   gen_rtx_UNSPEC (half_mode,
-					   gen_rtvec (2, operands[1], operands[2]),
+					   gen_rtvec (2, tmp1, tmp2),
 					   UNSPEC_VEC_PACK_UNSIGNED_SATURATE)));
    DONE;
 })
@@ -1357,7 +1359,7 @@
 			   (const_int VSTRING_FLAG_ZS)]
 			  UNSPEC_VEC_VFEE))]
   "TARGET_VX"
-  "vfeez<bhfgq>s\t%v0,%v1,%v2,2"
+  "vfeez<bhfgq>\t%v0,%v1,%v2"
   [(set_attr "op_type" "VRR")])
 
 (define_expand "vfees<mode>"
@@ -2049,7 +2051,7 @@
      (set (match_operand:<TOINTVEC> 0 "register_operand" "=v")
 	  (gt:<TOINTVEC> (match_dup 1) (match_dup 2)))])
    (set (match_operand:SI 3 "memory_operand" "")
-	(unspec:SI [(reg:CCVIH CC_REGNUM)] UNSPEC_CC_TO_INT))]
+	(unspec:SI [(reg:CCVFH CC_REGNUM)] UNSPEC_CC_TO_INT))]
   "TARGET_VX")
 
 (define_expand "vec_cmphe<mode>_cc"
@@ -2198,7 +2200,7 @@
 		       (parallel [(const_int 0) (const_int 1) (const_int 2) (const_int 3)]))
 		      (match_operand:QI    2 "const_mask_operand" "C")]
 		     UNSPEC_NNPA_VCLFNHS_V8HI))]
-  "TARGET_NNPA"
+  "TARGET_NNPA && TARGET_VX"
   "vclfnh\t%v0,%v1,2,%2"
   [(set_attr "op_type" "VRR")])
 
@@ -2209,7 +2211,7 @@
 		       (parallel [(const_int 4) (const_int 5) (const_int 6) (const_int 7)]))
 		      (match_operand:QI    2 "const_mask_operand"  "C")]
 		     UNSPEC_NNPA_VCLFNLS_V8HI))]
-  "TARGET_NNPA"
+  "TARGET_NNPA && TARGET_VX"
   "vclfnl\t%v0,%v1,2,%2"
   [(set_attr "op_type" "VRR")])
 
@@ -2219,7 +2221,7 @@
 		      (match_operand:V4SF 2 "register_operand"    "v")
 		      (match_operand:QI   3 "const_mask_operand"  "C")]
 		     UNSPEC_NNPA_VCRNFS_V8HI))]
-  "TARGET_NNPA"
+  "TARGET_NNPA && TARGET_VX"
   "vcrnf\t%v0,%v1,%v2,%3,2"
   [(set_attr "op_type" "VRR")])
 
@@ -2228,7 +2230,7 @@
 	(unspec:V8HI [(match_operand:V8HI 1 "register_operand"    "v")
 		      (match_operand:QI   2 "const_mask_operand"  "C")]
 		     UNSPEC_NNPA_VCFN_V8HI))]
-  "TARGET_NNPA"
+  "TARGET_NNPA && TARGET_VX"
   "vcfn\t%v0,%v1,1,%2"
   [(set_attr "op_type" "VRR")])
 
@@ -2237,7 +2239,7 @@
 	(unspec:V8HI [(match_operand:V8HI 1 "register_operand"    "v")
 		      (match_operand:QI   2 "const_mask_operand"  "C")]
 		     UNSPEC_NNPA_VCNF_V8HI))]
-  "TARGET_NNPA"
+  "TARGET_NNPA && TARGET_VX"
   "vcnf\t%v0,%v1,%2,1"
   [(set_attr "op_type" "VRR")])
 

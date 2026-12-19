@@ -362,6 +362,12 @@ DEF_TUNE (X86_TUNE_USE_BT, "use_bt",
 	  | m_AMD_MULTIPLE | m_ZHAOXIN | m_GOLDMONT | m_GOLDMONT_PLUS
 	  | m_TREMONT | m_CORE_HYBRID | m_CORE_ATOM | m_C86_4G | m_GENERIC)
 
+/* X86_TUNE_AVOID_FALSE_DEP_FOR_BSR: Avoid false dependency for bsr
+   (and bsf when tzcnt is not used) instructions.  */
+DEF_TUNE (X86_TUNE_AVOID_FALSE_DEP_FOR_BSR, "avoid_false_dep_for_bsr",
+	  m_NEHALEM | m_SANDYBRIDGE | m_CORE_AVX2 | m_TREMONT | m_CORE_HYBRID
+	  | m_CORE_ATOM | m_ZNVER4 | m_ZNVER5 | m_ZNVER6 | m_GENERIC)
+
 /* X86_TUNE_AVOID_FALSE_DEP_FOR_BMI: Avoid false dependency
    for bit-manipulation instructions.  */
 DEF_TUNE (X86_TUNE_AVOID_FALSE_DEP_FOR_BMI, "avoid_false_dep_for_bmi",
@@ -378,6 +384,14 @@ DEF_TUNE (X86_TUNE_AVOID_FALSE_DEP_FOR_TZCNT, "avoid_false_dep_for_tzcnt",
    for blsi, blsr and blsmsk instructions.  */
 DEF_TUNE (X86_TUNE_AVOID_FALSE_DEP_FOR_BLS, "avoid_false_dep_for_bls",
 	  m_ZNVER5)
+
+/* X86_TUNE_AVOID_FALSE_DEP_FOR_XCHG: Avoid xchg reg,reg.  Each result of
+   a register swap really depends on only one of the inputs, but xchg
+   reg,reg makes both results wait for both inputs, so a swap can delay
+   the half whose input was ready early.  Emit the swap as three moves
+   through a free scratch register instead.  */
+DEF_TUNE (X86_TUNE_AVOID_FALSE_DEP_FOR_XCHG, "avoid_false_dep_for_xchg",
+	  m_CORE_ALL | m_CORE_HYBRID)
 
 /* X86_TUNE_ADJUST_UNROLL: This enables adjusting the unroll factor based
    on hardware capabilities. Bdver3 hardware has a loop buffer which makes
@@ -404,7 +418,7 @@ DEF_TUNE (X86_TUNE_EXPAND_ABS, "expand_abs",
 
 /* X86_TUNE_DISABLE_SETZUCC: Disable SETcc with ZU suffix. */
 DEF_TUNE (X86_TUNE_DISABLE_SETZUCC, "disable_setzucc",
-	  m_DIAMONDRAPIDS | m_NOVALAKE)
+	  m_DIAMONDRAPIDS | m_NOVALAKE | m_CORALRAPIDS)
 
 /* X86_TUNE_ENABLE_NDD_MEM: Enable memory form of NDD instructions.  */
 DEF_TUNE (X86_TUNE_ENABLE_NDD_MEM, "enable_ndd_mem", m_NONE)
@@ -542,7 +556,7 @@ DEF_TUNE (X86_TUNE_AVOID_4BYTE_PREFIXES, "avoid_4byte_prefixes",
 /* X86_TUNE_USE_GATHER_2PARTS: Use gather instructions for vectors with 2
    elements.  */
 DEF_TUNE (X86_TUNE_USE_GATHER_2PARTS, "use_gather_2parts",
-	  ~(m_ZNVER | m_CORE_HYBRID | m_DIAMONDRAPIDS
+	  ~(m_ZNVER | m_CORE_HYBRID | m_DIAMONDRAPIDS | m_CORALRAPIDS
 	    | m_YONGFENG | m_SHIJIDADAO | m_CORE_ATOM | m_GENERIC | m_GDS
 	    | m_C86_4G))
 
@@ -555,7 +569,7 @@ DEF_TUNE (X86_TUNE_USE_SCATTER_2PARTS, "use_scatter_2parts",
 /* X86_TUNE_USE_GATHER_4PARTS: Use gather instructions for vectors with 4
    elements.  */
 DEF_TUNE (X86_TUNE_USE_GATHER_4PARTS, "use_gather_4parts",
-	  ~(m_ZNVER | m_CORE_HYBRID | m_DIAMONDRAPIDS
+	  ~(m_ZNVER | m_CORE_HYBRID | m_DIAMONDRAPIDS | m_CORALRAPIDS
 	    | m_YONGFENG | m_SHIJIDADAO | m_CORE_ATOM | m_GENERIC | m_GDS
 	    | m_C86_4G))
 
@@ -585,7 +599,8 @@ DEF_TUNE (X86_TUNE_AVOID_128FMA_CHAINS, "avoid_fma_chains", m_ZNVER
 DEF_TUNE (X86_TUNE_AVOID_256FMA_CHAINS, "avoid_fma256_chains",
 	  m_ZNVER2 | m_ZNVER3 | m_ZNVER4 | m_ZNVER5  | m_ZNVER6 | m_CORE_HYBRID
 	  | m_SAPPHIRERAPIDS | m_GRANITERAPIDS | m_GRANITERAPIDS_D
-	  | m_DIAMONDRAPIDS | m_CORE_ATOM | m_GENERIC | m_C86_4G)
+	  | m_DIAMONDRAPIDS | m_CORALRAPIDS | m_CORE_ATOM | m_GENERIC
+	  | m_C86_4G)
 
 /* X86_TUNE_AVOID_512FMA_CHAINS: Avoid creating loops with tight 512bit or
    smaller FMA chain.  */

@@ -261,7 +261,7 @@ lhd_tree_dump_dump_tree (void *di ATTRIBUTE_UNUSED, tree t ATTRIBUTE_UNUSED)
 /* lang_hooks.tree_dump.type_qual:  Determine type qualifiers in a
    language-specific way.  */
 
-int
+qualifier_set
 lhd_tree_dump_type_quals (const_tree t)
 {
   return TYPE_QUALS (t);
@@ -696,6 +696,20 @@ tree
 lhd_omp_map_array_section (location_t, tree)
 {
   return error_mark_node;
+}
+
+/* Return true if DECL is a pointer variable (for the purpose of
+   implicit mapping).  */
+
+bool
+lhd_omp_pointer_p (tree decl)
+{
+  tree type = TREE_TYPE (decl);
+  if (TREE_CODE (type) == POINTER_TYPE
+      || (TREE_CODE (type) == REFERENCE_TYPE
+	  && (TREE_CODE (TREE_TYPE (type)) == POINTER_TYPE)))
+    return true;
+  return false;
 }
 
 /* Return true if DECL is a scalar variable (for the purpose of

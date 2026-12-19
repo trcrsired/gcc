@@ -165,7 +165,7 @@ read_vector_array (vec_info *vinfo,
 		   bool need_zeroing, tree mask)
 {
   tree vect_type, vect, vect_name, tmp, tmp_name, array_ref;
-  gimple *new_stmt;
+  gassign *new_stmt;
 
   gcc_assert (TREE_CODE (TREE_TYPE (array)) == ARRAY_TYPE);
   vect_type = TREE_TYPE (TREE_TYPE (array));
@@ -227,7 +227,7 @@ create_array_ref (tree type, tree ptr, tree alias_ptr_type)
 
   mem_ref = build2 (MEM_REF, type, ptr, build_int_cst (alias_ptr_type, 0));
   /* Arrays have the same alignment as their type.  */
-  set_ptr_info_alignment (ptr, TYPE_ALIGN_UNIT (type), 0);
+  set_ssa_name_alignment (ptr, TYPE_ALIGN_UNIT (type), 0);
   return mem_ref;
 }
 
@@ -414,7 +414,7 @@ vect_stmt_relevant_p (stmt_vec_info stmt_info, loop_vec_info loop_vinfo,
 	      gcc_assert (gimple_code (USE_STMT (use_p)) == GIMPLE_PHI);
 
               *live_p = true;
-	      LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo) = true;
+	      LOOP_VINFO_HAS_LIVE_STMT_P (loop_vinfo) = true;
 	    }
 	}
     }
@@ -710,6 +710,15 @@ vect_mark_stmts_to_be_vectorized (loop_vec_info loop_vinfo, bool *fatal)
 		return opt_result::failure_at
 		  (*si, "not vectorized: unhandled relevant PHI: %G", *si);
 	      vect_mark_relevant (&worklist, phi_info, relevant, live_p);
+
+	      /* Repair live linear inductions on early exits.  */
+	      if (live_p
+		  && LOOP_VINFO_EARLY_BREAKS (loop_vinfo)
+		  && STMT_VINFO_DEF_TYPE (phi_info) == vect_induction_def
+		  && (STMT_VINFO_LOOP_PHI_EVOLUTION_TYPE (phi_info)
+		      == vect_step_op_add))
+		LOOP_VINFO_EARLY_BREAKS_LIVE_IVS (loop_vinfo).safe_push
+		  (phi_info);
 	    }
 	}
       for (si = gsi_after_labels (bb); !gsi_end_p (si); gsi_next (&si))
@@ -1387,10 +1396,65 @@ vectorizable_internal_function (combined_fn cfn, tree fndecl,
 static tree permute_vec_elements (vec_info *, tree, tree, tree, stmt_vec_info,
 				  gimple_stmt_iterator *);
 
-/* Check whether a load or store statement in the loop described by
-   LOOP_VINFO is possible in a loop using partial vectors.  This is
-   testing whether the vectorizer pass has the appropriate support,
-   as well as whether the target does.
+enum vect_load_store_partial_vector_style {
+  vect_load_store_partial_vectors_none,
+  vect_load_store_partial_vectors_mask,
+  vect_load_store_partial_vectors_len
+};
+
+/* If target supports vector load/store (determined by IS_LOAD) with length for
+   VECTYPE, return VECT_LOAD_STORE_PARTIAL_VECTORS_LEN; otherwise, if it
+   supports vector masked load/store for mode for VECTYPE, return
+   VECT_LOAD_STORE_PARTIAL_VECTORS_MASK; otherwise, return
+   VECT_LOAD_STORE_PARTIAL_VECTORS_NONE.  If load/store with length or mask is
+   supported and ELSVALS is not null, store the possible else values in the
+   vector it points to.  Unless FACTOR is null, *FACTOR is set to the number of
+   separate subelements that each element of VECTYPE should be split into.
+   (This is always 1 except in the case of VECT_LOAD_STORE_PARTIAL_VECTORS_LEN
+   when the machine mode of VECTYPE can only be supported by using a length in
+   bytes instead of a length in lanes.)
+ */
+static enum vect_load_store_partial_vector_style
+vect_get_load_store_partial_vector_style (tree vectype, bool is_load,
+					  unsigned *factor = nullptr,
+					  vec<int> *elsvals = nullptr)
+{
+  machine_mode vecmode = TYPE_MODE (vectype);
+
+  /* TYPE_MODE tries to map vector modes that are unsupported by the target to
+     same-sized scalar modes, so reject scalar modes here.  */
+  if (VECTOR_MODE_P (vecmode))
+    {
+      machine_mode mask_mode, vmode;
+      if (get_len_load_store_mode (vecmode, is_load, nullptr, elsvals)
+	    .exists (&vmode))
+	{
+	  if (factor)
+	    *factor = (vecmode == vmode) ? 1 : GET_MODE_UNIT_SIZE (vecmode);
+	  return vect_load_store_partial_vectors_len;
+	}
+
+      if (factor)
+	*factor = 1;
+
+      if (targetm.vectorize.get_mask_mode (vecmode).exists (&mask_mode)
+	  && can_vec_mask_load_store_p (vecmode, mask_mode, is_load, NULL,
+					elsvals))
+	return vect_load_store_partial_vectors_mask;
+    }
+
+  if (dump_enabled_p ())
+    dump_printf_loc (MSG_NOTE, vect_location,
+		     "the target doesn't have the appropriate partial"
+		     " vector %s for vector data type %T.\n",
+		     is_load ? "load" : "store", vectype);
+  return vect_load_store_partial_vectors_none;
+}
+
+/* Check whether a load or store statement in the loop or SLP region described
+   by VINFO is possible using partial vectors.  This is testing whether the
+   vectorizer pass has the appropriate support, as well as whether the target
+   does.
 
    VLS_TYPE says whether the statement is a load or store and VECTYPE
    is the type of the vector being loaded or stored.  SLP_NODE is the SLP
@@ -1401,27 +1465,39 @@ static tree permute_vec_elements (vec_info *, tree, tree, tree, stmt_vec_info,
    its arguments.  If the load or store is conditional, SCALAR_MASK is the
    condition under which it occurs.
 
-   Clear LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P if a loop using partial
-   vectors is not supported, otherwise record the required rgroup control
-   types.
+   Return false if a loop or SLP vectorization using partial vectors is not
+   supported, otherwise record the required rgroup control types.
 
    If partial vectors can be used and ELSVALS is nonzero the supported
    else values will be added to the vector ELSVALS points to.  */
 
-static void
-check_load_store_for_partial_vectors (loop_vec_info loop_vinfo, tree vectype,
+static bool
+check_load_store_for_partial_vectors (vec_info *vinfo, tree vectype,
 				      slp_tree slp_node,
 				      vec_load_store_type vls_type,
-				      int group_size,
+				      unsigned int group_size,
 				      vect_load_store_data *ls,
 				      slp_tree mask_node,
 				      vec<int> *elsvals = nullptr)
 {
+  loop_vec_info loop_vinfo = dyn_cast<loop_vec_info> (vinfo);
   vect_memory_access_type memory_access_type = ls->memory_access_type;
+
+  /* For SLP vectorization, we cannot use partial vectors if the
+     group could be wider than the vector type (e.g.  8 lanes of VNx4SI).  */
+  poly_uint64 nunits = TYPE_VECTOR_SUBPARTS (vectype);
+  if (!loop_vinfo && maybe_gt (SLP_TREE_LANES (slp_node), nunits))
+    return false;
+
+  /* FORNOW.  We do not support partial vector loads in combination with
+     explicit realignment.  */
+  if (ls->alignment_support_scheme != dr_aligned
+      && ls->alignment_support_scheme != dr_unaligned_supported)
+    return false;
 
   /* Invariant loads need no special support.  */
   if (memory_access_type == VMAT_INVARIANT)
-    return;
+    return true;
 
   /* Figure whether the mask is uniform.  scalar_mask is used to
      populate the scalar_cond_masked_set.  */
@@ -1440,9 +1516,7 @@ check_load_store_for_partial_vectors (loop_vec_info loop_vinfo, tree vectype,
 	  scalar_mask = def;
       }
 
-  unsigned int nvectors = vect_get_num_copies (loop_vinfo, slp_node);
-  vec_loop_masks *masks = &LOOP_VINFO_MASKS (loop_vinfo);
-  vec_loop_lens *lens = &LOOP_VINFO_LENS (loop_vinfo);
+  unsigned int nvectors = vect_get_num_copies (vinfo, slp_node);
   machine_mode vecmode = TYPE_MODE (vectype);
   bool is_load = (vls_type == VLS_LOAD);
   if (memory_access_type == VMAT_LOAD_STORE_LANES)
@@ -1453,10 +1527,11 @@ check_load_store_for_partial_vectors (loop_vec_info loop_vinfo, tree vectype,
 						elsvals)
 		   : vect_store_lanes_supported (vectype, group_size, true));
       if (ifn == IFN_MASK_LEN_LOAD_LANES || ifn == IFN_MASK_LEN_STORE_LANES)
-	vect_record_loop_len (loop_vinfo, lens, nvectors, vectype, 1);
+	vect_record_len (vinfo, nvectors, vectype, 1,
+			 SLP_TREE_LANES (slp_node));
       else if (ifn == IFN_MASK_LOAD_LANES || ifn == IFN_MASK_STORE_LANES)
-	vect_record_loop_mask (loop_vinfo, masks, nvectors, vectype,
-			       scalar_mask);
+	vect_record_mask (vinfo, nvectors, vectype, scalar_mask,
+			  SLP_TREE_LANES (slp_node));
       else
 	{
 	  if (dump_enabled_p ())
@@ -1464,9 +1539,9 @@ check_load_store_for_partial_vectors (loop_vec_info loop_vinfo, tree vectype,
 			     "can't operate on partial vectors because"
 			     " the target doesn't have an appropriate"
 			     " load/store-lanes instruction.\n");
-	  LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	  return false;
 	}
-      return;
+      return true;
     }
 
   if (mat_gather_scatter_p (memory_access_type))
@@ -1498,14 +1573,15 @@ check_load_store_for_partial_vectors (loop_vec_info loop_vinfo, tree vectype,
 						  memory_type,
 						  off_vectype, scale,
 						  elsvals))
-	vect_record_loop_len (loop_vinfo, lens, nvectors, vectype, 1);
+	vect_record_len (vinfo, nvectors, vectype, 1,
+			 SLP_TREE_LANES (slp_node));
       else if (internal_gather_scatter_fn_supported_p (ifn, vectype,
 						       memory_type,
 						       off_vectype, scale,
 						       elsvals)
 	       || memory_access_type == VMAT_GATHER_SCATTER_LEGACY)
-	vect_record_loop_mask (loop_vinfo, masks, nvectors, vectype,
-			       scalar_mask);
+	vect_record_mask (vinfo, nvectors, vectype, scalar_mask,
+			  SLP_TREE_LANES (slp_node));
       else
 	{
 	  if (dump_enabled_p ())
@@ -1513,9 +1589,9 @@ check_load_store_for_partial_vectors (loop_vec_info loop_vinfo, tree vectype,
 			     "can't operate on partial vectors because"
 			     " the target doesn't have an appropriate"
 			     " gather load or scatter store instruction.\n");
-	  LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	  return false;
 	}
-      return;
+      return true;
     }
 
   if (memory_access_type != VMAT_CONTIGUOUS)
@@ -1526,8 +1602,7 @@ check_load_store_for_partial_vectors (loop_vec_info loop_vinfo, tree vectype,
 	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
 			 "can't operate on partial vectors because an"
 			 " access isn't contiguous.\n");
-      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
-      return;
+      return false;
     }
 
   if (!VECTOR_MODE_P (vecmode))
@@ -1536,83 +1611,93 @@ check_load_store_for_partial_vectors (loop_vec_info loop_vinfo, tree vectype,
 	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
 			 "can't operate on partial vectors when emulating"
 			 " vector operations.\n");
-      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
-      return;
+      return false;
     }
 
-  poly_uint64 nunits = TYPE_VECTOR_SUBPARTS (vectype);
-  poly_uint64 vf = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
-
-  /* For permuted SLP loads the group accessed in one vector iteration
-     might not fill a whole number of vectors, for example when the
-     load permutation duplicates elements.  The loop masks and lengths
-     are computed based on NVECTORS * NUNITS / VF scalars per iteration
-     which would then enable more elements than the scalar loop accesses.  */
-  if (!constant_multiple_p (group_size * vf, nunits, &nvectors))
+  if (loop_vinfo)
     {
-      if (dump_enabled_p ())
-	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-			 "can't operate on partial vectors because the"
-			 " access does not cover a whole number of"
-			 " vectors.\n");
-      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
-      return;
+      poly_uint64 vf = LOOP_VINFO_VECT_FACTOR (loop_vinfo);
+
+      /* For permuted SLP loads the group accessed in one vector iteration
+	 might not fill a whole number of vectors, for example when the
+	 load permutation duplicates elements.  The loop masks and lengths
+	 are computed based on NVECTORS * NUNITS / VF scalars per iteration
+	 which would then enable more elements than the scalar loop accesses. */
+      if (!constant_multiple_p (group_size * vf, nunits, &nvectors))
+	{
+	  if (dump_enabled_p ())
+	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			     "can't operate on partial vectors because the"
+			     " access does not cover a whole number of"
+			     " vectors.\n");
+	  return false;
+	}
+    }
+  else
+    {
+      /* We might load more scalars than we need for permuting SLP loads.
+	 We checked in get_load_store_type that the extra elements
+	 don't leak into a new vector.  */
+      if (!ls->slp_perm)
+	group_size = SLP_TREE_LANES (slp_node);
+
+      if (!can_div_away_from_zero_p (poly_uint64 (group_size), nunits,
+				     &nvectors))
+	gcc_unreachable ();
     }
 
-  machine_mode mask_mode;
-  machine_mode vmode;
-  bool using_partial_vectors_p = false;
-  if (get_len_load_store_mode
-      (vecmode, is_load, nullptr, elsvals).exists (&vmode))
-    {
-      unsigned factor = (vecmode == vmode) ? 1 : GET_MODE_UNIT_SIZE (vecmode);
-      vect_record_loop_len (loop_vinfo, lens, nvectors, vectype, factor);
-      using_partial_vectors_p = true;
-    }
-  else if (targetm.vectorize.get_mask_mode (vecmode).exists (&mask_mode)
-	   && can_vec_mask_load_store_p (vecmode, mask_mode, is_load, NULL,
-					 elsvals))
-    {
-      vect_record_loop_mask (loop_vinfo, masks, nvectors, vectype, scalar_mask);
-      using_partial_vectors_p = true;
-    }
+  unsigned factor;
+  vect_load_store_partial_vector_style partial_vector_style
+    = vect_get_load_store_partial_vector_style (vectype, is_load, &factor,
+						elsvals);
 
-  if (!using_partial_vectors_p)
+  if (partial_vector_style == vect_load_store_partial_vectors_len)
     {
+      vect_record_len (vinfo, nvectors, vectype, factor, group_size);
+    }
+  else if (partial_vector_style == vect_load_store_partial_vectors_mask)
+    {
+      vect_record_mask (vinfo, nvectors, vectype, scalar_mask, group_size);
+    }
+  else
+    {
+      gcc_assert (partial_vector_style == vect_load_store_partial_vectors_none);
       if (dump_enabled_p ())
 	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
 			 "can't operate on partial vectors because the"
 			 " target doesn't have the appropriate partial"
 			 " vectorization load or store.\n");
-      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+      return false;
     }
+  return true;
 }
 
 /* Return the mask input to a masked load or store.  VEC_MASK is the vectorized
-   form of the scalar mask condition and LOOP_MASK, if nonnull, is the mask
-   that needs to be applied to all loads and stores in a vectorized loop.
-   Return VEC_MASK if LOOP_MASK is null or if VEC_MASK is already masked,
-   otherwise return VEC_MASK & LOOP_MASK.
+   form of the scalar mask condition and LOOP_OR_TAIL_MASK, if nonnull, is the
+   mask that needs to be applied because partial vectors are used in the loop or
+   SLP region represented by VINFO.  Return VEC_MASK if LOOP_OR_TAIL_MASK is
+   null or if VEC_MASK is already masked, otherwise return VEC_MASK &
+   LOOP_OR_TAIL_MASK.
 
    MASK_TYPE is the type of both masks.  If new statements are needed,
    insert them before GSI.  */
 
 tree
-prepare_vec_mask (loop_vec_info loop_vinfo, tree mask_type, tree loop_mask,
+prepare_vec_mask (vec_info *vinfo, tree mask_type, tree loop_or_tail_mask,
 		  tree vec_mask, gimple_stmt_iterator *gsi)
 {
   gcc_assert (useless_type_conversion_p (mask_type, TREE_TYPE (vec_mask)));
-  if (!loop_mask)
+  if (!loop_or_tail_mask)
     return vec_mask;
 
-  gcc_assert (TREE_TYPE (loop_mask) == mask_type);
+  gcc_assert (TREE_TYPE (loop_or_tail_mask) == mask_type);
 
-  if (loop_vinfo->vec_cond_masked_set.contains ({ vec_mask, loop_mask }))
+  if (vinfo->vec_cond_masked_set.contains ({ vec_mask, loop_or_tail_mask }))
     return vec_mask;
 
   tree and_res = make_temp_ssa_name (mask_type, NULL, "vec_mask_and");
-  gimple *and_stmt = gimple_build_assign (and_res, BIT_AND_EXPR,
-					  vec_mask, loop_mask);
+  gimple *and_stmt
+    = gimple_build_assign (and_res, BIT_AND_EXPR, vec_mask, loop_or_tail_mask);
 
   gsi_insert_before (gsi, and_stmt, GSI_SAME_STMT);
   return and_res;
@@ -1917,7 +2002,12 @@ get_negative_load_store_type (vec_info *vinfo,
   *poffset = ((-TYPE_VECTOR_SUBPARTS (vectype) + 1)
 	      * TREE_INT_CST_LOW (TYPE_SIZE_UNIT (TREE_TYPE (vectype))));
 
-  int misalignment = dr_misalignment (dr_info, vectype, *poffset);
+  /* Check the whole speculative read window, rather than just the first
+     vector load.  POFFSET still describes that individual load.  */
+  poly_int64 align_offset
+    = vect_get_misalign_offset (true, vectype, stmt_info,
+			       dyn_cast <loop_vec_info> (vinfo));
+  int misalignment = dr_misalignment (dr_info, vectype, align_offset);
   alignment_support_scheme
     = vect_supportable_dr_alignment (vinfo, dr_info, vectype, misalignment);
   if (alignment_support_scheme != dr_aligned
@@ -2112,13 +2202,14 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
   *n_perms = -1U;
   *n_loads = -1U;
   ls->subchain_p = false;
+  ls->gs_offset_uniform_p = false;
 
   bool perm_ok = true;
   poly_int64 vf = loop_vinfo ? LOOP_VINFO_VECT_FACTOR (loop_vinfo) : 1;
 
   if (SLP_TREE_LOAD_PERMUTATION (slp_node).exists ())
     perm_ok = vect_transform_slp_perm_load (vinfo, slp_node, vNULL, NULL,
-					    vf, true, n_perms, n_loads);
+					    vf, true, ls, n_perms, n_loads);
 
   if (STMT_VINFO_GROUPED_ACCESS (stmt_info))
     {
@@ -2224,6 +2315,30 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
 	      return false;
 	    }
 	  *memory_access_type = VMAT_GATHER_SCATTER_EMULATED;
+
+	  /* A single-lane gather load whose offset is the same for all lanes
+	     of each vector can use a scalar load plus broadcast.  The
+	     uniformity check assumes each vector starts at a scalar iteration
+	     that is a multiple of the number of lanes.  Peeling for alignment
+	     (with or without masks) and epilogue loops shift the start, so
+	     reject those.  */
+	  if (vls_type == VLS_LOAD
+	      && SLP_TREE_LANES (slp_node) == 1
+	      && vect_check_gather_load_offset_uniform
+		   (loop, nunits.to_constant (),
+		    vect_get_slp_scalar_def (offset_node, 0)))
+	    {
+	      if (LOOP_VINFO_PEELING_FOR_ALIGNMENT (loop_vinfo) != 0
+		  || LOOP_VINFO_EPILOGUE_P (loop_vinfo))
+		{
+		  if (dump_enabled_p ())
+		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				     "not using broadcast for uniform gather "
+				     "offset because of peeling or epilogue\n");
+		}
+	      else
+		ls->gs_offset_uniform_p = true;
+	    }
 	}
     }
   else
@@ -2318,9 +2433,10 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
 		   && *memory_access_type != VMAT_ELEMENTWISE);
       if (overrun_p && vls_type != VLS_LOAD)
 	{
-	  dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-			   "Grouped store with gaps requires"
-			   " non-consecutive accesses\n");
+	  if (dump_enabled_p ())
+	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			     "Grouped store with gaps requires"
+			     " non-consecutive accesses\n");
 	  return false;
 	}
 
@@ -2333,10 +2449,30 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
 	 than the alignment boundary B.  Every vector access will
 	 be a multiple of B and so we are guaranteed to access a
 	 non-gap element in the same B-sized block.  */
-      if (overrun_p
-	  && gap < (vect_known_alignment_in_bytes (first_dr_info,
-						   vectype, off) / dr_size))
-	overrun_p = false;
+      if (overrun_p)
+	{
+	  unsigned int known_align
+	    = vect_known_alignment_in_bytes (first_dr_info, vectype, off);
+	  if (gap < known_align / dr_size)
+	    {
+	      overrun_p = false;
+	      /* In a partial-vector loop, any scalar iteration can be the
+		 last active one, so alignment only protects trailing gap
+		 elements up to the per-iteration step alignment.  */
+	      unsigned int step_align
+		= vect_dr_behavior (vinfo, first_dr_info)->step_alignment;
+	      if (gap >= MIN (known_align, step_align) / dr_size
+		  && LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
+		{
+		  if (dump_enabled_p ())
+		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				     "can't operate on partial vectors because "
+				     "alignment does not protect trailing gaps "
+				     "on partial iterations\n");
+		  LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+		}
+	    }
+	}
 
       /* When we have a contiguous access across loop iterations
 	 but the access in the loop doesn't cover the full vector
@@ -2360,7 +2496,10 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
 	 by simply loading half of the vector only.  Usually
 	 the construction with an upper zero half will be elided.  */
       dr_alignment_support alss;
-      int misalign = dr_misalignment (first_dr_info, vectype, off);
+      poly_int64 align_offset
+	= vect_get_misalign_offset (cmp < 0, vectype, first_stmt_info,
+				    loop_vinfo);
+      int misalign = dr_misalignment (first_dr_info, vectype, align_offset);
       tree half_vtype;
       poly_uint64 remain;
       unsigned HOST_WIDE_INT tem, num;
@@ -2380,7 +2519,19 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
 		  && constant_multiple_p (nunits, remain, &num)
 		  && (vector_vector_composition_type (vectype, num, &half_vtype)
 		      != NULL_TREE))))
-	overrun_p = false;
+	{
+	  overrun_p = false;
+	  if (LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
+	    {
+	      if (dump_enabled_p ())
+		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				 "can't operate on partial vectors because "
+				 "only unmasked loads handle access "
+				 "shortening required because of gaps at "
+				 "the end of the access\n");
+	      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	    }
+	}
 
       if (overrun_p && !can_overrun_p)
 	{
@@ -2537,9 +2688,20 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
 	*misalignment = DR_MISALIGNMENT_UNKNOWN;
       else
 	*misalignment = dr_misalignment (first_dr_info, vectype, *poffset);
+
+      int align_misalignment = *misalignment;
+      if (*memory_access_type == VMAT_CONTIGUOUS_REVERSE)
+	{
+	  poly_int64 align_offset
+	    = vect_get_misalign_offset (true, vectype, first_stmt_info,
+				       loop_vinfo);
+	  align_misalignment
+	    = dr_misalignment (first_dr_info, vectype, align_offset);
+	}
+
       *alignment_support_scheme
 	= vect_supportable_dr_alignment
-	   (vinfo, first_dr_info, vectype, *misalignment,
+	   (vinfo, first_dr_info, vectype, align_misalignment,
 	    mat_gather_scatter_p (*memory_access_type));
       if (grouped_gather_fallback != VMAT_UNINITIALIZED
 	  && *alignment_support_scheme != dr_aligned
@@ -2642,13 +2804,30 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
 	 the blend.  This is what the x86_64 backend does for instance.  As
 	 such only the first load in the group is aligned, the rest are not.
 	 Because of this the permutes may break the alignment requirements that
-	 have been set, and as such we should for now, reject them.  */
-      if (SLP_TREE_LOAD_PERMUTATION (slp_node).exists ())
+	 have been set, and as such we should for now, reject them.  At VF 1,
+	 an all-zero permutation selects only the first element of the
+	 first input vector, even if the group has gaps.  With a larger VF,
+	 even { 0, 0 } selects successive groups, for example { 0, 0, 2, 2 },
+	 and can require further loads whose alignment is not guaranteed.  The
+	 complete group must also fit into whole vectors, otherwise an unmasked
+	 load could read beyond the group's aligned footprint.  */
+      load_permutation_t perm = SLP_TREE_LOAD_PERMUTATION (slp_node);
+      bool all_zero_p = true;
+      for (unsigned int index : perm)
+	if (index != 0)
+	  {
+	    all_zero_p = false;
+	    break;
+	  }
+
+      if (perm.exists ()
+	  && (!all_zero_p || !known_eq (vf, 1U)
+	      || !multiple_p (group_size, nunits)))
 	{
 	  if (dump_enabled_p ())
 	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
 			     "loads with load permutations not supported for "
-			     "speculative early break loads for %G",
+			     "speculative loads for %G",
 			     STMT_VINFO_STMT (stmt_info));
 	  return false;
 	}
@@ -2761,6 +2940,11 @@ get_load_store_type (vec_info  *vinfo, stmt_vec_info stmt_info,
 
       *slp_perm = true;
     }
+
+  /* If we didn't end up using the permute, clear them in the costing structure
+     as well.  */
+  if (!*slp_perm)
+    ls->perms.truncate (0);
 
   return true;
 }
@@ -3299,6 +3483,8 @@ vectorizable_bswap (vec_info *vinfo,
 {
   tree vectype = SLP_TREE_VECTYPE (slp_node);
   poly_uint64 nunits = TYPE_VECTOR_SUBPARTS (vectype);
+  vect_call_data _data{};
+  vect_call_data &data = slp_node->get_data (_data);
 
   if (TYPE_SIZE (vectype_in) != TYPE_SIZE (vectype))
     {
@@ -3339,17 +3525,24 @@ vectorizable_bswap (vec_info *vinfo,
 	  return false;
 	}
 
+      unsigned int vec_num = vect_get_num_copies (vinfo, slp_node);
+      /* Store the permute in the node data.  */
+      data.perms.safe_push ({vec_perm_indices_to_tree (char_vectype, indices),
+			     vec_num, indices.ninputs ()});
+
       SLP_TREE_TYPE (slp_node) = call_vec_info_type;
       DUMP_VECT_SCOPE ("vectorizable_bswap");
       record_stmt_cost (cost_vec,
 			1, vector_stmt, slp_node, 0, vect_prologue);
-      record_stmt_cost (cost_vec,
-			vect_get_num_copies (vinfo, slp_node),
-			vec_perm, slp_node, 0, vect_body);
+      record_stmt_cost (cost_vec, vec_num,
+			vec_perm, slp_node, char_vectype, 0, vect_body);
+      slp_node->data = new vect_call_data (std::move (data));
       return true;
     }
 
-  tree bswap_vconst = vec_perm_indices_to_tree (char_vectype, indices);
+  /* Get the permute that we created during costing.  */
+  gcc_assert (data.perms.length () == 1);
+  tree bswap_vconst = data.perms[0].mask;
 
   /* Transform.  */
   vec<tree> vec_oprnds = vNULL;
@@ -3402,6 +3595,23 @@ simple_integer_narrowing (tree vectype_out, tree vectype_in,
 
   *convert_code = code;
   return true;
+}
+
+/* Return true if the loop or SLP vectorization region represented by
+   VINFO can use partial vectors.  SLP_NODE can be null unless VINFO
+   represents an SLP region.  NUNITS gives the number of subparts in the
+   vector type that would be used to vectorize stmts.  */
+static bool
+can_use_partial_vectors_p (vec_info *vinfo, slp_tree slp_node,
+			   poly_uint64 nunits)
+{
+  gcc_assert (!is_a <bb_vec_info> (vinfo) || slp_node);
+  loop_vec_info loop_vinfo = dyn_cast<loop_vec_info> (vinfo);
+
+  if (loop_vinfo)
+    return LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo);
+  else
+    return !multiple_p (SLP_TREE_LANES (slp_node), nunits);
 }
 
 /* Function vectorizable_call.
@@ -3602,6 +3812,17 @@ vectorizable_call (vec_info *vinfo,
   else
     return false;
 
+  /* For now, basic block SLP can only vectorize narrowing calls if the number
+     of vectors is even.  */
+  if (modifier == NARROW && slp_node && is_a<bb_vec_info> (vinfo))
+    {
+      unsigned int nvectors;
+      if (!can_div_away_from_zero_p (poly_uint64 (SLP_TREE_LANES (slp_node)),
+				     nunits_in, &nvectors)
+	  || (nvectors & 1))
+	return false;
+    }
+
   /* We only handle functions that do not read or clobber memory.  */
   if (gimple_vuse (stmt))
     {
@@ -3629,30 +3850,40 @@ vectorizable_call (vec_info *vinfo,
     ifn = vectorizable_internal_function (cfn, callee, vectype_out,
 					  vectype_in);
 
+  bool use_partial_vectors_p
+    = can_use_partial_vectors_p (vinfo, slp_node, nunits_in);
+
   /* Check if the operation traps.  */
   bool could_trap = gimple_could_trap_p (STMT_VINFO_STMT (stmt_info));
-  if (could_trap && cost_vec && loop_vinfo)
+  if (could_trap && cost_vec && use_partial_vectors_p)
     {
       /* If the operation can trap it must be conditional, otherwise fail.  */
       internal_fn cond_fn = (internal_fn_mask_index (ifn) != -1
 			     ? ifn : get_conditional_internal_fn (ifn));
       internal_fn cond_len_fn = get_len_internal_fn (cond_fn);
-      if (LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
+      if ((cond_fn == IFN_LAST
+	   || !direct_internal_fn_supported_p (cond_fn, vectype_out,
+					       OPTIMIZE_FOR_SPEED))
+	  && (cond_len_fn == IFN_LAST
+	      || !direct_internal_fn_supported_p (cond_len_fn, vectype_out,
+						  OPTIMIZE_FOR_SPEED)))
 	{
-	  /* We assume that BB SLP fills all lanes, so no inactive lanes can
-	     cause issues.  */
-	  if ((cond_fn == IFN_LAST
-	       || !direct_internal_fn_supported_p (cond_fn, vectype_out,
-						   OPTIMIZE_FOR_SPEED))
-	      && (cond_len_fn == IFN_LAST
-		  || !direct_internal_fn_supported_p (cond_len_fn, vectype_out,
-						      OPTIMIZE_FOR_SPEED)))
+	  if (loop_vinfo)
 	    {
 	      if (dump_enabled_p ())
 		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
 				 "can't use a fully-masked loop because no"
 				 " conditional operation is available.\n");
 	      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	      use_partial_vectors_p = false;
+	    }
+	  else
+	    {
+	      if (dump_enabled_p ())
+		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				 "SLP can't use a mask or length because no"
+				 " conditional operation is available.\n");
+	      return false;
 	    }
 	}
     }
@@ -3702,8 +3933,6 @@ vectorizable_call (vec_info *vinfo,
   internal_fn cond_fn = (internal_fn_mask_index (ifn) != -1
 			 ? ifn : get_conditional_internal_fn (ifn));
   internal_fn cond_len_fn = get_len_internal_fn (cond_fn);
-  vec_loop_masks *masks = (loop_vinfo ? &LOOP_VINFO_MASKS (loop_vinfo) : NULL);
-  vec_loop_lens *lens = (loop_vinfo ? &LOOP_VINFO_LENS (loop_vinfo) : NULL);
   unsigned int nvectors = vect_get_num_copies (vinfo, slp_node);
   if (cost_vec) /* transformation not required.  */
     {
@@ -3721,9 +3950,8 @@ vectorizable_call (vec_info *vinfo,
       DUMP_VECT_SCOPE ("vectorizable_call");
       vect_model_simple_cost (vinfo, 1, slp_node, cost_vec);
 
-      if (loop_vinfo
-	  && LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo)
-	  && (reduc_idx >= 0 || could_trap || mask_opno >= 0))
+      if ((reduc_idx >= 0 || could_trap || mask_opno >= 0)
+	  && use_partial_vectors_p)
 	{
 	  if (reduc_idx >= 0
 	      && (cond_fn == IFN_LAST
@@ -3733,11 +3961,22 @@ vectorizable_call (vec_info *vinfo,
 		  || !direct_internal_fn_supported_p (cond_len_fn, vectype_out,
 						      OPTIMIZE_FOR_SPEED)))
 	    {
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-				 "can't use a fully-masked loop because no"
-				 " conditional operation is available.\n");
-	      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	      if (loop_vinfo)
+		{
+		  if (dump_enabled_p ())
+		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				     "can't use a fully-masked loop because no"
+				     " conditional operation is available.\n");
+		  LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+		}
+	      else
+		{
+		  if (dump_enabled_p ())
+		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				     "SLP can't use a mask or length because no"
+				     " conditional operation is available.\n");
+		  return false;
+		}
 	    }
 	  else
 	    {
@@ -3747,11 +3986,11 @@ vectorizable_call (vec_info *vinfo,
 	      if (cond_len_fn != IFN_LAST
 		  && direct_internal_fn_supported_p (cond_len_fn, vectype_out,
 						     OPTIMIZE_FOR_SPEED))
-		vect_record_loop_len (loop_vinfo, lens, nvectors, vectype_out,
-				      1);
+		vect_record_len (vinfo, nvectors, vectype_out, 1,
+				 SLP_TREE_LANES (slp_node));
 	      else
-		vect_record_loop_mask (loop_vinfo, masks, nvectors, vectype_out,
-				       scalar_mask);
+		vect_record_mask (vinfo, nvectors, vectype_out, scalar_mask,
+				  SLP_TREE_LANES (slp_node));
 	    }
 	}
       return true;
@@ -3766,10 +4005,16 @@ vectorizable_call (vec_info *vinfo,
   scalar_dest = gimple_call_lhs (stmt);
   vec_dest = vect_create_destination_var (scalar_dest, vectype_out);
 
-  bool masked_loop_p = loop_vinfo && LOOP_VINFO_FULLY_MASKED_P (loop_vinfo);
-  bool len_loop_p = loop_vinfo && LOOP_VINFO_FULLY_WITH_LENGTH_P (loop_vinfo);
+  bool masks_p
+    = use_partial_vectors_p
+      && (vinfo->partial_vector_style == vect_partial_vectors_while_ult
+	  || vinfo->partial_vector_style == vect_partial_vectors_avx512);
+
+  bool lens_p = use_partial_vectors_p
+		&& (vinfo->partial_vector_style == vect_partial_vectors_len);
+
   unsigned int vect_nargs = nargs;
-  if (len_loop_p && (reduc_idx >= 0 || could_trap || mask_opno >= 0))
+  if (lens_p && (reduc_idx >= 0 || could_trap || mask_opno >= 0))
     {
       ifn = cond_len_fn;
       /* COND_* -> COND_LEN_* takes 2 extra arguments:LEN,BIAS.  */
@@ -3779,7 +4024,7 @@ vectorizable_call (vec_info *vinfo,
       if (mask_opno == -1)
 	vect_nargs += 2;
     }
-  else if (masked_loop_p && mask_opno == -1 && (reduc_idx >= 0 || could_trap))
+  else if (masks_p && mask_opno == -1 && (reduc_idx >= 0 || could_trap))
     {
       ifn = cond_fn;
       vect_nargs += 2;
@@ -3824,21 +4069,21 @@ vectorizable_call (vec_info *vinfo,
 	    {
 	      int varg = 0;
 	      /* Add the mask if necessary.  */
-	      if ((masked_loop_p || len_loop_p) && mask_opno == -1
+	      if ((masks_p || lens_p) && mask_opno == -1
 		  && internal_fn_mask_index (ifn) != -1)
 		{
 		  gcc_assert (internal_fn_mask_index (ifn) == varg);
-		  if (masked_loop_p)
+		  if (masks_p)
 		    {
 		      unsigned int vec_num = vec_oprnds0.length ();
-		      vargs[varg++] = vect_get_loop_mask (loop_vinfo, gsi,
-							  masks, vec_num,
-							  vectype_out, i);
+		      vargs[varg++]
+			= vect_get_mask (vinfo, gsi, vec_num, vectype_out, i,
+					 SLP_TREE_LANES (slp_node));
 		    }
 		  else
 		    {
 		      tree mask_vectype = truth_type_for (vectype_out);
-		      vargs[varg++] = vect_build_all_ones_mask (loop_vinfo,
+		      vargs[varg++] = vect_build_all_ones_mask (vinfo,
 								stmt_info,
 								mask_vectype);
 		    }
@@ -3850,7 +4095,7 @@ vectorizable_call (vec_info *vinfo,
 		  vargs[varg++] = vec_oprndsk[i];
 		}
 	      /* Add the else value if necessary.  */
-	      if ((masked_loop_p || len_loop_p) && mask_opno == -1
+	      if ((masks_p || lens_p) && mask_opno == -1
 		  && internal_fn_else_index (ifn) != -1)
 		{
 		  gcc_assert (internal_fn_else_index (ifn) == varg);
@@ -3889,24 +4134,25 @@ vectorizable_call (vec_info *vinfo,
 		}
 	      else
 		{
-		  if (len_opno >= 0 && len_loop_p)
+		  if (len_opno >= 0 && lens_p)
 		    {
 		      unsigned int vec_num = vec_oprnds0.length ();
-		      tree len = vect_get_loop_len (loop_vinfo, gsi, lens,
-						    vec_num, vectype_out, i, 1, true);
-		      signed char biasval
-			= LOOP_VINFO_PARTIAL_LOAD_STORE_BIAS (loop_vinfo);
+		      tree len
+			= vect_get_len (vinfo, gsi, vec_num, vectype_out, i, 1,
+					true, SLP_TREE_LANES (slp_node));
+		      signed char biasval = vinfo->partial_load_store_bias;
 		      tree bias = build_int_cst (intQI_type_node, biasval);
 		      vargs[len_opno] = len;
 		      vargs[len_opno + 1] = bias;
 		    }
-		  else if (mask_opno >= 0 && masked_loop_p)
+		  else if (mask_opno >= 0 && masks_p)
 		    {
 		      unsigned int vec_num = vec_oprnds0.length ();
-		      tree mask = vect_get_loop_mask (loop_vinfo, gsi, masks,
-						      vec_num, vectype_out, i);
+		      tree mask
+			= vect_get_mask (vinfo, gsi, vec_num, vectype_out, i,
+					 SLP_TREE_LANES (slp_node));
 		      vargs[mask_opno]
-			= prepare_vec_mask (loop_vinfo, TREE_TYPE (mask), mask,
+			= prepare_vec_mask (vinfo, TREE_TYPE (mask), mask,
 					    vargs[mask_opno], gsi);
 		    }
 
@@ -4000,20 +4246,20 @@ static void
 vect_simd_lane_linear (tree op, class loop *loop,
 		       struct simd_call_arg_info *arginfo)
 {
-  gimple *def_stmt = SSA_NAME_DEF_STMT (op);
+  gassign *assign = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (op));
 
-  if (!is_gimple_assign (def_stmt)
-      || gimple_assign_rhs_code (def_stmt) != POINTER_PLUS_EXPR
-      || !is_gimple_min_invariant (gimple_assign_rhs1 (def_stmt)))
+  if (!assign
+      || gimple_assign_rhs_code (assign) != POINTER_PLUS_EXPR
+      || !is_gimple_min_invariant (gimple_assign_rhs1 (assign)))
     return;
 
-  tree base = gimple_assign_rhs1 (def_stmt);
+  tree base = gimple_assign_rhs1 (assign);
   HOST_WIDE_INT linear_step = 0;
-  tree v = gimple_assign_rhs2 (def_stmt);
+  tree v = gimple_assign_rhs2 (assign);
   while (TREE_CODE (v) == SSA_NAME)
     {
       tree t;
-      def_stmt = SSA_NAME_DEF_STMT (v);
+      gimple *def_stmt = SSA_NAME_DEF_STMT (v);
       if (is_gimple_assign (def_stmt))
 	switch (gimple_assign_rhs_code (def_stmt))
 	  {
@@ -4130,6 +4376,12 @@ vectorizable_simd_clone_call (vec_info *vinfo, stmt_vec_info stmt_info,
   vectype = SLP_TREE_VECTYPE (slp_node);
 
   if (loop_vinfo && nested_in_vect_loop_p (loop, stmt_info))
+    return false;
+
+  /* FORNOW Disallow SIMD clones if BB SLP vectorization might need a partial
+     vector at some possible vector length (including for all VLA types).  */
+  if (!loop_vinfo
+      && maybe_lt (SLP_TREE_LANES (slp_node), TYPE_VECTOR_SUBPARTS (vectype)))
     return false;
 
   /* Process function arguments.  */
@@ -4490,9 +4742,7 @@ vectorizable_simd_clone_call (vec_info *vinfo, stmt_vec_info stmt_info,
 	      if (masked_call_offset)
 		/* When there is an explicit mask we require the
 		   number of elements to match up.  */
-		vect_record_loop_mask (loop_vinfo,
-				       &LOOP_VINFO_MASKS (loop_vinfo),
-				       ncopies_in, vectype, NULL_TREE);
+		vect_record_mask (loop_vinfo, ncopies_in, vectype, NULL_TREE);
 	      else
 		{
 		  /* When there is no explicit mask on the call we have
@@ -4539,9 +4789,8 @@ vectorizable_simd_clone_call (vec_info *vinfo, stmt_vec_info stmt_info,
 		  else
 		    {
 		      auto o = vector_unroll_factor (nunits, callee_nelements);
-		      vect_record_loop_mask (loop_vinfo,
-					     &LOOP_VINFO_MASKS (loop_vinfo),
-					     ncopies * o, masktype, NULL_TREE);
+		      vect_record_mask (loop_vinfo, ncopies * o, masktype,
+					NULL_TREE);
 		    }
 		}
 	    }
@@ -4740,12 +4989,9 @@ vectorizable_simd_clone_call (vec_info *vinfo, stmt_vec_info stmt_info,
 			  if (loop_vinfo
 			      && LOOP_VINFO_FULLY_MASKED_P (loop_vinfo))
 			    {
-			      vec_loop_masks *loop_masks
-				= &LOOP_VINFO_MASKS (loop_vinfo);
 			      tree loop_mask
-				= vect_get_loop_mask (loop_vinfo, gsi,
-						      loop_masks, ncopies_in,
-						      vectype, m);
+				= vect_get_mask (loop_vinfo, gsi, ncopies_in,
+						 vectype, m);
 			      vec_oprnd0
 				= prepare_vec_mask (loop_vinfo,
 						    TREE_TYPE (loop_mask),
@@ -4801,12 +5047,9 @@ vectorizable_simd_clone_call (vec_info *vinfo, stmt_vec_info stmt_info,
 			  if (loop_vinfo
 			      && LOOP_VINFO_FULLY_MASKED_P (loop_vinfo))
 			    {
-			      vec_loop_masks *loop_masks
-				= &LOOP_VINFO_MASKS (loop_vinfo);
 			      tree loop_mask
-				= vect_get_loop_mask (loop_vinfo, gsi,
-						      loop_masks, ncopies_in,
-						      vectype, m);
+				= vect_get_mask (loop_vinfo, gsi, ncopies_in,
+						 vectype, m);
 			      vec_oprnd0
 				= prepare_vec_mask (loop_vinfo,
 						    TREE_TYPE (loop_mask),
@@ -4954,9 +5197,8 @@ vectorizable_simd_clone_call (vec_info *vinfo, stmt_vec_info stmt_info,
 	    {
 	      if (loop_vinfo && LOOP_VINFO_FULLY_MASKED_P (loop_vinfo))
 		{
-		  vec_loop_masks *loop_masks = &LOOP_VINFO_MASKS (loop_vinfo);
-		  mask = vect_get_loop_mask (loop_vinfo, gsi, loop_masks,
-					     ncopies * o, mask_vectype, m);
+		  mask = vect_get_mask (loop_vinfo, gsi, ncopies * o,
+					mask_vectype, m);
 		}
 	      else if (bestn->simdclone->mask_mode == VOIDmode)
 		{
@@ -5160,12 +5402,14 @@ vect_gen_widened_results_half (vec_info *vinfo, code_helper ch,
   return new_stmt;
 }
 
-
 /* Create vectorized demotion statements for vector operands from VEC_OPRNDS.
-   For multi-step conversions store the resulting vectors and call the function
-   recursively. When NARROW_SRC_P is true, there's still a conversion after
-   narrowing, don't store the vectors in the SLP_NODE or in vector info of
-   the scalar statement(or in STMT_VINFO_RELATED_STMT chain).  */
+   For multi-step conversions (when MULTI_STEP_CVT is non-zero), store
+   intermediate results in VEC_OPRNDS, truncate VEC_OPRNDS to the number of
+   results, and call the function recursively. Likewise, if NARROW_SRC_P is true
+   at the final demotion step, there's still a conversion after narrowing, so
+   store the demotion results in VEC_OPRNDS and truncate it.  In other cases,
+   each generated statement is added to the vector of vector defs associated
+   with SLP_NODE. */
 
 static void
 vect_create_vectorized_demotion_stmts (vec_info *vinfo, vec<tree> *vec_oprnds,
@@ -5176,16 +5420,26 @@ vect_create_vectorized_demotion_stmts (vec_info *vinfo, vec<tree> *vec_oprnds,
 				       slp_tree slp_node, code_helper code,
 				       bool narrow_src_p)
 {
-  unsigned int i;
+  const unsigned int length = vec_oprnds->length ();
   tree vop0, vop1, new_tmp, vec_dest;
 
   vec_dest = vec_dsts.pop ();
 
-  for (i = 0; i < vec_oprnds->length (); i += 2)
+  for (unsigned int i = 0; i < length; i += 2)
     {
       /* Create demotion operation.  */
       vop0 = (*vec_oprnds)[i];
-      vop1 = (*vec_oprnds)[i + 1];
+
+      /* Promotion no longer produces redundant defs (since support was
+	 added for length/mask-predicated BB SLP of awkward-sized groups),
+	 therefore demotion now has to handle that case too.  Ensure that a
+	 complete set of pairs of operands is available at each step of a
+	 multi-step demotion.  */
+      if (i + 1 < length)
+	vop1 = (*vec_oprnds)[i + 1];
+      else
+	vop1 = build_zero_cst (TREE_TYPE (vop0));
+
       gimple *new_stmt = vect_gimple_build (vec_dest, code, vop0, vop1);
       new_tmp = make_ssa_name (vec_dest, new_stmt);
       gimple_set_lhs (new_stmt, new_tmp);
@@ -5202,21 +5456,21 @@ vect_create_vectorized_demotion_stmts (vec_info *vinfo, vec<tree> *vec_oprnds,
 	}
     }
 
+  /* At each level of recursion we have half of the operands we had at
+     the previous level. If there's still a conversion after narrowing
+     then ensure it does not receive too many inputs either.  */
+  if (multi_step_cvt || narrow_src_p)
+    vec_oprnds->truncate ((length + 1) / 2);
+
   /* For multi-step demotion operations we first generate demotion operations
      from the source type to the intermediate types, and then combine the
      results (stored in VEC_OPRNDS) in demotion operation to the destination
      type.  */
   if (multi_step_cvt)
-    {
-      /* At each level of recursion we have half of the operands we had at the
-	 previous level.  */
-      vec_oprnds->truncate ((i+1)/2);
-      vect_create_vectorized_demotion_stmts (vinfo, vec_oprnds,
-					     multi_step_cvt - 1,
-					     stmt_info, vec_dsts, gsi,
-					     slp_node, VEC_PACK_TRUNC_EXPR,
-					     narrow_src_p);
-    }
+    vect_create_vectorized_demotion_stmts (vinfo, vec_oprnds,
+					   multi_step_cvt - 1, stmt_info,
+					   vec_dsts, gsi, slp_node,
+					   VEC_PACK_TRUNC_EXPR, narrow_src_p);
 
   vec_dsts.quick_push (vec_dest);
 }
@@ -5458,7 +5712,7 @@ vectorizable_conversion (vec_info *vinfo,
 
   /* _BitInt values are not sign-/zero-extended to mode precision.  */
   if (!VECTOR_BOOLEAN_TYPE_P (vectype_out)
-      && TREE_CODE (rhs_type) == BITINT_TYPE
+      && BITINT_TYPE_P (rhs_type)
       && !type_has_mode_precision_p (rhs_type))
     {
       if (dump_enabled_p ())
@@ -5529,11 +5783,26 @@ vectorizable_conversion (vec_info *vinfo,
       modifier = WIDEN;
     }
 
+  /* SLP groups whose number of vectors cannot be determined are split during
+     discovery.  For conversions, we cannot predict the input vector type until
+     later, when it is too late to split a group.  For example, a conversion of
+     8 scalars from VNx4SF to VNx8HF is rejected here because the input can be
+     either 1 or 2 vectors (whereas the output is always 1 vector).  */
+  if (slp_node && is_a<bb_vec_info> (vinfo))
+    {
+      unsigned int nvectors;
+      if (!can_div_away_from_zero_p (poly_uint64 (SLP_TREE_LANES (slp_node)),
+				     nunits_in, &nvectors))
+	return false;
+    }
+
   bool found_mode = false;
   scalar_mode lhs_mode = SCALAR_TYPE_MODE (lhs_type);
   scalar_mode rhs_mode = SCALAR_TYPE_MODE (rhs_type);
   opt_scalar_mode rhs_mode_iter;
-  auto_vec<std::pair<tree, tree_code>, 2> converts;
+  vect_conversion_data _data;
+  vect_conversion_data &data = slp_node->get_data (_data);
+  vec<std::pair<tree, tree_code> > &converts = data.converts;
   bool evenodd_ok = false;
 
   /* Supportable by target?  */
@@ -5545,11 +5814,15 @@ vectorizable_conversion (vec_info *vinfo,
 	  && !CONVERT_EXPR_CODE_P (code))
 	return false;
       gcc_assert (code.is_tree_code ());
-      if (supportable_indirect_convert_operation (code,
-						  vectype_out, vectype_in,
-						  converts, slp_op0))
+      /* The conversion steps depend on the range of the operand, which is
+	 not available when transforming an epilogue.  Use the steps found
+	 during analysis.  */
+      if (!cost_vec
+	  || supportable_indirect_convert_operation (code,
+						     vectype_out, vectype_in,
+						     converts, slp_op0))
 	{
-	  gcc_assert (converts.length () <= 2);
+	  gcc_assert (!converts.is_empty () && converts.length () <= 2);
 	  if (converts.length () == 1)
 	    {
 	      code1 = converts[0].second;
@@ -5596,15 +5869,26 @@ vectorizable_conversion (vec_info *vinfo,
 	  && !nested_in_vect_loop_p (LOOP_VINFO_LOOP (loop_vinfo), stmt_info)
 	  /* For a SLP reduction we cannot swizzle lanes, detecting a
 	     reduction chain isn't possible here.  */
-	  && SLP_TREE_LANES (slp_node) == 1)
+	  && SLP_TREE_LANES (slp_node) == 1
+	  /* Invariant inputs can have more lanes than the VF needs.
+	     Only the first part of the widened result is computed then,
+	     and an even/odd split would mix the zero-padded excess lanes
+	     into it.  */
+	  && multiple_p (LOOP_VINFO_VECT_FACTOR (loop_vinfo), nunits_in))
 	{
 	  /* ???  There is no way to look for SLP uses, so work on
 	     the stmt and what the stmt-based cycle detection gives us.  */
 	  tree lhs = gimple_get_lhs (vect_orig_stmt (stmt_info)->stmt);
 	  stmt_vec_info use_stmt_info
 	    = lhs ? loop_vinfo->lookup_single_use (lhs) : NULL;
+	  stmt_vec_info reduc_def;
 	  if (use_stmt_info
-	      && STMT_VINFO_REDUC_DEF (use_stmt_info))
+	      && (reduc_def = STMT_VINFO_REDUC_DEF (use_stmt_info))
+	      /* Avoid any kind of conditional or masked reduction.  */
+	      && STMT_VINFO_REDUC_TYPE (reduc_def) == TREE_CODE_REDUCTION
+	      && STMT_VINFO_REDUC_CODE (reduc_def).is_tree_code ()
+	      && !needs_fold_left_reduction_p
+		    (TREE_TYPE (lhs), STMT_VINFO_REDUC_CODE (reduc_def)))
 	    evenodd_ok = true;
 	}
       if (supportable_widening_operation (code, vectype_out, vectype_in,
@@ -5717,10 +6001,13 @@ vectorizable_conversion (vec_info *vinfo,
 		  || !vect_get_range_info (def, &op_min_value, &op_max_value))
 		goto unsupported;
 
-	      if ((wi::min_precision (op_max_value, SIGNED)
-		   > GET_MODE_BITSIZE (lhs_mode))
-		  || (wi::min_precision (op_min_value, SIGNED)
-		      > GET_MODE_BITSIZE (lhs_mode)))
+	      /* The narrowed type is signed, so an unsigned operand has to
+		 fit in one bit less.  */
+	      signop sgn = TYPE_SIGN (TREE_TYPE (def));
+	      unsigned int prec = (GET_MODE_BITSIZE (lhs_mode)
+				   - (sgn == UNSIGNED));
+	      if (wi::min_precision (op_max_value, sgn) > prec
+		  || wi::min_precision (op_min_value, sgn) > prec)
 		goto unsupported;
 	    }
 
@@ -5749,17 +6036,27 @@ vectorizable_conversion (vec_info *vinfo,
     }
 
   if (modifier == WIDEN
-      && loop_vinfo
-      && LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo)
-      && (code1 == VEC_WIDEN_MULT_EVEN_EXPR
-	  || widening_evenodd_fn_p (code1)))
+      && (code1 == VEC_WIDEN_MULT_EVEN_EXPR || widening_evenodd_fn_p (code1))
+      && can_use_partial_vectors_p (vinfo, slp_node, nunits_in))
     {
-      if (dump_enabled_p ())
-	dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-			 "can't use a fully-masked loop because"
-			 " widening operation on even/odd elements"
-			 " mixes up lanes.\n");
-      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+      if (loop_vinfo)
+	{
+	  if (dump_enabled_p ())
+	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			     "can't use a fully-masked loop because"
+			     " widening operation on even/odd elements"
+			     " mixes up lanes.\n");
+	  LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	}
+      else
+	{
+	  if (dump_enabled_p ())
+	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			     "SLP can't use a mask or length because"
+			     " widening operation on even/odd elements"
+			     " mixes up lanes.\n");
+	  return false;
+	}
     }
 
   if (cost_vec)		/* transformation not required.  */
@@ -5777,6 +6074,7 @@ vectorizable_conversion (vec_info *vinfo,
       if (modifier == NONE)
         {
 	  SLP_TREE_TYPE (slp_node) = type_conversion_vec_info_type;
+	  slp_node->data = new vect_conversion_data (std::move (data));
 	  vect_model_simple_cost (vinfo, (1 + multi_step_cvt),
 				  slp_node, cost_vec);
 	}
@@ -5971,9 +6269,10 @@ vectorizable_conversion (vec_info *vinfo,
 					     slp_node, code1,
 					     modifier == NARROW_SRC);
       /* After demoting slp_op0 to cvt_type, convert it to dest.  */
-      if (cvt_type && code == FLOAT_EXPR)
+      if (modifier == NARROW_SRC)
 	{
-	  for (unsigned int i = 0; i != vec_oprnds0.length() / 2;  i++)
+	  const unsigned int length = vec_oprnds0.length ();
+	  for (unsigned int i = 0; i < length; i++)
 	    {
 	      /* Arguments are ready, create the new vector stmt.  */
 	      gcc_assert (TREE_CODE_LENGTH ((tree_code) codecvt1) == unary_op);
@@ -6014,7 +6313,7 @@ vect_nop_conversion_p (stmt_vec_info stmt_info)
   tree_code code = gimple_assign_rhs_code (stmt);
   tree rhs = gimple_assign_rhs1 (stmt);
 
-  if (code == SSA_NAME || code == VIEW_CONVERT_EXPR)
+  if (code == SSA_NAME || code == VIEW_CONVERT_EXPR || code == PAREN_EXPR)
     return true;
 
   if (CONVERT_EXPR_CODE_P (code))
@@ -6865,45 +7164,59 @@ vectorizable_operation (vec_info *vinfo,
     }
 
   int reduc_idx = SLP_TREE_REDUC_IDX (slp_node);
-  vec_loop_masks *masks = (loop_vinfo ? &LOOP_VINFO_MASKS (loop_vinfo) : NULL);
-  vec_loop_lens *lens = (loop_vinfo ? &LOOP_VINFO_LENS (loop_vinfo) : NULL);
   internal_fn cond_fn = get_conditional_internal_fn (code);
   internal_fn cond_len_fn = get_conditional_len_internal_fn (code);
 
+  bool use_partial_vectors_p
+    = can_use_partial_vectors_p (vinfo, slp_node, nunits_in);
+
   /* If operating on inactive elements could generate spurious traps,
-     we need to restrict the operation to active lanes.  Note that this
-     specifically doesn't apply to unhoisted invariants, since they
-     operate on the same value for every lane.
+     we need to restrict the operation to active lanes.  In loop
+     vectorization, this specifically doesn't apply to unhoisted invariants
+     since they are broadcast to all lanes (including inactive ones) and
+     therefore operate on the same safe value for every lane.  In BB
+     vectorization with partial vectors, inactive lanes are zero-padded
+     rather than replicated, so the invariant exemption is unsafe there.
 
      Similarly, if this operation is part of a reduction, a fully-masked
      loop should only change the active lanes of the reduction chain,
      keeping the inactive lanes as-is.  */
-  bool mask_out_inactive = ((!is_invariant && gimple_could_trap_p (stmt))
-			    || reduc_idx >= 0);
+  bool mask_out_inactive = ((!is_invariant || (bb_vinfo && use_partial_vectors_p))
+			    && gimple_could_trap_p (stmt))
+			   || reduc_idx >= 0;
 
   if (cost_vec) /* transformation not required.  */
     {
-      if (loop_vinfo
-	  && LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo)
-	  && mask_out_inactive)
+      if (mask_out_inactive && use_partial_vectors_p)
 	{
 	  if (cond_len_fn != IFN_LAST
 	      && direct_internal_fn_supported_p (cond_len_fn, vectype,
 						 OPTIMIZE_FOR_SPEED))
-	    vect_record_loop_len (loop_vinfo, lens, vec_num, vectype,
-				  1);
+	    vect_record_len (vinfo, vec_num, vectype, 1,
+			     SLP_TREE_LANES (slp_node));
 	  else if (cond_fn != IFN_LAST
 		   && direct_internal_fn_supported_p (cond_fn, vectype,
 						      OPTIMIZE_FOR_SPEED))
-	    vect_record_loop_mask (loop_vinfo, masks, vec_num,
-				   vectype, NULL);
+	    vect_record_mask (vinfo, vec_num, vectype, NULL_TREE,
+			      SLP_TREE_LANES (slp_node));
 	  else
 	    {
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-				 "can't use a fully-masked loop because no"
-				 " conditional operation is available.\n");
-	      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	      if (loop_vinfo)
+		{
+		  if (dump_enabled_p ())
+		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				     "can't use a fully-masked loop because no"
+				     " conditional operation is available.\n");
+		  LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+		}
+	      else
+	      {
+		if (dump_enabled_p ())
+		  dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				   "SLP can't use a mask or length because no"
+				   " conditional operation is available.\n");
+		return false;
+	      }
 	    }
 	}
 
@@ -6963,8 +7276,13 @@ vectorizable_operation (vec_info *vinfo,
     dump_printf_loc (MSG_NOTE, vect_location,
                      "transform binary/unary operation.\n");
 
-  bool masked_loop_p = loop_vinfo && LOOP_VINFO_FULLY_MASKED_P (loop_vinfo);
-  bool len_loop_p = loop_vinfo && LOOP_VINFO_FULLY_WITH_LENGTH_P (loop_vinfo);
+  bool masks_p
+    = use_partial_vectors_p
+      && (vinfo->partial_vector_style == vect_partial_vectors_while_ult
+	  || vinfo->partial_vector_style == vect_partial_vectors_avx512);
+
+  bool lens_p = use_partial_vectors_p
+		&& vinfo->partial_vector_style == vect_partial_vectors_len;
 
   /* POINTER_DIFF_EXPR has pointer arguments which are vectorized as
      vectors with unsigned elements, but the result is signed.  So, we
@@ -7152,12 +7470,12 @@ vectorizable_operation (vec_info *vinfo,
 	  gimple_assign_set_lhs (new_stmt, new_temp);
 	  vect_finish_stmt_generation (vinfo, stmt_info, new_stmt, gsi);
 	}
-      else if ((masked_loop_p || len_loop_p) && mask_out_inactive)
+      else if ((masks_p || lens_p) && mask_out_inactive)
 	{
 	  tree mask;
-	  if (masked_loop_p)
-	    mask = vect_get_loop_mask (loop_vinfo, gsi, masks,
-				       vec_num, vectype, i);
+	  if (masks_p)
+	    mask = vect_get_mask (vinfo, gsi, vec_num, vectype, i,
+				  SLP_TREE_LANES (slp_node));
 	  else
 	    /* Dummy mask.  */
 	    mask = build_minus_one_cst (truth_type_for (vectype));
@@ -7181,19 +7499,17 @@ vectorizable_operation (vec_info *vinfo,
 		(cond_fn, vectype, vops.length () - 1, &vops[1]);
 	      vops.quick_push (else_value);
 	    }
-	  if (len_loop_p)
+	  if (lens_p)
 	    {
-	      tree len = vect_get_loop_len (loop_vinfo, gsi, lens,
-					    vec_num, vectype, i, 1, true);
-	      signed char biasval
-		= LOOP_VINFO_PARTIAL_LOAD_STORE_BIAS (loop_vinfo);
+	      tree len = vect_get_len (vinfo, gsi, vec_num, vectype, i, 1, true,
+				       SLP_TREE_LANES (slp_node));
+	      signed char biasval = vinfo->partial_load_store_bias;
 	      tree bias = build_int_cst (intQI_type_node, biasval);
 	      vops.quick_push (len);
 	      vops.quick_push (bias);
 	    }
 	  gcall *call
-	    = gimple_build_call_internal_vec (masked_loop_p ? cond_fn
-							    : cond_len_fn,
+	    = gimple_build_call_internal_vec (masks_p ? cond_fn : cond_len_fn,
 					      vops);
 	  new_temp = make_ssa_name (vec_dest, call);
 	  gimple_call_set_lhs (call, new_temp);
@@ -7206,15 +7522,15 @@ vectorizable_operation (vec_info *vinfo,
 	  tree mask = NULL_TREE;
 	  /* When combining two masks check if either of them is elsewhere
 	     combined with a loop mask, if that's the case we can mark that the
-	     new combined mask doesn't need to be combined with a loop mask.  */
-	  if (masked_loop_p
-	      && code == BIT_AND_EXPR
+	     new combined mask doesn't need to be combined with a loop mask.
+	     Not applicable to BB SLP vectorization because two SLP nodes could
+	     have the same OP0 but different group sizes or vector types.  */
+	  if (loop_vinfo && masks_p && code == BIT_AND_EXPR
 	      && VECTOR_BOOLEAN_TYPE_P (vectype))
 	    {
 	      if (loop_vinfo->scalar_cond_masked_set.contains ({ op0, vec_num }))
 		{
-		  mask = vect_get_loop_mask (loop_vinfo, gsi, masks,
-					     vec_num, vectype, i);
+		  mask = vect_get_mask (loop_vinfo, gsi, vec_num, vectype, i);
 
 		  vop0 = prepare_vec_mask (loop_vinfo, TREE_TYPE (mask), mask,
 					   vop0, gsi);
@@ -7222,8 +7538,7 @@ vectorizable_operation (vec_info *vinfo,
 
 	      if (loop_vinfo->scalar_cond_masked_set.contains ({ op1, vec_num }))
 		{
-		  mask = vect_get_loop_mask (loop_vinfo, gsi, masks,
-					     vec_num, vectype, i);
+		  mask = vect_get_mask (loop_vinfo, gsi, vec_num, vectype, i);
 
 		  vop1 = prepare_vec_mask (loop_vinfo, TREE_TYPE (mask), mask,
 					   vop1, gsi);
@@ -7349,8 +7664,10 @@ scan_operand_equal_p (tree ref1, tree ref2)
 	  && offset[i] == NULL_TREE
 	  && TREE_CODE (TREE_OPERAND (base[i], 0)) == SSA_NAME)
 	{
-	  gimple *def_stmt = SSA_NAME_DEF_STMT (TREE_OPERAND (base[i], 0));
-	  if (is_gimple_assign (def_stmt)
+	  auto *def_stmt
+	    = dyn_cast<gassign *> (SSA_NAME_DEF_STMT
+				   (TREE_OPERAND (base[i], 0)));
+	  if (def_stmt
 	      && gimple_assign_rhs_code (def_stmt) == POINTER_PLUS_EXPR
 	      && TREE_CODE (gimple_assign_rhs1 (def_stmt)) == ADDR_EXPR
 	      && TREE_CODE (gimple_assign_rhs2 (def_stmt)) == SSA_NAME)
@@ -7379,8 +7696,9 @@ scan_operand_equal_p (tree ref1, tree ref2)
 	      step[i] = integer_one_node;
 	      if (TREE_CODE (offset[i]) == SSA_NAME)
 		{
-		  gimple *def_stmt = SSA_NAME_DEF_STMT (offset[i]);
-		  if (is_gimple_assign (def_stmt)
+		  auto *def_stmt
+		    = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (offset[i]));
+		  if (def_stmt
 		      && gimple_assign_rhs_code (def_stmt) == MULT_EXPR
 		      && (TREE_CODE (gimple_assign_rhs2 (def_stmt))
 			  == INTEGER_CST))
@@ -7397,8 +7715,9 @@ scan_operand_equal_p (tree ref1, tree ref2)
 	      tree rhs1 = NULL_TREE;
 	      if (TREE_CODE (offset[i]) == SSA_NAME)
 		{
-		  gimple *def_stmt = SSA_NAME_DEF_STMT (offset[i]);
-		  if (gimple_assign_cast_p (def_stmt))
+		  auto *def_stmt
+		    = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (offset[i]));
+		  if (def_stmt && gimple_assign_cast_p (def_stmt))
 		    rhs1 = gimple_assign_rhs1 (def_stmt);
 		}
 	      else if (CONVERT_EXPR_P (offset[i]))
@@ -7698,9 +8017,9 @@ check_scan_store (vec_info *vinfo, stmt_vec_info stmt_info, tree vectype,
   else
     goto fail;
 
-  gimple *def_stmt = SSA_NAME_DEF_STMT (rhs);
-  if (gimple_bb (def_stmt) != gimple_bb (stmt)
-      || !is_gimple_assign (def_stmt)
+  auto *def_stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (rhs));
+  if (!def_stmt
+		  || gimple_bb (def_stmt) != gimple_bb (stmt)
       || gimple_assign_rhs_class (def_stmt) != GIMPLE_BINARY_RHS)
     goto fail;
 
@@ -7975,6 +8294,7 @@ vectorizable_scan_store (vec_info *vinfo, stmt_vec_info stmt_info,
       std::swap (rhs1, rhs2);
       std::swap (var1, var2);
       std::swap (load1_dr_info, load2_dr_info);
+      std::swap (load1_stmt_info, load2_stmt_info);
     }
 
   tree *init = loop_vinfo->scan_map->get (var1);
@@ -8071,7 +8391,7 @@ vectorizable_scan_store (vec_info *vinfo, stmt_vec_info stmt_info,
 	  tree data_ref = fold_build2 (MEM_REF, vectype,
 				       unshare_expr (ldataref_ptr),
 				       dataref_offset);
-	  vect_copy_ref_info (data_ref, DR_REF (load1_dr_info->dr));
+	  vect_copy_ref_info (data_ref, load1_stmt_info);
 	  gimple *g = gimple_build_assign (vec_oprnd2, data_ref);
 	  vect_finish_stmt_generation (vinfo, stmt_info, g, gsi);
 	}
@@ -8149,7 +8469,7 @@ vectorizable_scan_store (vec_info *vinfo, stmt_vec_info stmt_info,
 	  tree data_ref = fold_build2 (MEM_REF, vectype,
 				       unshare_expr (dataref_ptr),
 				       dataref_offset);
-	  vect_copy_ref_info (data_ref, DR_REF (dr_info->dr));
+	  vect_copy_ref_info (data_ref, stmt_info);
 	  g = gimple_build_assign (data_ref, new_temp);
 	  vect_finish_stmt_generation (vinfo, stmt_info, g, gsi);
 	}
@@ -8164,7 +8484,7 @@ vectorizable_scan_store (vec_info *vinfo, stmt_vec_info stmt_info,
 	tree data_ref = fold_build2 (MEM_REF, vectype,
 				     unshare_expr (dataref_ptr),
 				     dataref_offset);
-	vect_copy_ref_info (data_ref, DR_REF (dr_info->dr));
+	vect_copy_ref_info (data_ref, stmt_info);
 	gimple *g = gimple_build_assign (data_ref, orig);
 	vect_finish_stmt_generation (vinfo, stmt_info, g, gsi);
       }
@@ -8370,14 +8690,28 @@ vectorizable_store (vec_info *vinfo,
 	return false;
     }
 
+  bool use_partial_vectors_p
+    = can_use_partial_vectors_p (vinfo, slp_node, nunits);
+
   bool costing_p = cost_vec;
   if (costing_p) /* transformation not required.  */
     {
-      if (loop_vinfo
-	  && LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
-	check_load_store_for_partial_vectors (loop_vinfo, vectype, slp_node,
-					      vls_type, group_size, &ls,
-					      mask_node);
+      if (use_partial_vectors_p
+	  && !check_load_store_for_partial_vectors (vinfo, vectype, slp_node,
+						    vls_type, group_size, &ls,
+						    mask_node))
+	{
+	  if (loop_vinfo)
+	    LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	  else
+	    {
+	      if (dump_enabled_p ())
+		dump_printf_loc (
+		  MSG_MISSED_OPTIMIZATION, vect_location,
+		  "SLP store needs but cannot use partial vectors.\n");
+	      return false;
+	    }
+	}
 
       if (!vect_maybe_update_slp_op_vectype (op_node, vectype)
 	  || (mask_node
@@ -8693,7 +9027,7 @@ vectorizable_store (vec_info *vinfo,
 	      tree this_off = build_int_cst (TREE_TYPE (alias_off),
 					     group_el * elsz);
 	      newref = build2 (MEM_REF, ltype, running_off, this_off);
-	      vect_copy_ref_info (newref, DR_REF (first_dr_info->dr));
+	      vect_copy_ref_info (newref, first_stmt_info);
 
 	      /* And store it to *running_off.  */
 	      assign = gimple_build_assign (newref, elem);
@@ -8749,14 +9083,14 @@ vectorizable_store (vec_info *vinfo,
     }
 
   gcc_assert (alignment_support_scheme);
-  vec_loop_masks *loop_masks
-    = (loop_vinfo && LOOP_VINFO_FULLY_MASKED_P (loop_vinfo)
-       ? &LOOP_VINFO_MASKS (loop_vinfo)
-       : NULL);
-  vec_loop_lens *loop_lens
-    = (loop_vinfo && LOOP_VINFO_FULLY_WITH_LENGTH_P (loop_vinfo)
-       ? &LOOP_VINFO_LENS (loop_vinfo)
-       : NULL);
+
+  bool masks_p
+    = use_partial_vectors_p
+      && (vinfo->partial_vector_style == vect_partial_vectors_while_ult
+	  || vinfo->partial_vector_style == vect_partial_vectors_avx512);
+
+  bool lens_p = use_partial_vectors_p
+		&& vinfo->partial_vector_style == vect_partial_vectors_len;
 
   /* The vect_transform_stmt and vect_analyze_stmt will go here but there
      are some difference here.  We cannot enable both the lens and masks
@@ -8764,14 +9098,14 @@ vectorizable_store (vec_info *vinfo,
      Shouldn't go with length-based approach if fully masked.  */
   if (cost_vec == NULL)
     /* The cost_vec is NULL during transform.  */
-    gcc_assert ((!loop_lens || !loop_masks));
+    gcc_assert ((!lens_p || !masks_p));
 
   /* Targets with store-lane instructions must not require explicit
      realignment.  vect_supportable_dr_alignment always returns either
      dr_aligned or dr_unaligned_supported for masked operations.  */
   gcc_assert ((memory_access_type != VMAT_LOAD_STORE_LANES
 	       && !mask_node
-	       && !loop_masks)
+	       && !masks_p)
 	      || alignment_support_scheme == dr_aligned
 	      || alignment_support_scheme == dr_unaligned_supported);
 
@@ -8909,22 +9243,21 @@ vectorizable_store (vec_info *vinfo,
 	  tree final_mask = NULL;
 	  tree final_len = NULL;
 	  tree bias = NULL;
-	  if (loop_masks)
-	    final_mask = vect_get_loop_mask (loop_vinfo, gsi, loop_masks,
-					     ncopies, vectype, j);
+	  if (masks_p)
+	    final_mask = vect_get_mask (vinfo, gsi, ncopies, vectype, j,
+					SLP_TREE_LANES (slp_node));
 	  if (vec_mask)
-	    final_mask = prepare_vec_mask (loop_vinfo, mask_vectype, final_mask,
+	    final_mask = prepare_vec_mask (vinfo, mask_vectype, final_mask,
 					   vec_mask, gsi);
 
 	  if (lanes_ifn == IFN_MASK_LEN_STORE_LANES)
 	    {
-	      if (loop_lens)
-		final_len = vect_get_loop_len (loop_vinfo, gsi, loop_lens,
-					       ncopies, vectype, j, 1, true);
+	      if (lens_p)
+		final_len = vect_get_len (vinfo, gsi, ncopies, vectype, j, 1,
+					  true, SLP_TREE_LANES (slp_node));
 	      else
 		final_len = size_int (TYPE_VECTOR_SUBPARTS (vectype));
-	      signed char biasval
-		= LOOP_VINFO_PARTIAL_LOAD_STORE_BIAS (loop_vinfo);
+	      signed char biasval = vinfo->partial_load_store_bias;
 	      bias = build_int_cst (intQI_type_node, biasval);
 	      if (!final_mask)
 		{
@@ -9051,13 +9384,12 @@ vectorizable_store (vec_info *vinfo,
 	  tree bias = NULL_TREE;
 	  if (!costing_p)
 	    {
-	      if (loop_masks)
-		final_mask = vect_get_loop_mask (loop_vinfo, gsi,
-						 loop_masks, num_stmts,
-						 vectype, j);
+	      if (masks_p)
+		final_mask = vect_get_mask (vinfo, gsi, num_stmts, vectype, j,
+					    SLP_TREE_LANES (slp_node));
 	      if (vec_mask)
-		final_mask = prepare_vec_mask (loop_vinfo, mask_vectype,
-					       final_mask, vec_mask, gsi);
+		final_mask = prepare_vec_mask (vinfo, mask_vectype, final_mask,
+					       vec_mask, gsi);
 	    }
 
 	  unsigned align = get_object_alignment (DR_REF (first_dr_info->dr));
@@ -9120,15 +9452,14 @@ vectorizable_store (vec_info *vinfo,
 
 	      if (ls.gs.ifn == IFN_MASK_LEN_SCATTER_STORE)
 		{
-		  if (loop_lens)
-		    final_len = vect_get_loop_len (loop_vinfo, gsi,
-						   loop_lens, num_stmts,
-						   vectype, j, 1, true);
+		  if (lens_p)
+		    final_len
+		      = vect_get_len (vinfo, gsi, num_stmts, vectype, j, 1,
+				      true, SLP_TREE_LANES (slp_node));
 		  else
 		    final_len = size_int (TYPE_VECTOR_SUBPARTS (vectype));
 
-		  signed char biasval
-		    = LOOP_VINFO_PARTIAL_LOAD_STORE_BIAS (loop_vinfo);
+		  signed char biasval = vinfo->partial_load_store_bias;
 		  bias = build_int_cst (intQI_type_node, biasval);
 		  if (!final_mask)
 		    {
@@ -9415,7 +9746,7 @@ vectorizable_store (vec_info *vinfo,
       = STMT_VINFO_SIMD_LANE_ACCESS_P (stmt_info) != 0;
   if (!costing_p
       && simd_lane_access_p
-      && !loop_masks
+      && !masks_p
       && TREE_CODE (DR_BASE_ADDRESS (first_dr_info->dr)) == ADDR_EXPR
       && VAR_P (TREE_OPERAND (DR_BASE_ADDRESS (first_dr_info->dr), 0))
       && integer_zerop (get_dr_vinfo_offset (vinfo, first_dr_info))
@@ -9442,17 +9773,20 @@ vectorizable_store (vec_info *vinfo,
       if (memory_access_type == VMAT_CONTIGUOUS_REVERSE)
 	{
 	  if (costing_p)
-	    inside_cost += record_stmt_cost (cost_vec, 1, vec_perm,
-					     slp_node, 0, vect_body);
-	  else
 	    {
 	      tree perm_mask = perm_mask_for_reverse (vectype);
+	      ls.perms.safe_push ({perm_mask, 1, 1});
+	      inside_cost += record_stmt_cost (cost_vec, 1, vec_perm,
+					       slp_node, 0, vect_body);
+	    }
+	  else
+	    {
 	      tree new_temp = make_ssa_name (vectype);
 
 	      /* Generate the permute statement.  */
 	      gimple *perm_stmt
 		= gimple_build_assign (new_temp, VEC_PERM_EXPR, vec_oprnd,
-				       vec_oprnd, perm_mask);
+				       vec_oprnd, ls.perms.last ().mask);
 	      vect_finish_stmt_generation (vinfo, stmt_info, perm_stmt, gsi);
 
 	      perm_stmt = SSA_NAME_DEF_STMT (new_temp);
@@ -9469,14 +9803,14 @@ vectorizable_store (vec_info *vinfo,
       tree final_mask = NULL_TREE;
       tree final_len = NULL_TREE;
       tree bias = NULL_TREE;
-      if (loop_masks)
-	final_mask = vect_get_loop_mask (loop_vinfo, gsi, loop_masks,
-					 vec_num, vectype, i);
+      if (masks_p)
+	final_mask = vect_get_mask (vinfo, gsi, vec_num, vectype, i,
+				    SLP_TREE_LANES (slp_node));
       if (vec_mask)
 	vec_mask = vec_masks[i];
       if (vec_mask)
-	final_mask = prepare_vec_mask (loop_vinfo, mask_vectype, final_mask,
-				       vec_mask, gsi);
+	final_mask
+	  = prepare_vec_mask (vinfo, mask_vectype, final_mask, vec_mask, gsi);
 
       if (i > 0)
 	/* Bump the vector pointer.  */
@@ -9497,22 +9831,22 @@ vectorizable_store (vec_info *vinfo,
 	misalign = misalignment;
       if (dataref_offset == NULL_TREE
 	  && TREE_CODE (dataref_ptr) == SSA_NAME)
-	set_ptr_info_alignment (dataref_ptr, align, misalign);
+	set_ssa_name_alignment (dataref_ptr, align, misalign);
       align = least_bit_hwi (misalign | align);
 
-      /* Compute IFN when LOOP_LENS or final_mask valid.  */
+      /* Compute IFN when LEN_LOOP_P or final_mask valid.  */
       machine_mode vmode = TYPE_MODE (vectype);
       machine_mode new_vmode = vmode;
       internal_fn partial_ifn = IFN_LAST;
-      if (loop_lens)
+      if (lens_p)
 	{
 	  opt_machine_mode new_ovmode
 	    = get_len_load_store_mode (vmode, false, &partial_ifn);
 	  new_vmode = new_ovmode.require ();
 	  unsigned factor
 	    = (new_ovmode == vmode) ? 1 : GET_MODE_UNIT_SIZE (vmode);
-	  final_len = vect_get_loop_len (loop_vinfo, gsi, loop_lens,
-					 vec_num, vectype, i, factor, true);
+	  final_len = vect_get_len (vinfo, gsi, vec_num, vectype, i, factor,
+				    true, SLP_TREE_LANES (slp_node));
 	}
       else if (final_mask)
 	{
@@ -9527,7 +9861,7 @@ vectorizable_store (vec_info *vinfo,
 	  if (!final_len)
 	    {
 	      /* Pass VF value to 'len' argument of
-		 MASK_LEN_STORE if LOOP_LENS is invalid.  */
+		 MASK_LEN_STORE if lens_p is false.  */
 	      final_len = size_int (TYPE_VECTOR_SUBPARTS (vectype));
 	    }
 	  if (!final_mask)
@@ -9540,7 +9874,7 @@ vectorizable_store (vec_info *vinfo,
 	}
       if (final_len)
 	{
-	  signed char biasval = LOOP_VINFO_PARTIAL_LOAD_STORE_BIAS (loop_vinfo);
+	  signed char biasval = vinfo->partial_load_store_bias;
 	  bias = build_int_cst (intQI_type_node, biasval);
 	}
 
@@ -9597,7 +9931,7 @@ vectorizable_store (vec_info *vinfo,
 	    TREE_TYPE (data_ref)
 	      = build_aligned_type (TREE_TYPE (data_ref),
 				    align * BITS_PER_UNIT);
-	  vect_copy_ref_info (data_ref, DR_REF (first_dr_info->dr));
+	  vect_copy_ref_info (data_ref, first_stmt_info);
 	  new_stmt = gimple_build_assign (data_ref, vec_oprnd);
 	  vect_finish_stmt_generation (vinfo, stmt_info, new_stmt, gsi);
 	}
@@ -9978,7 +10312,7 @@ vectorizable_load (vec_info *vinfo,
   bool type_mode_padding_p
     = TYPE_PRECISION (scalar_type) < GET_MODE_PRECISION (GET_MODE_INNER (mode));
 
-  if (TREE_CODE (scalar_type) == BITINT_TYPE
+  if (BITINT_TYPE_P (scalar_type)
       && !type_has_mode_precision_p (scalar_type))
     {
       if (dump_enabled_p ())
@@ -10032,15 +10366,36 @@ vectorizable_load (vec_info *vinfo,
 	}
     }
 
+  /* FORNOW.  Partial vector loads are not needed for permuted contiguous
+     loads in a BB SLP region because get_load_store_type only allows
+     load permutations whose inputs are full vectors.  */
+  bool permuted_bb_load_p
+    = (bb_vinfo && ls.slp_perm && memory_access_type == VMAT_CONTIGUOUS);
+
+  bool use_partial_vectors_p
+    = !permuted_bb_load_p
+      && can_use_partial_vectors_p (vinfo, slp_node, nunits);
+
   bool costing_p = cost_vec;
 
   if (costing_p) /* transformation not required.  */
     {
-      if (loop_vinfo
-	  && LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
-	check_load_store_for_partial_vectors (loop_vinfo, vectype, slp_node,
-					      VLS_LOAD, group_size, &ls,
-					      mask_node, &ls.elsvals);
+      if (use_partial_vectors_p
+	  && !check_load_store_for_partial_vectors (vinfo, vectype, slp_node,
+						    VLS_LOAD, group_size, &ls,
+						    mask_node, &ls.elsvals))
+	{
+	  if (loop_vinfo)
+	    LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	  else
+	    {
+	      if (dump_enabled_p ())
+		dump_printf_loc (
+		  MSG_MISSED_OPTIMIZATION, vect_location,
+		  "SLP load needs but cannot use partial vectors.\n");
+	      return false;
+	    }
+	}
 
       /* If the type needs padding we must zero inactive elements.
 	 Check if we can do that with a VEC_COND_EXPR and store the
@@ -10499,7 +10854,7 @@ vectorizable_load (vec_info *vinfo,
 	      tree this_off = build_int_cst (TREE_TYPE (alias_off),
 					     load_el * elsz + cst_offset);
 	      tree data_ref = build2 (MEM_REF, ltype, running_off, this_off);
-	      vect_copy_ref_info (data_ref, DR_REF (first_dr_info->dr));
+	      vect_copy_ref_info (data_ref, first_stmt_info);
 	      new_temp = make_ssa_name (ltype);
 	      new_stmt = gimple_build_assign (new_temp, data_ref);
 	      vect_finish_stmt_generation (vinfo, stmt_info, new_stmt, gsi);
@@ -10579,7 +10934,7 @@ vectorizable_load (vec_info *vinfo,
 	    {
 	      unsigned n_perms2;
 	      vect_transform_slp_perm_load (vinfo, slp_node, dr_chain, gsi, vf,
-					    false, &n_perms2);
+					    false, &ls, &n_perms2);
 	      gcc_assert (ls.n_perms == n_perms2);
 	    }
 	}
@@ -10606,6 +10961,8 @@ vectorizable_load (vec_info *vinfo,
   if (mat_gather_scatter_p (memory_access_type)
       && !ls.ls_type)
     grouped_load = false;
+
+  unsigned int active_lanes = SLP_TREE_LANES (slp_node);
 
   if (grouped_load
       || SLP_TREE_LOAD_PERMUTATION (slp_node).exists ())
@@ -10655,8 +11012,25 @@ vectorizable_load (vec_info *vinfo,
 	     variable VF; see vect_transform_slp_perm_load.  */
 	  unsigned int const_vf = vf.to_constant ();
 	  unsigned int const_nunits = nunits.to_constant ();
-	  vec_num = CEIL (group_size * const_vf, const_nunits);
+
+	  /* FORNOW.  Omit any unused partial input vector of a permuted SLP
+	     load (e.g.  V4SI with a DR group of 5 lanes but the permutation
+	     uses only the first 3).  */
+	  if (permuted_bb_load_p)
+	    {
+	      vec_num = group_size / const_nunits;
+
+	      /* Check that the partial input vector really is unused by the
+		 permutation.  */
+	      unsigned int j, k;
+	      FOR_EACH_VEC_ELT (SLP_TREE_LOAD_PERMUTATION (slp_node), j, k)
+		gcc_checking_assert (k < vec_num * const_nunits);
+	    }
+	  else
+	    vec_num = CEIL (group_size * const_vf, const_nunits);
+
 	  group_gap_adj = vf * group_size - nunits * vec_num;
+	  active_lanes = group_size;
 	}
       else
 	{
@@ -10674,14 +11048,13 @@ vectorizable_load (vec_info *vinfo,
       ref_type = reference_alias_ptr_type (DR_REF (first_dr_info->dr));
     }
 
-  vec_loop_masks *loop_masks
-    = (loop_vinfo && LOOP_VINFO_FULLY_MASKED_P (loop_vinfo)
-       ? &LOOP_VINFO_MASKS (loop_vinfo)
-       : NULL);
-  vec_loop_lens *loop_lens
-    = (loop_vinfo && LOOP_VINFO_FULLY_WITH_LENGTH_P (loop_vinfo)
-       ? &LOOP_VINFO_LENS (loop_vinfo)
-       : NULL);
+  bool masks_p
+    = use_partial_vectors_p
+      && (vinfo->partial_vector_style == vect_partial_vectors_while_ult
+	  || vinfo->partial_vector_style == vect_partial_vectors_avx512);
+
+  bool lens_p = use_partial_vectors_p
+		&& vinfo->partial_vector_style == vect_partial_vectors_len;
 
   /* The vect_transform_stmt and vect_analyze_stmt will go here but there
      are some difference here.  We cannot enable both the lens and masks
@@ -10689,7 +11062,7 @@ vectorizable_load (vec_info *vinfo,
      Shouldn't go with length-based approach if fully masked.  */
   if (cost_vec == NULL)
     /* The cost_vec is NULL during transform.  */
-    gcc_assert ((!loop_lens || !loop_masks));
+    gcc_assert ((!lens_p || !masks_p));
 
   /* Targets with store-lane instructions must not require explicit
      realignment.  vect_supportable_dr_alignment always returns either
@@ -10697,7 +11070,7 @@ vectorizable_load (vec_info *vinfo,
      operations.  */
   gcc_assert ((memory_access_type != VMAT_LOAD_STORE_LANES
 	       && !mask_node
-	       && !loop_masks)
+	       && !masks_p)
 	      || mat_gather_scatter_p (memory_access_type)
 	      || alignment_support_scheme == dr_aligned
 	      || alignment_support_scheme == dr_unaligned_supported);
@@ -10901,22 +11274,21 @@ vectorizable_load (vec_info *vinfo,
 	  tree final_mask = NULL_TREE;
 	  tree final_len = NULL_TREE;
 	  tree bias = NULL_TREE;
-	  if (loop_masks)
-	    final_mask = vect_get_loop_mask (loop_vinfo, gsi, loop_masks,
-					     ncopies, vectype, j);
+	  if (masks_p)
+	    final_mask
+	      = vect_get_mask (vinfo, gsi, ncopies, vectype, j, active_lanes);
 	  if (vec_mask)
-	    final_mask = prepare_vec_mask (loop_vinfo, mask_vectype, final_mask,
+	    final_mask = prepare_vec_mask (vinfo, mask_vectype, final_mask,
 					   vec_mask, gsi);
 
 	  if (lanes_ifn == IFN_MASK_LEN_LOAD_LANES)
 	    {
-	      if (loop_lens)
-		final_len = vect_get_loop_len (loop_vinfo, gsi, loop_lens,
-					       ncopies, vectype, j, 1, true);
+	      if (lens_p)
+		final_len = vect_get_len (vinfo, gsi, ncopies, vectype, j, 1,
+					  true, active_lanes);
 	      else
 		final_len = size_int (TYPE_VECTOR_SUBPARTS (vectype));
-	      signed char biasval
-		= LOOP_VINFO_PARTIAL_LOAD_STORE_BIAS (loop_vinfo);
+	      signed char biasval = vinfo->partial_load_store_bias;
 	      bias = build_int_cst (intQI_type_node, biasval);
 	      if (!final_mask)
 		{
@@ -11051,12 +11423,12 @@ vectorizable_load (vec_info *vinfo,
 	    {
 	      if (mask_node)
 		vec_mask = vec_masks[i];
-	      if (loop_masks)
-		final_mask = vect_get_loop_mask (loop_vinfo, gsi, loop_masks,
-						 vec_num, vectype, i);
+	      if (masks_p)
+		final_mask = vect_get_mask (vinfo, gsi, vec_num, vectype, i,
+					    active_lanes);
 	      if (vec_mask)
-		final_mask = prepare_vec_mask (loop_vinfo, mask_vectype,
-					       final_mask, vec_mask, gsi);
+		final_mask = prepare_vec_mask (vinfo, mask_vectype, final_mask,
+					       vec_mask, gsi);
 
 	      if (i > 0 && !STMT_VINFO_GATHER_SCATTER_P (stmt_info))
 		dataref_ptr = bump_vector_ptr (vinfo, dataref_ptr, gsi,
@@ -11123,14 +11495,13 @@ vectorizable_load (vec_info *vinfo,
 
 	      if (ls.gs.ifn == IFN_MASK_LEN_GATHER_LOAD)
 		{
-		  if (loop_lens)
-		    final_len = vect_get_loop_len (loop_vinfo, gsi, loop_lens,
-						   vec_num, vectype, i, 1, true);
+		  if (lens_p)
+		    final_len = vect_get_len (vinfo, gsi, vec_num, vectype, i,
+					      1, true, active_lanes);
 		  else
 		    final_len = build_int_cst (sizetype,
 					       TYPE_VECTOR_SUBPARTS (vectype));
-		  signed char biasval
-		    = LOOP_VINFO_PARTIAL_LOAD_STORE_BIAS (loop_vinfo);
+		  signed char biasval = vinfo->partial_load_store_bias;
 		  bias = build_int_cst (intQI_type_node, biasval);
 		  if (!final_mask)
 		    {
@@ -11308,18 +11679,38 @@ vectorizable_load (vec_info *vinfo,
 	      unsigned HOST_WIDE_INT const_nunits = nunits.to_constant ();
 	      if (costing_p)
 		{
-		  /* For emulated gathers N offset vector element
-		     offset add is consumed by the load).  */
-		  inside_cost = record_stmt_cost (cost_vec, 1, vec_deconstruct,
-						  slp_node, 0, vect_body);
-		  /* N scalar loads plus gathering them into a
-		     vector.  */
-		  inside_cost
-		    = record_stmt_cost (cost_vec, const_nunits, scalar_load,
-					slp_node, 0, vect_body);
-		  inside_cost
-		    = record_stmt_cost (cost_vec, 1, vec_construct,
-					slp_node, 0, vect_body);
+		  if (ls.gs_offset_uniform_p)
+		    {
+		      if (dump_enabled_p ())
+			dump_printf_loc (MSG_NOTE, vect_location,
+					 "computing cost for broadcast\n");
+		      /* Broadcast optimization: 1 extract + 1 load
+			 + 1 broadcast.  */
+		      inside_cost = record_stmt_cost (cost_vec, 1,
+						      vec_to_scalar, slp_node,
+						      0, vect_body);
+		      inside_cost += record_stmt_cost (cost_vec, 1, scalar_load,
+						       slp_node, 0, vect_body);
+		      inside_cost += record_stmt_cost (cost_vec, 1,
+						       scalar_to_vec, slp_node,
+						       0, vect_body);
+		    }
+		  else
+		    {
+		      /* For emulated gathers N offset vector element
+			 offset add is consumed by the load).  */
+		      inside_cost = record_stmt_cost (cost_vec, 1,
+						      vec_deconstruct, slp_node,
+						      0, vect_body);
+		      /* N scalar loads plus gathering them into a
+			 vector.  */
+		      inside_cost
+			= record_stmt_cost (cost_vec, const_nunits, scalar_load,
+					    slp_node, 0, vect_body);
+		      inside_cost
+			= record_stmt_cost (cost_vec, 1, vec_construct,
+					    slp_node, 0, vect_body);
+		    }
 		  continue;
 		}
 	      tree offset_vectype = TREE_TYPE (vec_offsets[0]);
@@ -11339,23 +11730,32 @@ vectorizable_load (vec_info *vinfo,
 	      tree ltype = build_aligned_type (TREE_TYPE (vectype), align);
 	      for (unsigned k = 0; k < const_nunits; ++k)
 		{
-		  tree boff = size_binop (MULT_EXPR, TYPE_SIZE (idx_type),
-					  bitsize_int (k + elt_offset));
-		  tree idx = gimple_build (&stmts, BIT_FIELD_REF, idx_type,
-					   vec_offset, TYPE_SIZE (idx_type),
-					   boff);
-		  idx = gimple_convert (&stmts, sizetype, idx);
-		  idx = gimple_build (&stmts, MULT_EXPR, sizetype, idx, scale);
-		  tree ptr = gimple_build (&stmts, PLUS_EXPR,
-					   TREE_TYPE (dataref_ptr),
-					   dataref_ptr, idx);
-		  ptr = gimple_convert (&stmts, ptr_type_node, ptr);
-		  tree elt = make_ssa_name (TREE_TYPE (vectype));
-		  tree ref = build2 (MEM_REF, ltype, ptr,
-				     build_int_cst (ref_type, 0));
-		  new_stmt = gimple_build_assign (elt, ref);
-		  gimple_set_vuse (new_stmt, gimple_vuse (gsi_stmt (*gsi)));
-		  gimple_seq_add_stmt (&stmts, new_stmt);
+		  tree elt;
+		  /* If all lanes are uniform then generate broadcast otherwise
+		     emulated gathers.  */
+		  if (ls.gs_offset_uniform_p && k > 0)
+		    elt = (*ctor_elts)[0].value;
+		  else
+		    {
+		      tree boff = size_binop (MULT_EXPR, TYPE_SIZE (idx_type),
+					      bitsize_int (k + elt_offset));
+		      tree idx = gimple_build (&stmts, BIT_FIELD_REF, idx_type,
+					       vec_offset, TYPE_SIZE (idx_type),
+					       boff);
+		      idx = gimple_convert (&stmts, sizetype, idx);
+		      idx = gimple_build (&stmts, MULT_EXPR, sizetype, idx,
+					  scale);
+		      tree ptr = gimple_build (&stmts, PLUS_EXPR,
+					       TREE_TYPE (dataref_ptr),
+					       dataref_ptr, idx);
+		      ptr = gimple_convert (&stmts, ptr_type_node, ptr);
+		      elt = make_ssa_name (TREE_TYPE (vectype));
+		      tree ref = build2 (MEM_REF, ltype, ptr,
+					 build_int_cst (ref_type, 0));
+		      new_stmt = gimple_build_assign (elt, ref);
+		      gimple_set_vuse (new_stmt, gimple_vuse (gsi_stmt (*gsi)));
+		      gimple_seq_add_stmt (&stmts, new_stmt);
+		    }
 		  CONSTRUCTOR_APPEND_ELT (ctor_elts, NULL_TREE, elt);
 		}
 	      gsi_insert_seq_before (gsi, stmts, GSI_SAME_STMT);
@@ -11369,7 +11769,7 @@ vectorizable_load (vec_info *vinfo,
 	  /* DATA_REF is null if we've already built the statement.  */
 	  if (data_ref)
 	    {
-	      vect_copy_ref_info (data_ref, DR_REF (first_dr_info->dr));
+	      vect_copy_ref_info (data_ref, first_stmt_info);
 	      new_stmt = gimple_build_assign (vec_dest, data_ref);
 	    }
 	  new_temp = (need_zeroing
@@ -11425,7 +11825,7 @@ vectorizable_load (vec_info *vinfo,
 	    {
 	      unsigned n_perms2;
 	      vect_transform_slp_perm_load (vinfo, slp_node, dr_chain, gsi, vf,
-					    false, &n_perms2);
+					    false, &ls, &n_perms2);
 	      gcc_assert (ls.n_perms == n_perms2);
 	    }
 	}
@@ -11528,12 +11928,12 @@ vectorizable_load (vec_info *vinfo,
 	{
 	  if (mask_node)
 	    vec_mask = vec_masks[i];
-	  if (loop_masks)
-	    final_mask = vect_get_loop_mask (loop_vinfo, gsi, loop_masks,
-					     vec_num, vectype, i);
+	  if (masks_p)
+	    final_mask
+	      = vect_get_mask (vinfo, gsi, vec_num, vectype, i, active_lanes);
 	  if (vec_mask)
-	    final_mask = prepare_vec_mask (loop_vinfo, mask_vectype,
-					   final_mask, vec_mask, gsi);
+	    final_mask = prepare_vec_mask (vinfo, mask_vectype, final_mask,
+					   vec_mask, gsi);
 
 	  if (i > 0)
 	    dataref_ptr = bump_vector_ptr (vinfo, dataref_ptr, gsi, stmt_info,
@@ -11553,7 +11953,14 @@ vectorizable_load (vec_info *vinfo,
 	    unsigned HOST_WIDE_INT align;
 	    align = known_alignment (DR_TARGET_ALIGNMENT (first_dr_info));
 	    if (alignment_support_scheme == dr_aligned)
-	      misalign = 0;
+	      {
+		/* Aligning a whole speculative read window does not give
+		   each vector load that window's alignment.  */
+		if (dr_safe_speculative_read_required (stmt_info))
+		  align = MIN (align, known_alignment (tree_to_poly_uint64
+					      (TYPE_SIZE_UNIT (vectype))));
+		misalign = 0;
+	      }
 	    else if (misalignment == DR_MISALIGNMENT_UNKNOWN)
 	      {
 		align = dr_alignment (vect_dr_behavior (vinfo, first_dr_info));
@@ -11563,22 +11970,22 @@ vectorizable_load (vec_info *vinfo,
 	      misalign = misalignment;
 	    if (dataref_offset == NULL_TREE
 		&& TREE_CODE (dataref_ptr) == SSA_NAME)
-	      set_ptr_info_alignment (dataref_ptr, align, misalign);
+	      set_ssa_name_alignment (dataref_ptr, align, misalign);
 	    align = least_bit_hwi (misalign | align);
 
-	    /* Compute IFN when LOOP_LENS or final_mask valid.  */
+	    /* Compute IFN when LEN_LOOP_P or final_mask valid.  */
 	    machine_mode vmode = TYPE_MODE (vectype);
 	    machine_mode new_vmode = vmode;
 	    internal_fn partial_ifn = IFN_LAST;
-	    if (loop_lens)
+	    if (lens_p)
 	      {
 		opt_machine_mode new_ovmode
 		  = get_len_load_store_mode (vmode, true, &partial_ifn);
 		new_vmode = new_ovmode.require ();
 		unsigned factor
 		  = (new_ovmode == vmode) ? 1 : GET_MODE_UNIT_SIZE (vmode);
-		final_len = vect_get_loop_len (loop_vinfo, gsi, loop_lens,
-					       vec_num, vectype, i, factor, true);
+		final_len = vect_get_len (vinfo, gsi, vec_num, vectype, i,
+					  factor, true, active_lanes);
 	      }
 	    else if (final_mask)
 	      {
@@ -11594,7 +12001,7 @@ vectorizable_load (vec_info *vinfo,
 		if (!final_len)
 		  {
 		    /* Pass VF value to 'len' argument of
-		       MASK_LEN_LOAD if LOOP_LENS is invalid.  */
+		       MASK_LEN_LOAD if LEN_LOOP_P is false.  */
 		    final_len = size_int (TYPE_VECTOR_SUBPARTS (vectype));
 		  }
 		if (!final_mask)
@@ -11607,8 +12014,7 @@ vectorizable_load (vec_info *vinfo,
 	      }
 	    if (final_len)
 	      {
-		signed char biasval
-		  = LOOP_VINFO_PARTIAL_LOAD_STORE_BIAS (loop_vinfo);
+		signed char biasval = vinfo->partial_load_store_bias;
 		bias = build_int_cst (intQI_type_node, biasval);
 	      }
 
@@ -11788,8 +12194,7 @@ vectorizable_load (vec_info *vinfo,
 		  data_ref = build_constructor (vectype, NULL);
 		else if (ltype != vectype)
 		  {
-		    vect_copy_ref_info (data_ref,
-					DR_REF (first_dr_info->dr));
+		    vect_copy_ref_info (data_ref, first_stmt_info);
 		    tree tem = make_ssa_name (ltype);
 		    new_stmt = gimple_build_assign (tem, data_ref);
 		    vect_finish_stmt_generation (vinfo, stmt_info, new_stmt,
@@ -11871,7 +12276,7 @@ vectorizable_load (vec_info *vinfo,
 	    vect_finish_stmt_generation (vinfo, stmt_info, new_stmt, gsi);
 	    data_ref = build2 (MEM_REF, vectype,
 			       ptr, build_int_cst (ref_type, 0));
-	    vect_copy_ref_info (data_ref, DR_REF (first_dr_info->dr));
+	    vect_copy_ref_info (data_ref, first_stmt_info);
 	    vec_dest = vect_create_destination_var (scalar_dest, vectype);
 	    new_stmt = gimple_build_assign (vec_dest, data_ref);
 	    new_temp = make_ssa_name (vec_dest, new_stmt);
@@ -11949,7 +12354,7 @@ vectorizable_load (vec_info *vinfo,
 	  /* DATA_REF is null if we've already built the statement.  */
 	  if (data_ref)
 	    {
-	      vect_copy_ref_info (data_ref, DR_REF (first_dr_info->dr));
+	      vect_copy_ref_info (data_ref, first_stmt_info);
 	      new_stmt = gimple_build_assign (vec_dest, data_ref);
 	    }
 
@@ -12005,13 +12410,17 @@ vectorizable_load (vec_info *vinfo,
       if (memory_access_type == VMAT_CONTIGUOUS_REVERSE)
 	{
 	  if (costing_p)
-	    inside_cost = record_stmt_cost (cost_vec, 1, vec_perm,
-					    slp_node, 0, vect_body);
-	  else
 	    {
 	      tree perm_mask = perm_mask_for_reverse (vectype);
+	      ls.perms.safe_push ({perm_mask, 1, 1});
+	      inside_cost = record_stmt_cost (cost_vec, 1, vec_perm,
+					      slp_node, 0, vect_body);
+	    }
+	  else
+	    {
 	      new_temp = permute_vec_elements (vinfo, new_temp, new_temp,
-					       perm_mask, stmt_info, gsi);
+					       ls.perms.last ().mask,
+					       stmt_info, gsi);
 	      new_stmt = SSA_NAME_DEF_STMT (new_temp);
 	    }
 	}
@@ -12077,8 +12486,8 @@ vectorizable_load (vec_info *vinfo,
 	{
 	  unsigned n_perms2, n_loads2;
 	  bool ok = vect_transform_slp_perm_load (vinfo, slp_node, dr_chain,
-						  gsi, vf, false, &n_perms2,
-						  &n_loads2, true);
+						  gsi, vf, false, &ls,
+						  &n_perms2, &n_loads2, true);
 	  gcc_assert (ok && ls.n_perms == n_perms2 && ls.n_loads == n_loads2);
 	}
     }
@@ -12224,6 +12633,10 @@ vectorizable_condition (vec_info *vinfo,
       /* std::swap (then_clause, else_clause); */
     }
 
+  bool use_partial_vectors_p
+    = can_use_partial_vectors_p (vinfo, slp_node,
+				 TYPE_VECTOR_SUBPARTS (vectype));
+
   if (cost_vec)
     {
       vect_cost_for_stmt kind = vector_stmt;
@@ -12244,29 +12657,39 @@ vectorizable_condition (vec_info *vinfo,
 	  return false;
 	}
 
-      if (loop_vinfo && for_reduction
-	  && LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
+      if (for_reduction && use_partial_vectors_p)
 	{
 	  if (reduction_type == EXTRACT_LAST_REDUCTION)
 	    {
 	      if (direct_internal_fn_supported_p (IFN_LEN_FOLD_EXTRACT_LAST,
 						  vectype, OPTIMIZE_FOR_SPEED))
-		vect_record_loop_len (loop_vinfo,
-				      &LOOP_VINFO_LENS (loop_vinfo),
-				      vec_num, vectype, 1);
+		vect_record_len (vinfo, vec_num, vectype, 1,
+				 SLP_TREE_LANES (slp_node));
 	      else
-		vect_record_loop_mask (loop_vinfo,
-				       &LOOP_VINFO_MASKS (loop_vinfo),
-				       vec_num, vectype, NULL);
+		vect_record_mask (vinfo, vec_num, vectype, NULL_TREE,
+				  SLP_TREE_LANES (slp_node));
 	    }
 	  /* Extra inactive lanes should be safe for vect_nested_cycle.  */
 	  else if (!nested_cycle_p)
 	    {
-	      if (dump_enabled_p ())
-		dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-				 "conditional reduction prevents the use"
-				 " of partial vectors.\n");
-	      LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+	      if (loop_vinfo)
+		{
+		  if (dump_enabled_p ()
+		      && LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo))
+		    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+				     "conditional reduction prevents the use"
+				     " of partial vectors.\n");
+		  LOOP_VINFO_CAN_USE_PARTIAL_VECTORS_P (loop_vinfo) = false;
+		}
+	      else
+		{
+		  if (dump_enabled_p ())
+		    dump_printf_loc (MSG_NOTE, vect_location,
+				     "SLP can't use a mask or length because"
+				     " conditional reduction prevents the use"
+				     " of partial vectors.\n");
+		  return false;
+		}
 	    }
 	}
 
@@ -12287,22 +12710,25 @@ vectorizable_condition (vec_info *vinfo,
   /* See whether another part of the vectorized code applies a loop
      mask to the condition, or to its inverse.  */
 
-  vec_loop_masks *masks = NULL;
-  vec_loop_lens *lens = NULL;
-  if (loop_vinfo && LOOP_VINFO_FULLY_WITH_LENGTH_P (loop_vinfo))
+  bool masks_p = false;
+  bool lens_p = false;
+  if (use_partial_vectors_p
+      && vinfo->partial_vector_style == vect_partial_vectors_len)
     {
       if (reduction_type == EXTRACT_LAST_REDUCTION)
-	lens = &LOOP_VINFO_LENS (loop_vinfo);
+	lens_p = true;
     }
-  else if (loop_vinfo && LOOP_VINFO_FULLY_MASKED_P (loop_vinfo))
+  else if (use_partial_vectors_p
+	   && (vinfo->partial_vector_style == vect_partial_vectors_while_ult
+	       || vinfo->partial_vector_style == vect_partial_vectors_avx512))
     {
       if (reduction_type == EXTRACT_LAST_REDUCTION)
-	masks = &LOOP_VINFO_MASKS (loop_vinfo);
-      else
+	masks_p = true;
+      else if (loop_vinfo)
 	{
 	  scalar_cond_masked_key cond (cond_expr, 1);
 	  if (loop_vinfo->scalar_cond_masked_set.contains (cond))
-	    masks = &LOOP_VINFO_MASKS (loop_vinfo);
+	    masks_p = true;
 	  else
 	    {
 	      bool honor_nans = HONOR_NANS (TREE_TYPE (cond.op0));
@@ -12315,7 +12741,7 @@ vectorizable_condition (vec_info *vinfo,
 	      cond.code = orig_code;
 	      if (loop_vinfo->scalar_cond_masked_set.contains (cond))
 		{
-		  masks = &LOOP_VINFO_MASKS (loop_vinfo);
+		  masks_p = true;
 		  swap_cond_operands = true;
 		  must_invert_cmp_result = true;
 		}
@@ -12368,7 +12794,8 @@ vectorizable_condition (vec_info *vinfo,
 	 in cases where that's necessary.  */
 
       tree len = NULL_TREE, bias = NULL_TREE;
-      if (masks || lens || reduction_type == EXTRACT_LAST_REDUCTION)
+      if (masks_p || lens_p
+	  || reduction_type == EXTRACT_LAST_REDUCTION)
 	{
 	  if (!is_gimple_val (vec_compare))
 	    {
@@ -12392,14 +12819,13 @@ vectorizable_condition (vec_info *vinfo,
 	  if (direct_internal_fn_supported_p (IFN_LEN_FOLD_EXTRACT_LAST,
 					      vectype, OPTIMIZE_FOR_SPEED))
 	    {
-	      if (lens)
+	      if (lens_p)
 		{
 		  /* ??? Do we really want the adjusted LEN here?  Isn't this
 		     based on number of elements?  */
-		  len = vect_get_loop_len (loop_vinfo, gsi, lens,
-					   vec_num, vectype, i, 1, true);
-		  signed char biasval
-		    = LOOP_VINFO_PARTIAL_LOAD_STORE_BIAS (loop_vinfo);
+		  len = vect_get_len (vinfo, gsi, vec_num, vectype, i, 1,
+				      true, SLP_TREE_LANES (slp_node));
+		  signed char biasval = vinfo->partial_load_store_bias;
 		  bias = build_int_cst (intQI_type_node, biasval);
 		}
 	      else
@@ -12408,11 +12834,10 @@ vectorizable_condition (vec_info *vinfo,
 		  bias = build_int_cst (intQI_type_node, 0);
 		}
 	    }
-	  if (masks)
+	  if (masks_p)
 	    {
-	      tree loop_mask
-		= vect_get_loop_mask (loop_vinfo, gsi, masks, vec_num,
-				      vectype, i);
+	      tree loop_mask = vect_get_mask (vinfo, gsi, vec_num, vectype, i,
+					      SLP_TREE_LANES (slp_node));
 	      tree tmp2 = make_ssa_name (vec_cmp_type);
 	      gassign *g
 		= gimple_build_assign (tmp2, BIT_AND_EXPR, vec_compare,
@@ -12548,7 +12973,7 @@ vectorizable_comparison_1 (vec_info *vinfo, tree vectype,
   /* We cannot compare non-mode precision _BitInt types.  Unlike bool
      or bit-precision INTEGER_TYPE the padding bit values are target
      dependent and possibly undefined.  */
-  if (TREE_CODE (TREE_TYPE (rhs1)) == BITINT_TYPE
+  if (BITINT_TYPE_P (TREE_TYPE (rhs1))
       && !type_has_mode_precision_p (TREE_TYPE (rhs1)))
     return false;
 
@@ -12851,8 +13276,6 @@ vectorizable_early_exit (loop_vec_info loop_vinfo, stmt_vec_info stmt_info,
   machine_mode mode = TYPE_MODE (vectype);
   int vec_num = vect_get_num_copies (loop_vinfo, slp_node);
 
-  vec_loop_masks *masks = &LOOP_VINFO_MASKS (loop_vinfo);
-  vec_loop_lens *lens = &LOOP_VINFO_LENS (loop_vinfo);
   bool masked_loop_p = LOOP_VINFO_FULLY_MASKED_P (loop_vinfo);
   bool len_loop_p = LOOP_VINFO_FULLY_WITH_LENGTH_P (loop_vinfo);
 
@@ -12878,16 +13301,22 @@ vectorizable_early_exit (loop_vec_info loop_vinfo, stmt_vec_info stmt_info,
   bool flipped = flow_bb_inside_loop_p (LOOP_VINFO_LOOP (loop_vinfo),
 					exit_true_edge->dest);
 
-  /* See if we support ADDHN and use that for the reduction.  */
+  /* See if we support ADDHN and use that for the branch reduction.  Some
+     targets produce all-ones/all-zeroes lanes for boolean comparisons.  ADDHN
+     can compress a 128-bit predicate into a 64-bit scalar cheaply enough for
+     an any-active zero test.  This is only a branch check; if the exit is
+     taken and we need the exact lane index, the target-specific
+     INDEX_FIRST_ACTIVE or COUNT_ACTIVE path can still apply a lane mask later
+     in the exit block.  */
   internal_fn ifn = IFN_VEC_TRUNC_ADD_HIGH;
   bool addhn_supported_p
-    = direct_internal_fn_supported_p (ifn, vectype, OPTIMIZE_FOR_BOTH);
+    = (vec_num > 1
+       && direct_internal_fn_supported_p (ifn, vectype, OPTIMIZE_FOR_BOTH));
   tree narrow_type = NULL_TREE;
   if (addhn_supported_p)
     {
-      /* Calculate the narrowing type for the result.  */
-      auto halfprec = TYPE_PRECISION (TREE_TYPE (vectype)) / 2;
-      auto unsignedp = TYPE_UNSIGNED (TREE_TYPE (vectype));
+      unsigned int halfprec = TYPE_PRECISION (TREE_TYPE (vectype)) / 2;
+      bool unsignedp = TYPE_UNSIGNED (TREE_TYPE (vectype));
       tree itype = build_nonstandard_integer_type (halfprec, unsignedp);
       tree tmp_type = build_vector_type (itype, TYPE_VECTOR_SUBPARTS (vectype));
       narrow_type = truth_type_for (tmp_type);
@@ -12896,10 +13325,10 @@ vectorizable_early_exit (loop_vec_info loop_vinfo, stmt_vec_info stmt_info,
 					       TYPE_MODE (narrow_type)))
 	{
 	  if (dump_enabled_p ())
-	      dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
-			       "can't use ADDHN reduction because cbranch for "
-			       "the narrowed type is not supported by the "
-			       "target.\n");
+	    dump_printf_loc (MSG_MISSED_OPTIMIZATION, vect_location,
+			     "can't use ADDHN reduction because cbranch for "
+			     "the narrowed type is not supported by the "
+			     "target.\n");
 	  addhn_supported_p = false;
 	}
     }
@@ -12926,13 +13355,72 @@ vectorizable_early_exit (loop_vec_info loop_vinfo, stmt_vec_info stmt_info,
 	{
 	  if (direct_internal_fn_supported_p (IFN_VCOND_MASK_LEN, vectype,
 					      OPTIMIZE_FOR_SPEED))
-	    vect_record_loop_len (loop_vinfo, lens, vec_num, vectype, 1);
+	    vect_record_len (loop_vinfo, vec_num, vectype, 1);
 	  else
-	    vect_record_loop_mask (loop_vinfo, masks, vec_num, vectype, NULL);
+	    vect_record_mask (loop_vinfo, vec_num, vectype, NULL_TREE);
 	}
 
       if (!vect_compute_type_for_early_break_scalar_iv (loop_vinfo))
 	return false;
+
+      tree mask_vectype = (VECTOR_BOOLEAN_TYPE_P (vectype)
+			   ? vectype : truth_type_for (vectype));
+
+      if (!LOOP_VINFO_EARLY_BREAKS_LIVE_IVS (loop_vinfo).is_empty ()
+	  && !LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo))
+	{
+	  /* The no-epilogue live-IV path needs the number of scalar
+	     iterations executed by the vector loop before the early exit.
+	     Targets can provide that directly as INDEX_FIRST_ACTIVE, or
+	     provide a predicate for the lanes before the first active lane and
+	     then count those lanes.  This lets the vector loop update a live IV
+	     without replaying the iteration in a scalar epilogue.  */
+	  if (!direct_internal_fn_supported_p (IFN_INDEX_FIRST_ACTIVE,
+					       mask_vectype,
+					       OPTIMIZE_FOR_BOTH)
+	      && (!direct_internal_fn_supported_p (IFN_TAKE_EXCL_ACTIVE,
+						   mask_vectype,
+						   OPTIMIZE_FOR_BOTH)
+		  || !direct_internal_fn_supported_p (IFN_COUNT_ACTIVE,
+						      mask_vectype,
+						      OPTIMIZE_FOR_BOTH)))
+	    {
+	      if (dump_enabled_p ())
+		dump_printf_loc (
+		  MSG_MISSED_OPTIMIZATION, vect_location,
+		  "epilogue loop is required for live induction because "
+		  "target does not support predicate position operations "
+		  "for type %T\n", mask_vectype);
+	      LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo) = true;
+	    }
+	}
+
+      /* The no-epilogue path uses the vector predicate to compute the exact
+	 scalar iteration at which a live value is needed.  When the early exit
+	 produces more than one vector predicate, the branch condition is
+	 currently a reduction of those predicates.  That is enough to know that
+	 some lane exited, but it loses which vector contained the first active
+	 lane.  Keep the scalar epilogue for both live statements and live IVs in
+	 that case until the no-epilogue path can preserve that information.
+
+	 Use the number of data-lane vectors rather than the number of copies
+	 of the boolean result.  */
+      poly_uint64 cmp_units
+	= LOOP_VINFO_VECT_FACTOR (loop_vinfo) * SLP_TREE_LANES (slp_node);
+      unsigned int cmp_vec_num = vect_get_num_vectors (cmp_units, vectype);
+      if (cmp_vec_num > 1
+	  && !LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo)
+	  && vect_has_early_break_live_outs (loop_vinfo))
+	LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo) = true;
+
+      if (!LOOP_VINFO_EARLY_BRK_NEEDS_EPILOG (loop_vinfo)
+	  && vect_has_early_break_live_outs (loop_vinfo))
+	{
+	  if (!LOOP_VINFO_EARLY_BRK_DEPS (loop_vinfo))
+	    LOOP_VINFO_EARLY_BRK_DEPS (loop_vinfo)
+	      = new hash_map<basic_block, tree>;
+	  LOOP_VINFO_EARLY_BRK_DEPS (loop_vinfo)->put (bb, vectype);
+	}
 
       return true;
     }
@@ -12996,19 +13484,17 @@ vectorizable_early_exit (loop_vec_info loop_vinfo, stmt_vec_info stmt_info,
 	for (unsigned i = 0; i < stmts.length (); i++)
 	  {
 	    tree stmt_mask
-	      = vect_get_loop_mask (loop_vinfo, gsi, masks, vec_num,
-				    vectype, i);
-	    stmt_mask
-	      = prepare_vec_mask (loop_vinfo, TREE_TYPE (stmt_mask), stmt_mask,
-				  stmts[i], &cond_gsi);
+	      = vect_get_mask (loop_vinfo, gsi, vec_num, vectype, i);
+	    stmt_mask = prepare_vec_mask (loop_vinfo, TREE_TYPE (stmt_mask),
+					  stmt_mask, stmts[i], &cond_gsi);
 	    workset.quick_push (stmt_mask);
 	  }
       else if (len_loop_p)
 	for (unsigned i = 0; i < stmts.length (); i++)
 	  {
-	    tree len_mask = vect_gen_loop_len_mask (loop_vinfo, gsi, &cond_gsi,
-						    lens, vec_num,
-						    vectype, stmts[i], i, 1);
+	    tree len_mask
+	      = vect_gen_loop_len_mask (loop_vinfo, gsi, &cond_gsi, vec_num,
+					vectype, stmts[i], i, 1);
 
 	    workset.quick_push (len_mask);
 	  }
@@ -13043,17 +13529,35 @@ vectorizable_early_exit (loop_vec_info loop_vinfo, stmt_vec_info stmt_info,
       new_temp = stmts[0];
       if (masked_loop_p)
 	{
-	  tree mask
-	    = vect_get_loop_mask (loop_vinfo, gsi, masks, 1, vectype, 0);
+	  tree mask = vect_get_mask (loop_vinfo, gsi, 1, vectype, 0);
 	  new_temp = prepare_vec_mask (loop_vinfo, TREE_TYPE (mask), mask,
 				       new_temp, &cond_gsi);
 	}
       else if (len_loop_p)
-	new_temp = vect_gen_loop_len_mask (loop_vinfo, gsi, &cond_gsi, lens,
-					   1, vectype, new_temp, 0, 1);
+	new_temp = vect_gen_loop_len_mask (loop_vinfo, gsi, &cond_gsi, 1,
+					   vectype, new_temp, 0, 1);
     }
 
   gcc_assert (new_temp);
+
+  /* Emit the condition if required.  */
+  if (vect_need_early_break_cond_p (loop_vinfo))
+    {
+      tree mask_type = TREE_TYPE (new_temp);
+      tree cmp_op = *LOOP_VINFO_EARLY_BRK_DEPS (loop_vinfo)->get (bb);
+      gcc_assert (cmp_op);
+      gcc_checking_assert (types_compatible_p (TREE_TYPE (cmp_op), mask_type));
+      gimple *def = SSA_NAME_DEF_STMT (cmp_op);
+      if (gimple_call_internal_p (def, IFN_VARYING))
+	{
+	  gimple_stmt_iterator varying_gsi = gsi_for_stmt (def);
+	  gsi_remove (&varying_gsi, true);
+	}
+      new_stmt = gimple_build_assign (cmp_op, new_temp);
+      vect_finish_stmt_generation (loop_vinfo, stmt_info, new_stmt,
+				    &cond_gsi);
+      new_temp = cmp_op;
+    }
 
   tree cst = build_zero_cst (vectype_out);
   gimple_cond_set_condition (cond_stmt, NE_EXPR, new_temp, cst);
@@ -13061,7 +13565,6 @@ vectorizable_early_exit (loop_vec_info loop_vinfo, stmt_vec_info stmt_info,
 
   /* ??? */
   SLP_TREE_VEC_DEFS (slp_node).truncate (0);
-
   return true;
 }
 
@@ -13095,8 +13598,7 @@ can_vectorize_live_stmts (vec_info *vinfo,
 
 opt_result
 vect_analyze_stmt (vec_info *vinfo,
-		   slp_tree node, slp_instance node_instance,
-		   stmt_vector_for_cost *cost_vec)
+		   slp_tree node, slp_instance node_instance)
 {
   stmt_vec_info stmt_info = SLP_TREE_REPRESENTATIVE (node);
   bb_vec_info bb_vinfo = dyn_cast <bb_vec_info> (vinfo);
@@ -13176,6 +13678,7 @@ vect_analyze_stmt (vec_info *vinfo,
 		  || (call && gimple_call_lhs (call) == NULL_TREE));
     }
 
+  stmt_vector_for_cost *cost_vec = &node->cost_vec;
   ok = true;
   if (bb_vinfo
       || (STMT_VINFO_RELEVANT_P (stmt_info)
@@ -13521,7 +14024,8 @@ get_related_vectype_for_scalar_type (machine_mode prevailing_mode,
      type.  */
   if (TYPE_ADDR_SPACE (orig_scalar_type) != TYPE_ADDR_SPACE (vectype))
     return build_qualified_type
-	     (vectype, KEEP_QUAL_ADDR_SPACE (TYPE_QUALS (orig_scalar_type)));
+      (vectype, qualifier_set {TYPE_UNQUALIFIED,
+			       TYPE_ADDR_SPACE (orig_scalar_type)});
 
   return vectype;
 }
@@ -13529,9 +14033,11 @@ get_related_vectype_for_scalar_type (machine_mode prevailing_mode,
 /* Function get_vectype_for_scalar_type.
 
    Returns the vector type corresponding to SCALAR_TYPE as supported
-   by the target.  If GROUP_SIZE is nonzero and we're performing BB
-   vectorization, make sure that the number of elements in the vector
-   is no bigger than GROUP_SIZE.  */
+   by the target, or NULL_TREE if none.  If GROUP_SIZE is nonzero and we're
+   performing BB vectorization, ensure that the number of subparts in the
+   returned type is no bigger than GROUP_SIZE, or no smaller than GROUP_SIZE if
+   a vector mask or length can be used to limit the number of lanes loaded and
+   stored.  */
 
 tree
 get_vectype_for_scalar_type (vec_info *vinfo, tree scalar_type,
@@ -13541,7 +14047,8 @@ get_vectype_for_scalar_type (vec_info *vinfo, tree scalar_type,
      constructed the SLP tree; the only valid uses of zero GROUP_SIZEs
      are tentative requests during things like early data reference
      analysis and pattern recognition.  */
-  if (is_a <bb_vec_info> (vinfo))
+  bb_vec_info bb_vinfo = dyn_cast<bb_vec_info> (vinfo);
+  if (bb_vinfo)
     gcc_assert (vinfo->slp_instances.is_empty () || group_size != 0);
   else
     group_size = 0;
@@ -13554,13 +14061,21 @@ get_vectype_for_scalar_type (vec_info *vinfo, tree scalar_type,
   /* Register the natural choice of vector type, before the group size
      has been applied.  */
   if (vectype)
-    vinfo->used_vector_modes.add (TYPE_MODE (vectype));
+    vinfo->shared->used_vector_modes.add (TYPE_MODE (vectype));
 
-  /* If the natural choice of vector type doesn't satisfy GROUP_SIZE,
-     try again with an explicit number of elements.  */
-  if (vectype
-      && group_size
-      && maybe_ge (TYPE_VECTOR_SUBPARTS (vectype), group_size))
+  if (!vectype || !group_size)
+    return vectype;
+
+  /* The natural choice of vector type satisfies GROUP_SIZE if it can be used to
+     store the whole group without a mask or length limit (known_eq) or if it
+     can be used to carve the group into pieces (known_lt).  */
+  const poly_uint64 natural_nelts = TYPE_VECTOR_SUBPARTS (vectype);
+  if (known_le (natural_nelts, group_size))
+    return vectype;
+
+  /* We might be able to use a partial vector to handle a GROUP_SIZE that is not
+     satisfied by the natural choice of vector type.  */
+  if (!bb_vinfo->prefer_partial_vectors_p)
     {
       /* Start with the biggest number of units that fits within
 	 GROUP_SIZE and halve it until we find a valid vector type.
@@ -13582,7 +14097,45 @@ get_vectype_for_scalar_type (vec_info *vinfo, tree scalar_type,
 	  nunits /= 2;
 	}
       while (nunits > 1 && !vectype);
+
+      return vectype;
     }
+
+  /* Interoperability between modes requires one to be a constant multiple of
+     the other, so do not try to substitute a narrower fixed-length vector type
+     for a variable-length vector type.  Do not try to minimize the number of
+     elements in a variable-length type either because it can increase the size
+     of vector constants (e.g., if QImode values are stored in HImode).  */
+  if (!natural_nelts.is_constant ())
+    {
+      bb_vinfo->maybe_chose_partial_vector_p = true;
+      return vectype;
+    }
+
+  /* Try to minimize the number of subparts in the partial vector type.  Start
+     with the smallest number of units that contains GROUP_SIZE and double it
+     until we find a valid vector type.  */
+  for (unsigned int nunits = 1u << ceil_log2 (group_size);
+       known_lt (nunits, natural_nelts); nunits *= 2)
+    {
+      tree candidate
+	= get_related_vectype_for_scalar_type (vinfo->vector_mode, scalar_type,
+					       nunits);
+      /* Do not replace a hardware vector mode with an emulated vector mode.  */
+      if (candidate
+	  && (VECTOR_MODE_P (TYPE_MODE (candidate))
+	      || !VECTOR_MODE_P (TYPE_MODE (vectype))))
+	{
+	  vectype = candidate;
+	  break;
+	}
+    }
+
+  /* We should have the natural vector type if nothing else. */
+  gcc_assert (vectype != NULL);
+
+  if (maybe_gt (TYPE_VECTOR_SUBPARTS (vectype), group_size))
+    bb_vinfo->maybe_chose_partial_vector_p = true;
 
   return vectype;
 }
@@ -13603,10 +14156,10 @@ get_vectype_for_scalar_type (vec_info *vinfo, tree scalar_type, slp_tree node)
 /* Function get_mask_type_for_scalar_type.
 
    Returns the mask type corresponding to a result of comparison
-   of vectors of specified SCALAR_TYPE as supported by target.
-   If GROUP_SIZE is nonzero and we're performing BB vectorization,
-   make sure that the number of elements in the vector is no bigger
-   than GROUP_SIZE.  */
+   of vectors of specified SCALAR_TYPE as supported by target or NULL_TREE if
+   none.  If GROUP_SIZE is nonzero and we're performing BB vectorization, ensure
+   that the returned mask type is suitable for use with the vector type that
+   would be chosen by get_vectype_for_scalar_type.  */
 
 tree
 get_mask_type_for_scalar_type (vec_info *vinfo, tree scalar_type,
@@ -13659,14 +14212,17 @@ get_same_sized_vectype (tree scalar_type, tree vector_type)
 					      scalar_type, nunits);
 }
 
-/* Return true if replacing LOOP_VINFO->vector_mode with VECTOR_MODE
+/* Return true if replacing VINFO->vector_mode with VECTOR_MODE
    would not change the chosen vector modes.  */
 
 bool
 vect_chooses_same_modes_p (vec_info *vinfo, machine_mode vector_mode)
 {
-  for (vec_info::mode_set::iterator i = vinfo->used_vector_modes.begin ();
-       i != vinfo->used_vector_modes.end (); ++i)
+  const vec_info_shared::mode_set &used_vector_modes
+    = vinfo->shared->used_vector_modes;
+
+  for (vec_info_shared::mode_set::iterator i = used_vector_modes.begin ();
+       i != used_vector_modes.end (); ++i)
     if (!VECTOR_MODE_P (*i)
 	|| related_vector_mode (vector_mode, GET_MODE_INNER (*i), 0) != *i)
       return false;
@@ -14491,13 +15047,13 @@ supportable_indirect_convert_operation (code_helper code,
 	  if (demotion && float_expr_p)
 	    {
 	      wide_int op_min_value, op_max_value;
+	      tree def;
 	      /* For vector form, it looks like slp_op0 doesn't have RANGE_INFO.
 		 In the future, if it is supported, changes may need to be made
 		 to this part, such as checking the RANGE of each element
 		 in the vector.  */
 	      if (slp_op0)
 		{
-		  tree def;
 		  /* ???  Merge ranges in case of more than one lane.  */
 		  if (SLP_TREE_LANES (slp_op0) != 1
 		      || !(def = vect_get_slp_scalar_def (slp_op0, 0))
@@ -14508,11 +15064,14 @@ supportable_indirect_convert_operation (code_helper code,
 	      else
 		break;
 
+	      /* The intermediate type is signed, so an unsigned operand has to
+		 fit in one bit less.  */
+	      signop sgn = TYPE_SIGN (TREE_TYPE (def));
+	      unsigned int prec = (GET_MODE_BITSIZE (cvt_mode)
+				   - (sgn == UNSIGNED));
 	      if (cvt_type == NULL_TREE
-		  || (wi::min_precision (op_max_value, SIGNED)
-		      > TYPE_PRECISION (cvt_type))
-		  || (wi::min_precision (op_min_value, SIGNED)
-		      > TYPE_PRECISION (cvt_type)))
+		  || wi::min_precision (op_max_value, sgn) > prec
+		  || wi::min_precision (op_min_value, sgn) > prec)
 		continue;
 	    }
 
@@ -14582,9 +15141,10 @@ vect_gen_while_not (gimple_seq *seq, tree mask_type, tree start_index,
 
 /* Try to compute the vector types required to vectorize STMT_INFO,
    returning true on success and false if vectorization isn't possible.
-   If GROUP_SIZE is nonzero and we're performing BB vectorization,
-   take sure that the number of elements in the vectors is no bigger
-   than GROUP_SIZE.
+   If GROUP_SIZE is nonzero and we're performing BB vectorization, ensure that
+   the number of subparts in *STMT_VECTYPE_OUT is no bigger than GROUP_SIZE, or
+   no smaller than GROUP_SIZE if a vector mask or length can be used to limit
+   the number of lanes loaded and stored.
 
    On success:
 
@@ -14725,4 +15285,3 @@ vect_gen_len (tree len, tree start_index, tree end_index, tree len_limit)
 
   return stmts;
 }
-

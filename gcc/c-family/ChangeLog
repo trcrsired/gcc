@@ -1,3 +1,168 @@
+2026-12-18  Jakub Jelinek  <jakub@redhat.com>
+
+	* c.opt.urls: Regenerate.
+
+2026-12-18  Martin Jambor  <mjambor@suse.cz>
+
+	* c.opt (-fcomplete-class-hierarchy): New.
+
+2026-12-15  Martin Uecker  <uecker@tugraz.at>
+
+	PR c/128060
+	* c-attribs.cc (handle_hardbool_attribute): Wrap in CONST_DECL.
+	* c-common.cc (c_hardbool_type_attr_1): Adapt.
+
+2026-12-15  Lucas Bader  <lucas.bader@sap.com>
+
+	PR preprocessor/79106
+	* c-opts.cc (c_common_handle_option): Record -fpreprocessed in the
+	file cache.
+
+2026-12-14  Jakub Jelinek  <jakub@redhat.com>
+
+	P3666R5
+	* c-lex.cc (interpret_integer): Handle 0wb as
+	_BitInt(1) 0 for C++.
+	* c-common.cc (c_common_reswords): Change C_ONLY to 0
+	for _BitInt.
+	(c_common_signed_or_unsigned_type): Handle signed _BitInt(1) even for
+	C++.
+	(c_common_get_alias_set): Likewise.
+	* c-cppbuiltin.cc (c_cpp_builtins): Predefine __BITINT_MAXWIDTH__
+	also for C++ when supported.
+
+2026-12-13  Jakub Jelinek  <jakub@redhat.com>
+
+	P4451R2
+	PR c++/129102
+	* c-cppbuiltin.cc (c_cpp_builtins): Change __cpp_contracts value from
+	202502L to 202611L.
+
+2026-12-11  Nathan Sidwell  <nathan@acm.org>
+
+	* c-opts.cc (c_common_post_options): Inform the user of what
+	the excess input file names are.
+
+2026-12-09  Marek Polacek  <polacek@redhat.com>
+
+	PR c++/125820
+	* c-cppbuiltin.cc (c_cpp_builtins): Update __cpp_consteval to
+	202606L.
+
+2026-12-09  Jakub Jelinek  <jakub@redhat.com>
+
+	* c.opt.urls: Regenerate.
+
+2026-12-09  Jakub Jelinek  <jakub@redhat.com>
+
+	* c-opts.cc (c_common_post_options): Enable flag_reflection
+	by default for C++26 and above.
+
+2026-12-03  Jakub Jelinek  <jakub@redhat.com>
+
+	* c.opt.urls: Regenerate.
+
+2026-12-03  Oleksandr Kulkov  <oleksandr.kulkov@grlab.org>
+
+	PR ipa/95796
+	* c-attribs.cc (handle_target_clones_attribute): Do not set
+	DECL_UNINLINABLE for target_clones.
+
+2026-12-03  Dominic P  <gcc@gcc.dp11.uk>
+
+	PR c++/77572
+	* c-pretty-print.cc (pp_c_char): Print the octal escape of an
+	unsigned char.
+
+2026-12-03  Jakub Jelinek  <jakub@redhat.com>
+
+	P3568R4
+	PR c++/129104
+	* c-gimplify.cc (c_genericize): Delete bc_hash_map even for C++.
+	* c-cppbuiltin.cc (c_cpp_builtins): Predefine __cpp_break_label
+	to 202611L for C++29.
+
+2026-12-01  Joseph Myers  <josmyers@redhat.com>
+
+	PR c/96570
+	* c-attribs.cc (handle_no_implicit_truncation_attribute): New
+	function.
+	(c_common_gnu_attributes): Add no_implicit_truncation.
+	* c-warn.cc (conversion_warning): Handle -Wconversion-attribute
+	warnings for narrowing conversion from type with
+	no_implicit_truncation attribute.
+	(warnings_for_convert_and_check): Warn for widening conversion
+	to type with no_implicit_truncation attribute.
+	* c.opt (Wconversion-attribute): New option.
+
+2026-11-26  Jakub Jelinek  <jakub@redhat.com>
+
+	PR middle-end/128459
+	* c-common.h (enum rid): Add RID_BUILTIN_BITCOMPRESSG and
+	RID_BUILTIN_BITEXPANDG enumerators.
+	* c-common.cc (c_common_reswords): Add __builtin_bitcompressg and
+	__builtin_bitexpandg entries.
+
+2026-11-25  Jakub Jelinek  <jakub@redhat.com>
+
+	PR c/128184
+	* c-common.cc (atomic_bitint_fetch_using_cas_loop): For
+	__atomic_fetch_nand, __atomic_nand_fetch, __sync_fetch_and_nand
+	and __sync_nand_and_fetch use ~(*ptr & value) rather than
+	(~*ptr) & value.
+
+2026-11-24  Jakub Jelinek  <jakub@redhat.com>
+
+	* c.opt (Wdeprecated-octal-literal): New warning.
+	* c.opt.urls: Regenerate.
+	* c-opts.cc (c_common_post_options): Enable -Wdeprecated-octal-literal
+	by default for C++29.
+
+2026-11-21  Jakub Jelinek  <jakub@redhat.com>
+
+	P0085R5
+	* c-cppbuiltin.cc (c_cpp_builtins): Predefine __cpp_0o_octals
+	for C++29.
+
+2026-11-12  Jason Merrill  <jason@redhat.com>
+
+	* c-opts.cc (c_common_post_options): Adjust comment.
+
+2026-11-11  Matt Turner  <mattst88@gmail.com>
+
+	PR c/125418
+	* c-attribs.cc (parse_tls_model): New function, split out of...
+	(handle_tls_model_attribute): ...here.  Use it.  Do not add the
+	attribute if its argument is not a string.
+	(weak_decl_tls_model): New function.
+	* c-common.h (parse_tls_model, weak_decl_tls_model): Declare.
+	* c-pragma.cc (apply_pragma_weak): Call weak_decl_tls_model after
+	declaring a symbol weak.
+
+2026-11-10  Arsen Arsenović  <aarsenovic@baylibre.com>
+
+	* c-ada-spec.cc (dump_ada_node): Update to use new qualifier set
+	APIs.
+	* c-common.cc (c_apply_type_quals_to_decl): Update to receive
+	cv_qualifier.
+	(complete_array_type): Use qualifier_set instead of 'int' for
+	sets of qualifiers.
+	(get_atomic_generic_size): Update to use new qualifier set APIs.
+	* c-common.h (c_apply_type_quals_to_decl): Update to receive
+	cv_qualifier.  Provide an overload that takes a qualifier_set as
+	convenience.
+	(c_build_qualified_type): Update to receive qualifier_set
+	instead of an int.
+	* c-format.cc (deref_n_times): Use TYPE_UNQUALIFIED instead of
+	constant zero.
+	* c-pretty-print.cc (pp_c_cv_qualifiers): Update to receive
+	cv_qualifier.
+	(pp_c_type_qualifier_list): Stop using 'int' for CV-qualifier
+	sets.
+	(c_pretty_printer::direct_abstract_declarator): Ditto.
+	* c-pretty-print.h (pp_c_cv_qualifiers): Update to receive
+	cv_qualifier.
+
 2026-11-07  Jakub Jelinek  <jakub@redhat.com>
 
 	PR middle-end/128111

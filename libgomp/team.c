@@ -106,7 +106,8 @@ gomp_init_team_state (struct gomp_team_state *ts, struct gomp_team *team,
 static void *
 gomp_thread_start (void *xdata)
 {
-  struct gomp_thread_start_data *data = xdata;
+  struct gomp_thread_start_data *data
+    = (struct gomp_thread_start_data *) xdata;
   struct gomp_thread *thr;
   struct gomp_thread_pool *pool;
   void (*local_fn) (void *);
@@ -312,10 +313,10 @@ gomp_new_team (unsigned nthreads)
       size_t alloc_extra
 	= team_extra + barrier_padding + barrier_extra_alloc.size;
 #ifdef GOMP_USE_ALIGNED_WORK_SHARES
-      team = gomp_aligned_alloc (__alignof (struct gomp_team),
-				 sizeof (*team) + alloc_extra);
+      team = (struct gomp_team *) gomp_aligned_alloc
+	(__alignof (struct gomp_team), sizeof (*team) + alloc_extra);
 #else
-      team = team_malloc (sizeof (*team) + alloc_extra);
+      team = (struct gomp_team *) team_malloc (sizeof (*team) + alloc_extra);
 #endif
 
 #ifndef HAVE_SYNC_BUILTINS
@@ -345,7 +346,7 @@ gomp_new_team (unsigned nthreads)
   team->work_shares[i].next_free = NULL;
 
   gomp_sem_init (&team->master_release, 0);
-  team->ordered_release = (void *) &team->implicit_task[nthreads];
+  team->ordered_release = (gomp_sem_t **) &team->implicit_task[nthreads];
   team->ordered_release[0] = &team->master_release;
 
   priority_queue_init (&team->task_queue);
@@ -408,8 +409,7 @@ gomp_free_thread (void *arg __attribute__((unused)))
     {
       if (pool->threads_used > 0)
 	{
-	  int i;
-	  for (i = 1; i < pool->threads_used; i++)
+	  for (unsigned i = 1; i < pool->threads_used; i++)
 	    {
 	      struct gomp_thread *nthr = pool->threads[i];
 	      nthr->fn = gomp_free_pool_helper;
@@ -724,10 +724,8 @@ gomp_team_start (void (*fn) (void *), void *data, unsigned nthreads,
       if (nthreads >= pool->threads_size)
 	{
 	  pool->threads_size = nthreads + 1;
-	  pool->threads
-	    = gomp_realloc (pool->threads,
-			    pool->threads_size
-			    * sizeof (struct gomp_thread *));
+	  pool->threads = (struct gomp_thread **) gomp_realloc
+	    (pool->threads, pool->threads_size * sizeof (struct gomp_thread *));
 	  /* Add current (master) thread to threads[].  */
 	  pool->threads[0] = thr;
 	}
@@ -810,13 +808,14 @@ gomp_team_start (void (*fn) (void *), void *data, unsigned nthreads,
 		      unsigned int j;
 
 		      if (team->prev_ts.place_partition_len > 64)
-			affinity_thr
-			  = gomp_malloc (team->prev_ts.place_partition_len
-					 * sizeof (struct gomp_thread *));
+			affinity_thr = (struct gomp_thread **) gomp_malloc
+			  (team->prev_ts.place_partition_len
+			   * sizeof (struct gomp_thread *));
 		      else
 			affinity_thr
-			  = gomp_alloca (team->prev_ts.place_partition_len
-					 * sizeof (struct gomp_thread *));
+			  = (struct gomp_thread **) gomp_alloca
+			  (team->prev_ts.place_partition_len
+			   * sizeof (struct gomp_thread *));
 		      memset (affinity_thr, '\0',
 			      team->prev_ts.place_partition_len
 			      * sizeof (struct gomp_thread *));
@@ -1051,8 +1050,8 @@ gomp_team_start (void (*fn) (void *), void *data, unsigned nthreads,
 
   if (i >= nthreads)
     __builtin_unreachable ();
-  start_data = gomp_alloca (sizeof (struct gomp_thread_start_data)
-			    * (nthreads - i));
+  start_data = (struct gomp_thread_start_data *) gomp_alloca
+    (sizeof (struct gomp_thread_start_data) * (nthreads - i));
 
   /* Launch new threads.  */
   for (; i < nthreads; ++i)
@@ -1287,7 +1286,8 @@ gomp_team_end (void)
       struct gomp_work_share *ws = team->work_shares_to_free;
       do
 	{
-	  struct gomp_work_share *next_ws = gomp_ptrlock_get (&ws->next_ws);
+	  struct gomp_work_share *next_ws
+	    = (struct gomp_work_share *) gomp_ptrlock_get (&ws->next_ws);
 	  if (next_ws == NULL)
 	    gomp_ptrlock_set (&ws->next_ws, ws);
 	  gomp_fini_work_share (ws);
@@ -1429,10 +1429,9 @@ gomp_pause_host (void)
     {
       if (pool->threads_used > 0)
 	{
-	  int i;
-	  pthread_t *thrs
-	    = gomp_alloca (sizeof (pthread_t) * pool->threads_used);
-	  for (i = 1; i < pool->threads_used; i++)
+	  pthread_t *thrs = (pthread_t *) gomp_alloca
+	    (sizeof (pthread_t) * pool->threads_used);
+	  for (unsigned i = 1; i < pool->threads_used; i++)
 	    {
 	      struct gomp_thread *nthr = pool->threads[i];
 	      nthr->fn = gomp_pause_pool_helper;
@@ -1457,7 +1456,7 @@ gomp_pause_host (void)
 	  gomp_managed_threads -= pool->threads_used - 1L;
 	  gomp_mutex_unlock (&gomp_managed_threads_lock);
 #endif
-	  for (i = 1; i < pool->threads_used; i++)
+	  for (unsigned i = 1; i < pool->threads_used; i++)
 	    pthread_join (thrs[i], NULL);
 	}
       if (pool->last_team)
@@ -1476,7 +1475,8 @@ struct gomp_task_icv *
 gomp_new_icv (void)
 {
   struct gomp_thread *thr = gomp_thread ();
-  struct gomp_task *task = gomp_malloc (sizeof (struct gomp_task));
+  struct gomp_task *task
+    = (struct gomp_task *) gomp_malloc (sizeof (struct gomp_task));
   gomp_init_task (task, NULL, &gomp_global_icv);
   thr->task = task;
 #ifdef LIBGOMP_USE_PTHREADS

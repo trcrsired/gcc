@@ -17,17 +17,18 @@
 ;; along with GCC; see the file COPYING3.  If not see
 ;; <http://www.gnu.org/licenses/>.
 
-(define_automaton "tt_ascalon_d8")
+(define_automaton "tt_ascalon_d8_decode,tt_ascalon_d8_lsu,tt_ascalon_d8_fxu,
+		   tt_ascalon_d8_fpu,tt_ascalon_d8_vec,tt_ascalon_xg_fp64")
 
 ;; Ascalon has more issue/execution bandwidth than decode/retire bandwidth,
 ;; so we model decode to place an upper limit on throughput.
-(define_cpu_unit "asc-decode0,asc-decode1,asc-decode2,asc-decode3,asc-decode4,asc-decode5,asc-decode6,asc-decode7" "tt_ascalon_d8")
+(define_cpu_unit "asc-decode0,asc-decode1,asc-decode2,asc-decode3,asc-decode4,asc-decode5,asc-decode6,asc-decode7" "tt_ascalon_d8_decode")
 
-(define_cpu_unit "asc-lsu0,asc-lsu1,asc-lsu2" "tt_ascalon_d8")
-(define_cpu_unit "asc-fxu0,asc-fxu1,asc-fxu2,asc-fxu3,asc-fxu4,asc-fxu5" "tt_ascalon_d8")
-(define_cpu_unit "asc-fpu0,asc-fpu1" "tt_ascalon_d8")
-(define_cpu_unit "asc-vec0,asc-vec1" "tt_ascalon_d8")
-(define_cpu_unit "asc-xg-fp64-vec0,asc-xg-fp64-vec1" "tt_ascalon_d8")
+(define_cpu_unit "asc-lsu0,asc-lsu1,asc-lsu2" "tt_ascalon_d8_lsu")
+(define_cpu_unit "asc-fxu0,asc-fxu1,asc-fxu2,asc-fxu3,asc-fxu4,asc-fxu5" "tt_ascalon_d8_fxu")
+(define_cpu_unit "asc-fpu0,asc-fpu1" "tt_ascalon_d8_fpu")
+(define_cpu_unit "asc-vec0,asc-vec1" "tt_ascalon_d8_vec")
+(define_cpu_unit "asc-xg-fp64-vec0,asc-xg-fp64-vec1" "tt_ascalon_xg_fp64")
 
 ;; Shortcuts
 (define_reservation "tt_ascalon_d8_decode" "asc-decode0|asc-decode1|asc-decode2|asc-decode3|asc-decode4|asc-decode5|asc-decode6|asc-decode7")
@@ -75,7 +76,7 @@
 ;; are executed by the FPU, but we can't model that at the moment.
 (define_insn_reservation "tt_ascalon_d8_float_move" 4
   (and (eq_attr "tune" "tt_ascalon_d8,tt_ascalon_xg")
-       (eq_attr "type" "fmove"))
+       (eq_attr "type" "fmove,fminmax"))
   "tt_ascalon_d8_decode,tt_ascalon_d8_fp")
 
 (define_insn_reservation "tt_ascalon_d8_fcvt" 3
@@ -380,5 +381,6 @@
   (and (eq_attr "tune" "tt_ascalon_d8,tt_ascalon_xg")
        (eq_attr "type" "sf_vc,sf_vc_se,sf_vqmacc,sf_vfnrclip,\
 			vsm3me,vsm4r,vsm4k,vsm3c,ghost,\
-			mfc,mtc,rdfrm,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo"))
+			mfc,mtc,rdfrm,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo,\
+			vidota,vfdota,vibdota,vfbdota"))
   "tt_ascalon_d8_decode,tt_ascalon_d8_vec")

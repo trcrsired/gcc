@@ -95,6 +95,12 @@ along with GCC; see the file COPYING3.  If not see
   (if (types_match (type, @0, @1))))
  (match (unsigned_integer_sat_add @0 @1)
   /* SUM = ADD_OVERFLOW (X, Y)
+     SAT_U_ADD = REALPART (SUM) | -IMAGPART (SUM)   */
+  (bit_ior:c (realpart (IFN_ADD_OVERFLOW@2 @0 @1))
+	     (negate (convert (imagpart @2))))
+  (if (types_match (type, @0, @1))))
+ (match (unsigned_integer_sat_add @0 @1)
+  /* SUM = ADD_OVERFLOW (X, Y)
      SAT_U_ADD = IMAGPART (SUM) == 0 ? REALPART (SUM) : -1   */
   (cond^ (eq (imagpart (IFN_ADD_OVERFLOW@2 @0 @1)) integer_zerop)
 	 (realpart @2) integer_minus_onep)
@@ -163,10 +169,19 @@ along with GCC; see the file COPYING3.  If not see
   (cond^ (gt:c @0 @1) (minus @0 @1) integer_zerop)
   (if (types_match (type, @0, @1))))
  (match (unsigned_integer_sat_sub @0 @1)
-  /* SAT_U_SUB = X >= Y ? X - Y : 0, and the commuted comparison.  */
-  (cond^ (ge:c @0 @1) (convert? (minus (convert1? @0) (convert1? @1)))
+  /* SAT_U_SUB = X >= Y ? X - Y : 0, and the commuted comparison.  The
+     subtraction must be wider than X or unsigned and as wide as X.  A
+     narrower subtraction drops bits that the saturating subtraction keeps,
+     and a signed subtraction of the same width is sign-extended by the
+     conversion while the saturating result is zero-extended.  */
+  (cond^ (ge:c @0 @1) (convert? (minus@2 (convert1? @0) (convert1? @1)))
 		    integer_zerop)
-  (if (TYPE_UNSIGNED (TREE_TYPE (@0)) && types_match (@0, @1))))
+  (if (INTEGRAL_TYPE_P (TREE_TYPE (@0))
+       && TYPE_UNSIGNED (TREE_TYPE (@0)) && types_match (@0, @1)
+       && (TYPE_PRECISION (TREE_TYPE (@2)) > TYPE_PRECISION (TREE_TYPE (@0))
+	   || (TYPE_PRECISION (TREE_TYPE (@2))
+	       == TYPE_PRECISION (TREE_TYPE (@0))
+	       && TYPE_UNSIGNED (TREE_TYPE (@2)))))))
  (match (unsigned_integer_sat_sub @0 @1)
   /* SAT_U_SUB = (X - Y) * (X > Y), and the commuted comparison.  */
   (mult:c (minus @0 @1) (convert (gt:c @0 @1)))
@@ -182,8 +197,13 @@ along with GCC; see the file COPYING3.  If not see
   (if (types_match (type, @0, @1))))
  (match (unsigned_integer_sat_sub @0 @1)
   (cond^ (le:c @0 @1) integer_zerop
-	 (convert? (minus (convert1? @0) (convert1? @1))))
-  (if (TYPE_UNSIGNED (TREE_TYPE (@0)) && types_match (@0, @1))))
+	 (convert? (minus@2 (convert1? @0) (convert1? @1))))
+  (if (INTEGRAL_TYPE_P (TREE_TYPE (@0))
+       && TYPE_UNSIGNED (TREE_TYPE (@0)) && types_match (@0, @1)
+       && (TYPE_PRECISION (TREE_TYPE (@2)) > TYPE_PRECISION (TREE_TYPE (@0))
+	   || (TYPE_PRECISION (TREE_TYPE (@2))
+	       == TYPE_PRECISION (TREE_TYPE (@0))
+	       && TYPE_UNSIGNED (TREE_TYPE (@2)))))))
  /* The wrapped difference exceeds the minuend exactly when the subtraction
     borrows, so a source that names the difference and then tests it against
     the minuend is a saturating subtract.  */
@@ -412,6 +432,20 @@ along with GCC; see the file COPYING3.  If not see
 	&& (wi::to_wide (@1)
 	    == TYPE_PRECISION (TREE_TYPE (@0)) - 1)))))
 
+/* (T)((UT)X + IMM), IMM >= 0.  */
+(match (signed_integer_add_nonnegative_imm @0 @1)
+ (nop_convert@2 (plus (nop_convert @0) INTEGER_CST@1))
+ (if (!TYPE_UNSIGNED (TREE_TYPE (@0)) && types_match (@0, @2)
+      && TYPE_UNSIGNED (TREE_TYPE (@1))
+      && TYPE_PRECISION (TREE_TYPE (@1)) == TYPE_PRECISION (TREE_TYPE (@0))
+      && !tree_int_cst_sign_bit (@1))))
+
+/* SUM = (T)((UT)X + (UT)IMM), IMM >= 0
+   Overflow = (X >= 0) & (SUM < 0).  */
+(match (signed_integer_sat_add_nonnegative_imm_overflow @0 @1 @2)
+ (bit_and:c (ge @0 integer_zerop)
+	    (lt (signed_integer_add_nonnegative_imm@2 @0 @1) integer_zerop)))
+
 /* Saturation add for signed integer.  */
 (if (INTEGRAL_TYPE_P (type) && !TYPE_UNSIGNED (type))
  (match (signed_integer_sat_add @0 @1)
@@ -451,6 +485,29 @@ along with GCC; see the file COPYING3.  If not see
 	 (signed_integer_sat_val @0)
 	 @2)
   (if (wi::eq_p (wi::to_wide (@1), wi::to_wide (@3)))))
+ (match (signed_integer_sat_add @0 @1)
+  /* T SUM = (T)((UT)X + (UT)IMM), IMM >= 0
+    Overflow = (X >= 0) & (SUM < 0)
+    SAT_S_ADD = Overflow ? MAX : SUM.  */
+  (cond^ (signed_integer_sat_add_nonnegative_imm_overflow @0 @1 @2)
+	  max_value @2)
+  (if (types_match (type, @0))))
+ (match (signed_integer_sat_add @0 @1)
+  /* T SUM = (T)((UT)X + (UT)IMM), IMM >= 0
+    Overflow = (X >= 0) & (SUM < 0)
+    SAT_S_ADD = Overflow != 0 ? MAX : SUM.  */
+  (cond^ (ne (signed_integer_sat_add_nonnegative_imm_overflow @0 @1 @2)
+	      integer_zerop)
+	 max_value @2)
+  (if (types_match (type, @0))))
+ (match (signed_integer_sat_add @0 @1)
+  /* T SUM = (T)((UT)X + (UT)IMM), IMM >= 0
+    SAT_S_ADD = (~X & SUM) < 0 ? MAX : SUM.  */
+  (cond^ (lt (bit_and:c (bit_not @0)
+		       (signed_integer_add_nonnegative_imm@2 @0 @1))
+	     integer_zerop)
+	 max_value @2)
+  (if (types_match (type, @0))))
  (match (signed_integer_sat_add @0 @1)
    /* SUM = .ADD_OVERFLOW (X, Y)
       SAT_S_ADD = IMAGPART_EXPR (SUM) != 0 ? (-(T)(X < 0) ^ MAX) : SUM  */

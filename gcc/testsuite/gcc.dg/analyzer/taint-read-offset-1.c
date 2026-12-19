@@ -107,7 +107,7 @@ char test_8(FILE *f)
   if (1 == fread(&tmp, sizeof(tmp), 1, f)) {
     if (tmp.offset < 256) {
       /* not a bug: has an upper bound, and an implicit lower bound: */
-      return *(p + tmp.offset);
+      return *(p + tmp.offset); /* { dg-bogus "attacker-controlled" } */
     }
   }
   return 0;

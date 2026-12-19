@@ -1367,7 +1367,8 @@ omp_inv_mask::omp_inv_mask (const omp_mask &m) : omp_mask (m)
 
 static bool
 gfc_match_omp_map_clause (gfc_omp_namelist **list, gfc_omp_map_op map_op,
-			  bool allow_common, bool allow_derived)
+			  bool allow_common, bool allow_derived,
+			  bool force_p = false)
 {
   gfc_omp_namelist **head = NULL;
   if (gfc_match_omp_variable_list ("", list, allow_common, NULL, &head, true,
@@ -1376,7 +1377,10 @@ gfc_match_omp_map_clause (gfc_omp_namelist **list, gfc_omp_map_op map_op,
     {
       gfc_omp_namelist *n;
       for (n = *head; n; n = n->next)
-	n->u.map.op = map_op;
+	{
+	  n->u.map.op = map_op;
+	  n->u.map.force = force_p;
+	}
       return true;
     }
 
@@ -1768,7 +1772,8 @@ gfc_match_omp_clause_reduction (char pc, gfc_omp_clauses *c, bool openacc,
 	    gfc_omp_namelist *p = gfc_get_omp_namelist (), **tl;
 	    p->sym = n->sym;
 	    p->where = n->where;
-	    p->u.map.op = OMP_MAP_ALWAYS_TOFROM;
+	    p->u.map.op = OMP_MAP_TOFROM;
+	    p->u.map.always = true;
 
 	    tl = &c->lists[OMP_LIST_MAP];
 	    while (*tl)
@@ -3028,6 +3033,7 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 	      enum gfc_omp_defaultmap behavior;
 	      gfc_omp_defaultmap_category category
 		= OMP_DEFAULTMAP_CAT_UNCATEGORIZED;
+	      bool optional = false;
 	      if (gfc_match ("alloc ") == MATCH_YES)
 		behavior = OMP_DEFAULTMAP_ALLOC;
 	      else if (gfc_match ("tofrom ") == MATCH_YES)
@@ -3048,15 +3054,31 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 		{
 		  gfc_error ("Expected ALLOC, TO, FROM, TOFROM, FIRSTPRIVATE, "
 			     "PRESENT, NONE or DEFAULT at %C");
-		  break;
+		  goto error;
 		}
 	      if (')' == gfc_peek_ascii_char ())
 		;
 	      else if (gfc_match (": ") != MATCH_YES)
-		break;
+		{
+		  gfc_error ("Expected %<)%> or %<:%> at %C");
+		  goto error;
+		}
 	      else
 		{
-		  if (gfc_match ("scalar ") == MATCH_YES)
+		  if (gfc_match ("optional ") == MATCH_YES)
+		    {
+		      optional = true;
+		      if (')' == gfc_peek_ascii_char ())
+			category = OMP_DEFAULTMAP_CAT_ALL;
+		      else if (gfc_match (", ") != MATCH_YES)
+			{
+			  gfc_error ("Expected %<)%> or %<,%> at %C");
+			  goto error;
+			}
+		    }
+		  if (category == OMP_DEFAULTMAP_CAT_ALL)
+		    ;
+		  else if (gfc_match ("scalar ") == MATCH_YES)
 		    category = OMP_DEFAULTMAP_CAT_SCALAR;
 		  else if (gfc_match ("aggregate ") == MATCH_YES)
 		    category = OMP_DEFAULTMAP_CAT_AGGREGATE;
@@ -3068,9 +3090,23 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 		    category = OMP_DEFAULTMAP_CAT_ALL;
 		  else
 		    {
-		      gfc_error ("Expected SCALAR, AGGREGATE, ALLOCATABLE, "
-				 "POINTER or ALL at %C");
-		      break;
+		      if (!optional)
+			gfc_error ("Expected SCALAR, AGGREGATE, ALLOCATABLE, "
+				   "POINTER, ALL, or OPTIONAL at %C");
+		      else
+			gfc_error ("Expected SCALAR, AGGREGATE, ALLOCATABLE, "
+				   "POINTER, or ALL at %C");
+		      goto error;
+		    }
+		  if (!optional && gfc_match (", ") == MATCH_YES)
+		    {
+		      if (gfc_match ("optional ") == MATCH_YES)
+			optional = true;
+		      else
+			{
+			  gfc_error ("Expected OPTIONAL at %C");
+			  goto error;
+			}
 		    }
 		}
 	      for (int i = 0; i < OMP_DEFAULTMAP_CAT_NUM; ++i)
@@ -3111,7 +3147,13 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 		}
 	      c->defaultmap[category] = behavior;
 	      if (gfc_match (")") != MATCH_YES)
-		break;
+		{
+		  gfc_error ("Expected %<)%> at %C");
+		  goto error;
+		}
+	      if (optional)
+		sorry_at (gfc_get_location (&gfc_current_locus),
+			   "%<optional%> modifier is not supported yet");
 	      continue;
 	    }
 	  if ((mask & OMP_CLAUSE_DEFAULT)
@@ -3364,8 +3406,9 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 	      && openacc
 	      && gfc_match ("device ( ") == MATCH_YES
 	      && gfc_match_omp_map_clause (&c->lists[OMP_LIST_MAP],
-					   OMP_MAP_FORCE_TO, true,
-					   /* allow_derived = */ true))
+					   OMP_MAP_TO, true,
+					   /* allow_derived = */ true,
+					   /* force = */ true))
 	    continue;
 	  if ((mask & OMP_CLAUSE_DEVICE)
 	      && !openacc
@@ -3664,8 +3707,9 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 	  if ((mask & OMP_CLAUSE_HOST)
 	      && gfc_match ("host ( ") == MATCH_YES
 	      && gfc_match_omp_map_clause (&c->lists[OMP_LIST_MAP],
-					   OMP_MAP_FORCE_FROM, true,
-					   /* allow_derived = */ true))
+					   OMP_MAP_FROM, true,
+					   /* allow_derived = */ true,
+					   /* force = */ true))
 	    continue;
 	  break;
 	case 'i':
@@ -4057,6 +4101,7 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 	      locus old_loc2 = gfc_current_locus;
 	      int always_modifier = 0;
 	      int close_modifier = 0;
+	      int self_modifier = 0;
 	      int present_modifier = 0;
 	      int mapper_modifier = 0;
 	      int iterator_modifier = 0;
@@ -4064,9 +4109,12 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 	      locus second_always_locus = old_loc2;
 	      locus second_close_locus = old_loc2;
 	      locus second_mapper_locus = old_loc2;
+	      locus second_self_locus = old_loc2;
 	      locus second_present_locus = old_loc2;
 	      char mapper_id[GFC_MAX_SYMBOL_LEN + 1] = { '\0' };
 	      locus second_iterator_locus = old_loc2;
+	      bool depr_warn = false;
+	      locus depr_loc;
 
 	      for (;;)
 		{
@@ -4086,6 +4134,11 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 		      if (present_modifier++ == 1)
 			second_present_locus = current_locus;
 		    }
+		  else if (gfc_match ("self ") == MATCH_YES)
+		    {
+		      if (self_modifier++ == 1)
+			second_self_locus = current_locus;
+		    }
 		  else if (gfc_match ("mapper ( ") == MATCH_YES)
 		    {
 		      if (mapper_modifier++ == 1)
@@ -4104,78 +4157,101 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 		  else
 		    break;
 		  if (gfc_match (", ") != MATCH_YES)
-		    gfc_warning (OPT_Wdeprecated_openmp,
-				 "The specification of modifiers without "
-				 "comma separators for the %<map%> clause "
-				 "at %C has been deprecated since "
-				 "OpenMP 5.2");
+		    {
+		      /* Defer in case we rewind and start parsing without
+			 modifiers.  */
+		      depr_warn = true;
+		      depr_loc = current_locus;
+		    }
 		}
 
 	      gfc_omp_map_op map_op = default_map_op;
-	      int always_present_modifier
-		= always_modifier && present_modifier;
+	      bool delete_p = false;
 
+	      /* TODO: Handle 'delete' modifier, permit map-types before
+		 other modifiers and permit leaving the map-type (when
+		 other modifiers are present). Once done, 'delete' no longer
+		 needs to be handled as map-type modifier.  */
 	      if (gfc_match ("alloc : ") == MATCH_YES)
-		map_op = (present_modifier ? OMP_MAP_PRESENT_ALLOC
-			  : OMP_MAP_ALLOC);
+		map_op = OMP_MAP_ALLOC;
 	      else if (gfc_match ("tofrom : ") == MATCH_YES)
-		map_op = (always_present_modifier ? OMP_MAP_ALWAYS_PRESENT_TOFROM
-			  : present_modifier ? OMP_MAP_PRESENT_TOFROM
-			  : always_modifier ? OMP_MAP_ALWAYS_TOFROM
-			  : OMP_MAP_TOFROM);
+		map_op = OMP_MAP_TOFROM;
 	      else if (gfc_match ("to : ") == MATCH_YES)
-		map_op = (always_present_modifier ? OMP_MAP_ALWAYS_PRESENT_TO
-			  : present_modifier ? OMP_MAP_PRESENT_TO
-			  : always_modifier ? OMP_MAP_ALWAYS_TO
-			  : OMP_MAP_TO);
+		map_op = OMP_MAP_TO;
 	      else if (gfc_match ("from : ") == MATCH_YES)
-		map_op = (always_present_modifier ? OMP_MAP_ALWAYS_PRESENT_FROM
-			  : present_modifier ? OMP_MAP_PRESENT_FROM
-			  : always_modifier ? OMP_MAP_ALWAYS_FROM
-			  : OMP_MAP_FROM);
+		map_op = OMP_MAP_FROM;
 	      else if (gfc_match ("release : ") == MATCH_YES)
 		map_op = OMP_MAP_RELEASE;
+	      else if (gfc_match ("storage : ") == MATCH_YES)
+		map_op = OMP_MAP_STORAGE;
 	      else if (gfc_match ("delete : ") == MATCH_YES)
-		map_op = OMP_MAP_DELETE;
+		{
+		  map_op = OMP_MAP_RELEASE;
+		  delete_p = true;
+		}
 	      else
 		{
 		  gfc_current_locus = old_loc2;
+
+		  depr_warn = false;
 		  always_modifier = 0;
 		  close_modifier = 0;
+		  present_modifier = 0;
+		  self_modifier = 0;
+		  iterator_modifier = 0;
 		  mapper_modifier = 0;
+		  mapper_id[0] = '\0';
+		  gfc_free_namespace (ns_iter);
+		  ns_iter = NULL;
 		}
 
 	      if (always_modifier > 1)
 		{
 		  gfc_error ("too many %<always%> modifiers at %L",
 			     &second_always_locus);
-		  break;
+		  gfc_free_namespace (ns_iter);
+		  goto error;
 		}
 	      if (close_modifier > 1)
 		{
 		  gfc_error ("too many %<close%> modifiers at %L",
 			     &second_close_locus);
-		  break;
+		  gfc_free_namespace (ns_iter);
+		  goto error;
 		}
 	      if (present_modifier > 1)
 		{
 		  gfc_error ("too many %<present%> modifiers at %L",
 			     &second_present_locus);
-		  break;
+		  gfc_free_namespace (ns_iter);
+		  goto error;
+		}
+	      if (self_modifier > 1)
+		{
+		  gfc_error ("too many %<self%> modifiers at %L",
+			     &second_self_locus);
+		  gfc_free_namespace (ns_iter);
+		  goto error;
 		}
 	      if (mapper_modifier > 1)
 		{
 		  gfc_error ("too many %<mapper%> modifiers at %L",
 			     &second_mapper_locus);
-		  break;
+		  gfc_free_namespace (ns_iter);
+		  goto error;
 		}
 	      if (iterator_modifier > 1)
 		{
 		  gfc_error ("too many %<iterator%> modifiers at %L",
 			     &second_iterator_locus);
-		  break;
+		  gfc_free_namespace (ns_iter);
+		  goto error;
 		}
-
+	      if (depr_warn)
+		gfc_warning (OPT_Wdeprecated_openmp,
+			     "The specification of modifiers without comma "
+			     "separators for the %<map%> clause at %L has been "
+			     "deprecated since OpenMP 5.2", &depr_loc);
 	      head = NULL;
 	      if (ns_iter)
 		gfc_current_ns = ns_iter;
@@ -4188,6 +4264,11 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 		  for (n = *head; n; n = n->next)
 		    {
 		      n->u.map.op = map_op;
+		      n->u.map.always = always_modifier > 0;
+		      n->u.map.delete_p = delete_p;
+		      n->u.map.present = present_modifier > 0;
+		      n->u.map.self = self_modifier > 0;
+		      n->u.map.close = close_modifier > 0;
 		      if (mapper_id[0] != '\0')
 			{
 			  n->u3.udm = gfc_get_omp_namelist_udm ();
@@ -4699,7 +4780,8 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 	  if ((mask & OMP_CLAUSE_CREATE)
 	      && gfc_match ("present_or_create ( ") == MATCH_YES
 	      && gfc_match_omp_map_clause (&c->lists[OMP_LIST_MAP],
-					   OMP_MAP_ALLOC, true, allow_derived))
+					   OMP_MAP_ALLOC, true,
+					   allow_derived))
 	    continue;
 	  if ((mask & OMP_CLAUSE_PRIORITY)
 	      && (m = gfc_match_dupl_check (!c->priority, "priority", true,
@@ -4873,8 +4955,9 @@ gfc_match_omp_clauses (gfc_omp_clauses **cp, const omp_mask mask,
 	      && (mask & OMP_CLAUSE_HOST) /* OpenACC 'update' directive */
 	      && gfc_match ("self ( ") == MATCH_YES
 	      && gfc_match_omp_map_clause (&c->lists[OMP_LIST_MAP],
-					   OMP_MAP_FORCE_FROM, true,
-					   /* allow_derived = */ true))
+					   OMP_MAP_FROM, true,
+					   /* allow_derived = */ true,
+					   /* force = */ true))
 	    continue;
 	  if ((mask & OMP_CLAUSE_SEQ)
 	      && (m = gfc_match_dupl_check (!c->seq, "seq")) != MATCH_NO)
@@ -5521,12 +5604,10 @@ gfc_match_oacc_declare (void)
 
       switch (n->u.map.op)
 	{
-	  case OMP_MAP_FORCE_ALLOC:
 	  case OMP_MAP_ALLOC:
 	    s->attr.oacc_declare_create = 1;
 	    break;
 
-	  case OMP_MAP_FORCE_TO:
 	  case OMP_MAP_TO:
 	    s->attr.oacc_declare_copyin = 1;
 	    break;
@@ -6679,37 +6760,85 @@ gfc_match_omp_declare_mapper (void)
   if (m == MATCH_ERROR)
     return MATCH_ERROR;
 
-  /* As a special case, a mapper named "default" and an unnamed mapper are
-     both the default mapper for a given type.  */
-  if (strcmp (mapper_id, "default") == 0)
-    mapper_id[0] = '\0';
-
-  if (gfc_peek_ascii_char () == ':')
+  if (m == MATCH_NO || gfc_peek_ascii_char () == ':')
    {
-     /* If we see '::', the user did not name the mapper, and instead we just
-	saw the type.  So backtrack and try parsing as a type instead.  */
+     /* No mapper identifier specified; reset location and mapper id
+	before parsing the type.  */
      mapper_id[0] = '\0';
      gfc_current_locus = old_locus;
    }
+  else if (strcmp (mapper_id, "default") == 0)
+    /* As a special case, a mapper named "default" and an unnamed mapper are
+       both the default mapper for a given type.  */
+    mapper_id[0] = '\0';
+
   old_locus = gfc_current_locus;
 
+  /* The OpenMP specification clearly intends to use a 'type-spec', i.e.
+     the derived-type name as valid input and syntactiacally valid but
+     not permitted the intrinsic and enum/enumeration type, as those are
+     listed as such in a restriction (OpenMP 6.x). Additionally, the
+     OpenMP examples document also uses just the bare derived-type name.
+
+     However, the 5.x and 6.x spec wording can alterntively be read such
+     that TYPE(...) and CLASS(...) are permitted; in particular, OpenMP 5.2
+     explicitly disallows CLASS in the restriction, implying that 'type' in
+     the syntax is Fortran's 'derived-type-spec' and not 'type-spec',
+     as only the former permits CLASS(...).  */
+
   m = gfc_match_type_spec (&ts);
+  if (m == MATCH_ERROR)
+    {
+      if (!gfc_error_flag_test ())
+	gfc_error ("Expected a type-spec at %L", &old_locus);
+      return MATCH_ERROR;
+    }
+  else if (m != MATCH_YES || gfc_match (" ::") != MATCH_YES)
+    {
+      gfc_current_locus = old_locus;
+      m = gfc_match_decl_type_spec (&ts, false);
+      if (m == MATCH_ERROR
+	  || (m == MATCH_YES
+	      && (ts.type == BT_DERIVED || ts.type == BT_CLASS)
+	      && !gfc_comp_struct (gfc_current_state ())
+	      && NULL == (ts.u.derived = gfc_use_derived (ts.u.derived))))
+	{
+	  if (gfc_error_flag_test ())
+	    return MATCH_ERROR;
+	  m = MATCH_ERROR;
+	}
+      if (m == MATCH_YES && gfc_match (" :: ") != MATCH_YES)
+	{
+	  gfc_error ("Expected %<::%> at %C");
+	  return MATCH_ERROR;
+	}
+    }
   if (m != MATCH_YES)
     {
-      gfc_error ("Expected either a type name at %L or a map-type "
-		 "identifier, a colon, or a type name", &old_locus);
+      gfc_error ("Expected either a derived-type name at %L or a mapper "
+		 "identifier, a colon, and a derived-type name", &old_locus);
+      return MATCH_ERROR;
+    }
+
+  if (ts.type == BT_CLASS
+      || (ts.type == BT_DERIVED && ts.u.derived->attr.abstract))
+    {
+      gfc_error ("!$OMP DECLARE MAPPER with CLASS or ABSTRACT type at %L",
+		 &old_locus);
       return MATCH_ERROR;
     }
 
   if (ts.type != BT_DERIVED)
     {
-      gfc_error ("!$OMP DECLARE MAPPER with non-derived type at %L", &old_locus);
+      gfc_error ("!$OMP DECLARE MAPPER with non-derived type at %L",
+		 &old_locus);
       return MATCH_ERROR;
     }
 
-  if (gfc_match (" :: ") != MATCH_YES)
+  if (ts.u.derived->attr.pdt_type || ts.u.derived->attr.pdt_template)
     {
-      gfc_error ("Expected %<::%> at %C");
+      gfc_error ("!$OMP DECLARE MAPPER with a parameterized derived type at %L",
+		 &old_locus);
       return MATCH_ERROR;
     }
 
@@ -10657,26 +10786,22 @@ resolve_omp_clauses_aff_dep_map_cache (gfc_code *code,
 	switch (n->u.map.op)
 	  {
 	  case OMP_MAP_TO:
-	  case OMP_MAP_ALWAYS_TO:
-	  case OMP_MAP_PRESENT_TO:
-	  case OMP_MAP_ALWAYS_PRESENT_TO:
 	  case OMP_MAP_FROM:
-	  case OMP_MAP_ALWAYS_FROM:
-	  case OMP_MAP_PRESENT_FROM:
-	  case OMP_MAP_ALWAYS_PRESENT_FROM:
 	  case OMP_MAP_TOFROM:
-	  case OMP_MAP_ALWAYS_TOFROM:
-	  case OMP_MAP_PRESENT_TOFROM:
-	  case OMP_MAP_ALWAYS_PRESENT_TOFROM:
-	  case OMP_MAP_ALLOC:
-	  case OMP_MAP_PRESENT_ALLOC:
 	    break;
+	  case OMP_MAP_ALLOC:
+	  case OMP_MAP_RELEASE:
+	    /* Make more uniform, also to avoid issues in trans-openmp.cc  */
+	    n->u.map.op = OMP_MAP_STORAGE;
+	    /* Fall through. */
 	  default:
-	    gfc_error ("TARGET%s with map-type other than TO, "
-		       "FROM, TOFROM, or ALLOC on MAP clause "
-		       "at %L",
-		       code->op == EXEC_OMP_TARGET_DATA
-		       ? " DATA" : "", &n->where);
+	    /* TODO: In OpenMP 6.x, delete is permitted.  */
+	    if (n->u.map.delete_p)
+	      gfc_error ("TARGET%s with map-type other than TO, "
+			 "FROM, TOFROM, STORAGE, or ALLOC on MAP clause "
+			 "at %L",
+			 code->op == EXEC_OMP_TARGET_DATA
+			 ? " DATA" : "", &n->where);
 	    break;
 	  }
 	break;
@@ -10684,27 +10809,15 @@ resolve_omp_clauses_aff_dep_map_cache (gfc_code *code,
 	switch (n->u.map.op)
 	  {
 	  case OMP_MAP_TO:
-	  case OMP_MAP_ALWAYS_TO:
-	  case OMP_MAP_PRESENT_TO:
-	  case OMP_MAP_ALWAYS_PRESENT_TO:
 	  case OMP_MAP_ALLOC:
-	  case OMP_MAP_PRESENT_ALLOC:
+	  case OMP_MAP_STORAGE:
 	    break;
 	  case OMP_MAP_TOFROM:
 	    n->u.map.op = OMP_MAP_TO;
 	    break;
-	  case OMP_MAP_ALWAYS_TOFROM:
-	    n->u.map.op = OMP_MAP_ALWAYS_TO;
-	    break;
-	  case OMP_MAP_PRESENT_TOFROM:
-	    n->u.map.op = OMP_MAP_PRESENT_TO;
-	    break;
-	  case OMP_MAP_ALWAYS_PRESENT_TOFROM:
-	    n->u.map.op = OMP_MAP_ALWAYS_PRESENT_TO;
-	    break;
 	  default:
 	    gfc_error ("TARGET ENTER DATA with map-type other "
-		       "than TO, TOFROM or ALLOC on MAP clause "
+		       "than TO, TOFROM, ALLOC, or STORAGE on MAP clause "
 		       "at %L", &n->where);
 	    break;
 	  }
@@ -10713,27 +10826,15 @@ resolve_omp_clauses_aff_dep_map_cache (gfc_code *code,
 	switch (n->u.map.op)
 	  {
 	  case OMP_MAP_FROM:
-	  case OMP_MAP_ALWAYS_FROM:
-	  case OMP_MAP_PRESENT_FROM:
-	  case OMP_MAP_ALWAYS_PRESENT_FROM:
 	  case OMP_MAP_RELEASE:
-	  case OMP_MAP_DELETE:
+	  case OMP_MAP_STORAGE:
 	    break;
 	  case OMP_MAP_TOFROM:
 	    n->u.map.op = OMP_MAP_FROM;
 	    break;
-	  case OMP_MAP_ALWAYS_TOFROM:
-	    n->u.map.op = OMP_MAP_ALWAYS_FROM;
-	    break;
-	  case OMP_MAP_PRESENT_TOFROM:
-	    n->u.map.op = OMP_MAP_PRESENT_FROM;
-	    break;
-	  case OMP_MAP_ALWAYS_PRESENT_TOFROM:
-	    n->u.map.op = OMP_MAP_ALWAYS_PRESENT_FROM;
-	    break;
 	  default:
 	    gfc_error ("TARGET EXIT DATA with map-type other "
-		       "than FROM, TOFROM, RELEASE, or DELETE on "
+		       "than FROM, TOFROM, STORAGE, RELEASE, or DELETE on "
 		       "MAP clause at %L", &n->where);
 	    break;
 	  }
@@ -12881,6 +12982,13 @@ gfc_resolve_do_iterator (gfc_code *code, gfc_symbol *sym, bool add_clause)
       gfc_omp_clauses *omp_clauses = omp_current_ctx->code->ext.omp_clauses;
       gfc_omp_namelist *p;
 
+      if (sym->attr.pointer && omp_current_ctx->is_openmp)
+	gfc_warning (OPT_Wopenmp,
+		     "DO iteration variable %qs at %L has the POINTER "
+		     "attribute, but the association status of its private "
+		     "copy in the enclosing OpenMP construct is undefined",
+		     sym->name, &code->ext.iterator->var->where);
+
       p = gfc_get_omp_namelist ();
       p->sym = sym;
       p->where = omp_current_ctx->code->loc;
@@ -13612,6 +13720,18 @@ resolve_omp_do (gfc_code *code)
 		     "at %L", name, &do_code->loc);
 	  errorp = true;
 	}
+      /* The private copy of a pointer has undefined association status, so
+	 the DO statement cannot define it.  TILE and UNROLL do not privatize
+	 their iteration variables.  */
+      if (dovar->attr.pointer
+	  && i <= non_generated_count
+	  && code->op != EXEC_OMP_TILE
+	  && code->op != EXEC_OMP_UNROLL)
+	gfc_warning (OPT_Wopenmp,
+		     "%s iteration variable %qs at %L has the POINTER "
+		     "attribute, but the association status of its private "
+		     "copy is undefined",
+		     name, dovar->name, &do_code->ext.iterator->var->where);
       if (code->ext.omp_clauses)
 	for (enum gfc_omp_list_type list = OMP_LIST_FIRST; list < OMP_LIST_NUM;
 	     list = gfc_omp_list_type (list + 1))

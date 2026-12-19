@@ -46,6 +46,7 @@
 #include "targhooks.h"
 #include "expr.h"
 #include "optabs.h"
+#include "expmed.h"
 #include "tm-constrs.h"
 #include "rtx-vector-builder.h"
 #include "predict.h"
@@ -2169,6 +2170,34 @@ get_vector_mode (scalar_mode inner_mode, poly_uint64 nunits)
   return opt_machine_mode ();
 }
 
+/* Return an integer mode formed by coalescing FACTOR elements of the
+   valid RVV data mode VEC_MODE.  FACTOR is positive.
+   Return an empty mode if no such mode exists.  */
+
+static opt_machine_mode
+get_coalesced_mode (machine_mode vec_mode, unsigned int factor)
+{
+  gcc_assert (factor > 0);
+
+  unsigned int elen = GET_MODE_BITSIZE (GET_MODE_INNER (vec_mode));
+  poly_uint64 nunits;
+  scalar_int_mode inner;
+  machine_mode mode;
+
+  /* TODO: Sometimes the coalesced mode has a different LMUL than the original
+     one.  For example, assuming Zvl256b, the 2x coalesced mode of V4SI (mf2) is
+     V2DI (m1).  On a non-Ovlt uarch with a datapath width of 128 bits, this can
+     affect the throughput.  We will have to take this into consideration when
+     we are able to generate different permutation sequences based on not only
+     extension availability but also performance.  */
+  if (!multiple_p (GET_MODE_NUNITS (vec_mode), factor, &nunits)
+      || !int_mode_for_size (poly_uint64 (elen) * factor, 0).exists (&inner)
+      || !get_vector_mode (inner, nunits).exists (&mode))
+    return {};
+
+  return mode;
+}
+
 /* Return the RVV tuple mode if we can find the legal tuple mode for the
    corresponding subpart mode and NF.  */
 opt_machine_mode
@@ -3087,6 +3116,81 @@ expand_vec_cmp (rtx target, rtx_code code, rtx op0, rtx op1, rtx mask,
     }
 }
 
+/* Expand DEST = (truncate (ashift (zero_extend SRC) AMOUNT)), where the
+   shift is done in a mode with four times the element width of SRC and
+   DEST has twice its element width, as a widening shift.  AMOUNT is a
+   scalar register, a CONST_INT, a duplicate constant vector, or a vector
+   with the element width of SRC or of the shift.
+
+   vwsll only uses the low log2 (2 * SEW) bits of the shift amount,
+   whereas the shift in the wider mode is well defined for amounts up to
+   4 * SEW - 1 and makes all of DEST's bits zero for amounts of 2 * SEW
+   and more.  Clear the lanes of SRC whose amount is in that range before
+   the vwsll, which keeps the fixup in SRC's narrower mode.  */
+
+void
+expand_vwsll_trunc (rtx dest, rtx src, rtx amount)
+{
+  machine_mode mode = GET_MODE (dest);
+  machine_mode narrow_mode = GET_MODE (src);
+  unsigned HOST_WIDE_INT limit = 2 * GET_MODE_UNIT_BITSIZE (narrow_mode);
+
+  rtx elt = amount;
+  if (CONST_INT_P (amount) || const_vec_duplicate_p (amount, &elt))
+    {
+      if (UINTVAL (elt) >= limit)
+	emit_move_insn (dest, CONST0_RTX (mode));
+      else
+	{
+	  rtx ops[] = {dest, src, elt};
+	  emit_vlmax_insn (code_for_pred_vwsll_scalar (mode), BINARY_OP, ops);
+	}
+      return;
+    }
+
+  rtx cleared = gen_reg_rtx (narrow_mode);
+  if (!VECTOR_MODE_P (GET_MODE (amount)))
+    {
+      /* KEEP is all ones if AMOUNT < LIMIT and zero otherwise.  An
+	 amount wider than Pmode (DImode on rv32) is compared through its
+	 low part: the wide shift is undefined for amounts that do not fit
+	 in it, and a DImode comparison would need a branch.  */
+      rtx cmp_amount = amount;
+      if (GET_MODE_UNIT_BITSIZE (GET_MODE (amount)) > BITS_PER_WORD)
+	cmp_amount = gen_lowpart (Pmode, amount);
+      rtx keep = emit_store_flag_force (NULL_RTX, LTU, cmp_amount,
+					GEN_INT (limit),
+					GET_MODE (cmp_amount), 1, -1);
+      rtx and_ops[] = {cleared, src,
+		       gen_lowpart (GET_MODE_INNER (narrow_mode), keep)};
+      emit_vlmax_insn (code_for_pred_scalar (AND, narrow_mode), BINARY_OP,
+		       and_ops);
+      rtx ops[] = {dest, cleared, gen_lowpart (Pmode, amount)};
+      emit_vlmax_insn (code_for_pred_vwsll_scalar (mode), BINARY_OP, ops);
+      return;
+    }
+
+  /* An amount in the mode of the shift is exact in SRC's mode, since
+     amounts of 4 * SEW and more are undefined.  */
+  if (GET_MODE (amount) != narrow_mode)
+    {
+      rtx narrow_amount = gen_reg_rtx (narrow_mode);
+      convert_move (narrow_amount, amount, 1);
+      amount = narrow_amount;
+    }
+
+  rtx too_big = gen_reg_rtx (get_mask_mode (narrow_mode));
+  rtx max_amount = GEN_INT (limit - 1);
+  rtx cmp = gen_rtx_GTU (GET_MODE (too_big), amount, max_amount);
+  rtx cmp_ops[] = {too_big, cmp, amount, max_amount};
+  emit_vlmax_insn (code_for_pred_cmp_scalar (narrow_mode), COMPARE_OP,
+		   cmp_ops);
+  rtx merge_ops[] = {cleared, src, CONST0_RTX (narrow_mode), too_big};
+  emit_vlmax_insn (code_for_pred_merge (narrow_mode), MERGE_OP, merge_ops);
+  rtx ops[] = {dest, cleared, amount};
+  emit_vlmax_insn (code_for_pred_vwsll (mode), BINARY_OP, ops);
+}
+
 /* Expand an RVV floating-point comparison:
 
    If CAN_INVERT_P is true, the caller can also handle inverted results;
@@ -3329,6 +3433,13 @@ struct expand_vec_perm_d
   machine_mode op_mode;
   bool one_vector_p;
   bool testing_p;
+  vec<vec_perm_op> *ops;
+
+  void add_op (vec_perm_op_type kind, machine_mode mode)
+  {
+    if (ops)
+      ops->safe_push ({kind, mode});
+  }
 };
 
 /* Return the appropriate index mode for gather instructions.  */
@@ -3402,6 +3513,7 @@ shuffle_merge_patterns (struct expand_vec_perm_d *d)
   if (!indices_fit_selector_p && !vec_len.is_constant ())
     return false;
 
+  d->add_op (VEC_PERM_OP_MERGE, vmode);
   if (d->testing_p)
     return true;
 
@@ -3548,6 +3660,7 @@ shuffle_consecutive_patterns (struct expand_vec_perm_d *d)
   machine_mode sel_mode = related_int_vector_mode (vmode).require ();
 
   /* Success! */
+  d->add_op (VEC_PERM_OP_GATHER, vmode);
   if (d->testing_p)
     return true;
 
@@ -3583,6 +3696,7 @@ shuffle_interleave_even_odd_patterns (struct expand_vec_perm_d *d)
     return false;
 
   /* Success!  */
+  d->add_op (VEC_PERM_OP_INTERLEAVE, vmode);
   if (d->testing_p)
     return true;
 
@@ -3661,10 +3775,6 @@ shuffle_compress_patterns (struct expand_vec_perm_d *d)
     if (maybe_ne (d->perm[i], d->perm[i - 1] + 1))
       return false;
 
-  /* Success!  */
-  if (d->testing_p)
-    return true;
-
   /* Check whether we need to slideup op1 to apply compress approach.
 
        E.g. For index = { 0, 2, 6, 7}, since d->perm[i - 1] = 7 which
@@ -3673,7 +3783,14 @@ shuffle_compress_patterns (struct expand_vec_perm_d *d)
 	    For index = { 0, 2, 5, 6}, we need to slide op1 up before
 	    we apply compress approach.  */
   bool need_slideup_p = maybe_ne (d->perm[vlen - 1], 2 * vec_len - 1)
-			&& !const_vec_duplicate_p (d->op1);
+			&& !(d->op1 && const_vec_duplicate_p (d->op1));
+
+  /* Success!  */
+  if (need_slideup_p)
+    d->add_op (VEC_PERM_OP_SLIDE, vmode);
+  d->add_op (VEC_PERM_OP_COMPRESS, vmode);
+  if (d->testing_p)
+    return true;
 
   /* If we leave it directly be handled by general gather,
      the code sequence will be:
@@ -3753,7 +3870,7 @@ shuffle_slide_patterns (struct expand_vec_perm_d *d)
 
   int vlen = vec_len.to_constant ();
   int len = 0;
-  if (vlen < 4)
+  if (vlen < 2)
     return false;
 
   if (d->one_vector_p)
@@ -3845,6 +3962,9 @@ shuffle_slide_patterns (struct expand_vec_perm_d *d)
       return false;
 
   /* Success!  */
+  d->add_op (VEC_PERM_OP_SLIDE, vmode);
+  if (need_slideup_p)
+    d->add_op (VEC_PERM_OP_SLIDE, vmode);
   if (d->testing_p)
     return true;
 
@@ -3912,6 +4032,8 @@ shuffle_extract_patterns (struct expand_vec_perm_d *d)
   if (!d->perm.series_p (0, 1, d->perm[0], 1))
     return false;
 
+  if (known_ne (d->perm[0], 0))
+    d->add_op (VEC_PERM_OP_SLIDE, d->op_mode);
   if (d->testing_p)
     return true;
 
@@ -3981,6 +4103,8 @@ shuffle_interleave_patterns (struct expand_vec_perm_d *d)
     return false;
 
   /* Success!  */
+  d->add_op (VEC_PERM_OP_SLIDE, vmode);
+  d->add_op (VEC_PERM_OP_GATHER, vmode);
   if (d->testing_p)
     return true;
 
@@ -4042,19 +4166,34 @@ shuffle_even_odd_patterns (struct expand_vec_perm_d *d)
 	return false;
     }
 
+  /* When the element width is smaller than the greatest ELEN, we can use two
+     vnsrl instructions, each extracting the even/odd elements of one source,
+     and a vslideup instruction to merge them into one vector.  */
+
+  unsigned int max_elen = TARGET_VECTOR_ELEN_64 ? 64 : 32;
+  bool narrow_p = GET_MODE_BITSIZE (GET_MODE_INNER (vmode)) * 2 <= max_elen;
+
   /* Success!  */
+  if (narrow_p)
+    {
+      scalar_int_mode smode_elen2x
+	= int_mode_for_size (GET_MODE_BITSIZE (GET_MODE_INNER (vmode)) * 2,
+			     0).require ();
+      machine_mode vmode_elen2x
+	= get_vector_mode (smode_elen2x, vlen / 2).require ();
+      d->add_op (VEC_PERM_OP_ALU, vmode_elen2x);
+      d->add_op (VEC_PERM_OP_ALU, vmode_elen2x);
+    }
+  else
+    {
+      d->add_op (VEC_PERM_OP_COMPRESS, vmode);
+      d->add_op (VEC_PERM_OP_COMPRESS, vmode);
+    }
+  d->add_op (VEC_PERM_OP_SLIDE, vmode);
   if (d->testing_p)
     return true;
 
-  /* When the element width is smaller than the greatest ELEN, we can use two
-     vnsrl instructions, each extracting the even/odd elements of one source,
-     and a vslideup instruction to merge them into one vector.
-
-     We still need the natural-size check to avoid multi-register spills
-     for LMUL > 1 cases.  */
-  unsigned int max_elen = TARGET_VECTOR_ELEN_64 ? 64 : 32;
-  if (GET_MODE_BITSIZE (GET_MODE_INNER (vmode)) * 2 <= max_elen
-      && known_le (GET_MODE_SIZE (vmode), riscv_regmode_natural_size (vmode)))
+  if (narrow_p)
     {
       unsigned int elen = GET_MODE_BITSIZE (GET_MODE_INNER (vmode));
       unsigned int elen2x = elen * 2;
@@ -4068,16 +4207,19 @@ shuffle_even_odd_patterns (struct expand_vec_perm_d *d)
       /* TODO: Although vec_concat is supported, it does not cover mixed
 	 VLA/VLS modes under -mrvv-vector-bits=zvl.  Keep these lowpart
 	 subreg workarounds for now.  */
-      rtx tmp = gen_reg_rtx (vmode);
+      rtx low = gen_reg_rtx (vmode);
+      rtx high = gen_reg_rtx (vmode);
+      emit_clobber (low);
+      emit_clobber (high);
       rtx ops_shift1[]
-	= {gen_lowpart (vmode_half, d->target),
+	= {gen_lowpart (vmode_half, low),
 	   gen_lowpart (vmode_elen2x, d->op0), gen_int_mode (shift_amt, Pmode)};
       rtx ops_shift2[]
-	= {gen_lowpart (vmode_half, tmp), gen_lowpart (vmode_elen2x, d->op1),
+	= {gen_lowpart (vmode_half, high), gen_lowpart (vmode_elen2x, d->op1),
 	   gen_int_mode (shift_amt, Pmode)};
       emit_vlmax_insn (icode, BINARY_OP, ops_shift1);
       emit_vlmax_insn (icode, BINARY_OP, ops_shift2);
-      rtx ops[] = {d->target, d->target, tmp, gen_int_mode (vlen / 2, Pmode)};
+      rtx ops[] = {d->target, low, high, gen_int_mode (vlen / 2, Pmode)};
       icode = code_for_pred_slide (UNSPEC_VSLIDEUP, vmode);
       emit_vlmax_insn (icode, SLIDEUP_OP_MERGE, ops);
       return true;
@@ -4097,14 +4239,15 @@ shuffle_even_odd_patterns (struct expand_vec_perm_d *d)
   rtx mask = force_reg (mask_mode, builder.build ());
 
   insn_code icode = code_for_pred_compress (vmode);
-  rtx ops1[] = {d->target, d->op0, mask};
+  rtx low = gen_reg_rtx (vmode);
+  rtx ops1[] = {low, d->op0, mask};
   emit_vlmax_insn (icode, COMPRESS_OP, ops1);
 
-  rtx tmp2 = gen_reg_rtx (vmode);
-  rtx ops2[] = {tmp2, d->op1, mask};
+  rtx high = gen_reg_rtx (vmode);
+  rtx ops2[] = {high, d->op1, mask};
   emit_vlmax_insn (icode, COMPRESS_OP, ops2);
 
-  rtx ops[] = {d->target, d->target, tmp2, gen_int_mode (vlen / 2, Pmode)};
+  rtx ops[] = {d->target, low, high, gen_int_mode (vlen / 2, Pmode)};
   icode = code_for_pred_slide (UNSPEC_VSLIDEUP, vmode);
   emit_vlmax_insn (icode, SLIDEUP_OP_MERGE, ops);
 
@@ -4147,6 +4290,14 @@ shuffle_decompress_patterns (struct expand_vec_perm_d *d)
     return false;
 
   /* Success!  */
+  if (maybe_ne (first, 0U))
+    {
+      d->add_op (VEC_PERM_OP_SLIDE, d->vmode);
+      d->add_op (VEC_PERM_OP_SLIDE, d->vmode);
+    }
+  d->add_op (VEC_PERM_OP_GATHER, d->vmode);
+  d->add_op (VEC_PERM_OP_GATHER, d->vmode);
+  d->add_op (VEC_PERM_OP_MERGE, d->vmode);
   if (d->testing_p)
     return true;
 
@@ -4191,12 +4342,20 @@ shuffle_bswap_pattern (struct expand_vec_perm_d *d)
   step = diff + 1;
   size = step * GET_MODE_UNIT_BITSIZE (d->vmode);
 
+  bool need_zvbb = false;
+
   switch (size)
     {
     case 16:
       break;
     case 32:
     case 64:
+      if ((TARGET_ZVBB || TARGET_ZVKB) && GET_MODE_UNIT_SIZE (d->vmode) == 1)
+	{
+	  need_zvbb = true;
+	  break;
+	}
+
       /* We will have VEC_PERM_EXPR after rtl expand when invoking
 	 __builtin_bswap.  It will generate about 9 instructions in
 	 loop as below, no matter it is bswap16, bswap32 or bswap64.
@@ -4229,6 +4388,7 @@ shuffle_bswap_pattern (struct expand_vec_perm_d *d)
 	 for both the bswap64 and bswap32, but take shift and or (7 insn)
 	 for bswap16.
        */
+      gcc_fallthrough ();
     default:
       return false;
     }
@@ -4242,29 +4402,68 @@ shuffle_bswap_pattern (struct expand_vec_perm_d *d)
   if (!known_gt (GET_MODE_NUNITS (d->vmode), 2))
     return false;
 
+  /* Build the element mode we need to use for swapping.  */
+  scalar_mode elmode;
+  if (step == 2)
+    elmode = HImode;
+  else if (step == 4)
+    elmode = SImode;
+  else if (step == 8)
+    elmode = DImode;
+  else
+    gcc_unreachable ();
+
+  machine_mode swap_mode;
+  poly_uint64 swap_mode_nunits;
+  if (!can_div_trunc_p (GET_MODE_NUNITS (d->vmode), step, &swap_mode_nunits))
+    return false;
+
+  if (!get_vector_mode (elmode, swap_mode_nunits).exists (&swap_mode))
+    return false;
+
+  insn_code icode = code_for_pred_v (UNSPEC_VREV8, swap_mode);
+  bool zvbb_supported = (TARGET_ZVBB || TARGET_ZVKB)
+    && icode != CODE_FOR_nothing;
+  if (need_zvbb && !zvbb_supported)
+    return false;
+
+  if (!zvbb_supported)
+    {
+      d->add_op (VEC_PERM_OP_ALU, swap_mode);
+      d->add_op (VEC_PERM_OP_ALU, swap_mode);
+      d->add_op (VEC_PERM_OP_ALU, d->vmode);
+    }
+  else
+    /* Let's cost vbrev as an ALU op.  */
+    d->add_op (VEC_PERM_OP_ALU, d->vmode);
+
   if (d->testing_p)
     return true;
 
-  machine_mode vhi_mode;
-  poly_uint64 vhi_nunits = exact_div (GET_MODE_NUNITS (d->vmode), 2);
-
-  if (!get_vector_mode (HImode, vhi_nunits).exists (&vhi_mode))
-    return false;
+  /* With Zvbb, this is just one instruction.  */
+  if (zvbb_supported)
+    {
+      rtx src = lowpart_subreg (swap_mode, d->op0, d->vmode);
+      rtx dest = lowpart_subreg (swap_mode, d->target, d->vmode);
+      rtx ops[] = {dest, src};
+      emit_vlmax_insn (icode, UNARY_OP, ops);
+      return true;
+    }
 
   /* Step-1: Move op0 to src with VHI mode.  */
-  rtx src = gen_reg_rtx (vhi_mode);
-  emit_move_insn (src, gen_lowpart (vhi_mode, d->op0));
+  rtx src = gen_reg_rtx (swap_mode);
+  emit_move_insn (src, gen_lowpart (swap_mode, d->op0));
 
   /* Step-2: Shift right 8 bits to dest.  */
-  rtx dest = expand_binop (vhi_mode, lshr_optab, src, gen_int_mode (8, Pmode),
+  rtx dest = expand_binop (swap_mode, lshr_optab, src, gen_int_mode (8, Pmode),
 			   NULL_RTX, 0, OPTAB_DIRECT);
 
   /* Step-3: Shift left 8 bits to src.  */
-  src = expand_binop (vhi_mode, ashl_optab, src, gen_int_mode (8, Pmode),
+  src = expand_binop (swap_mode, ashl_optab, src, gen_int_mode (8, Pmode),
 		      NULL_RTX, 0, OPTAB_DIRECT);
 
   /* Step-4: Logic Or dest and src to dest.  */
-  dest = expand_binop (vhi_mode, ior_optab, dest, src,
+  dest = expand_binop (swap_mode, ior_optab, dest, src,
 		       NULL_RTX, 0, OPTAB_DIRECT);
 
   /* Step-5: Move src to target with VQI mode.  */
@@ -4293,7 +4492,12 @@ shuffle_off_by_one_patterns (struct expand_vec_perm_d *d)
   if (!known_gt (nunits, 2))
     return false;
 
+  /* ??? This doesn't need to be a special pattern at all.  The slide case
+     should cover it but is currently guarded with !vla.  */
+
   /* Success! */
+  d->add_op (VEC_PERM_OP_SLIDE, d->vmode);
+  d->add_op (VEC_PERM_OP_SLIDE, d->vmode);
   if (d->testing_p)
     return true;
 
@@ -4399,6 +4603,7 @@ shuffle_series_patterns (struct expand_vec_perm_d *d)
     return false;
 
   /* Success! */
+  d->add_op (VEC_PERM_OP_GATHER, d->vmode);
   if (d->testing_p)
     return true;
 
@@ -4458,6 +4663,12 @@ shuffle_generic_patterns (struct expand_vec_perm_d *d)
     return false;
 
   /* Success! */
+  d->add_op (VEC_PERM_OP_GATHER, d->vmode);
+  if (!is_simple)
+    {
+      d->add_op (VEC_PERM_OP_GATHER, d->vmode);
+      d->add_op (VEC_PERM_OP_MERGE, d->vmode);
+    }
   if (d->testing_p)
     return true;
 
@@ -4465,6 +4676,90 @@ shuffle_generic_patterns (struct expand_vec_perm_d *d)
      instead of expand vec_perm<mode>, we handle it directly.  */
   expand_vec_perm (d->target, d->op0, d->op1, sel);
   return true;
+}
+
+/* Initialize COALESCED for querying a permutation using FACTOR times wider
+   elements.  Return false if the permutation or mode cannot be coalesced.  */
+
+static bool
+prepare_coalesced_vec_perm (expand_vec_perm_d *coalesced,
+			   const expand_vec_perm_d *d, unsigned int factor)
+{
+  machine_mode mode;
+  if (!coalesced->perm.new_shrunk_vector (d->perm, factor)
+      || !get_coalesced_mode (d->vmode, factor).exists (&mode))
+    return false;
+
+  gcc_assert (known_eq (coalesced->perm.length (), GET_MODE_NUNITS (mode)));
+  coalesced->vmode = mode;
+  coalesced->op_mode = mode;
+  coalesced->one_vector_p = d->one_vector_p;
+  coalesced->testing_p = true;
+  coalesced->target = NULL_RTX;
+  coalesced->op0 = NULL_RTX;
+  coalesced->op1 = NULL_RTX;
+  coalesced->ops = d->ops;
+  return true;
+}
+
+/* Cache coalesced permutations for one permutation expansion.  */
+
+class coalesced_vec_perm_cache
+{
+public:
+  expand_vec_perm_d *get (const expand_vec_perm_d *d, unsigned int factor)
+  {
+    unsigned int i = exact_log2 (factor) - 1;
+    gcc_assert (i < ARRAY_SIZE (m_perms));
+
+    if (m_state[i] == UNTRIED)
+      m_state[i] = prepare_coalesced_vec_perm (&m_perms[i], d, factor)
+		     ? READY : UNAVAILABLE;
+
+    return m_state[i] == READY ? &m_perms[i] : nullptr;
+  }
+
+private:
+  enum state { UNTRIED, UNAVAILABLE, READY };
+  expand_vec_perm_d m_perms[3];
+  state m_state[3] = {};
+};
+
+/* Try RECOGNIZE at the original and coalesced element widths.
+   Try the original width first unless COALESCED_FIRST is true.  */
+
+static bool
+try_shuffle (expand_vec_perm_d *d, coalesced_vec_perm_cache &cache,
+	     bool (*recognize) (expand_vec_perm_d *),
+	     bool coalesced_first = false)
+{
+  if (!coalesced_first && recognize (d))
+    return true;
+
+  unsigned int elen = GET_MODE_BITSIZE (GET_MODE_INNER (d->vmode));
+  unsigned int max_elen = TARGET_VECTOR_ELEN_64 ? 64 : 32;
+  for (unsigned int factor = 2; factor <= max_elen / elen; factor *= 2)
+    {
+      expand_vec_perm_d *c = cache.get (d, factor);
+      if (!c || !recognize (c))
+	continue;
+
+      if (d->testing_p)
+	return true;
+
+      machine_mode mode = c->vmode;
+      rtx op0 = force_reg (d->op_mode, d->op0);
+      rtx op1 = d->one_vector_p ? op0 : force_reg (d->op_mode, d->op1);
+      c->target = gen_lowpart (mode, d->target);
+      c->op0 = gen_lowpart (mode, op0);
+      c->op1 = gen_lowpart (mode, op1);
+      c->testing_p = false;
+      c->ops = nullptr;
+      bool success = recognize (c);
+      gcc_assert (success);
+      return success;
+    }
+  return coalesced_first && recognize (d);
 }
 
 /* This function recognizes and supports different permutation patterns
@@ -4492,27 +4787,36 @@ expand_vec_perm_const_1 (struct expand_vec_perm_d *d)
 	    return true;
 	  if (shuffle_consecutive_patterns (d))
 	    return true;
-	  if (shuffle_interleave_even_odd_patterns (d))
+
+	  coalesced_vec_perm_cache cache;
+	  if (try_shuffle (d, cache, shuffle_interleave_even_odd_patterns))
 	    return true;
+
 	  if (shuffle_slide_patterns (d))
 	    return true;
-	  if (shuffle_interleave_patterns (d))
+
+	  if (try_shuffle (d, cache, shuffle_interleave_patterns))
 	    return true;
-	  if (shuffle_even_odd_patterns (d))
+
+	  if (try_shuffle (d, cache, shuffle_even_odd_patterns))
 	    return true;
+
 	  if (shuffle_compress_patterns (d))
 	    return true;
-	  if (shuffle_decompress_patterns (d))
+
+	  if (try_shuffle (d, cache, shuffle_decompress_patterns))
 	    return true;
+
 	  if (shuffle_bswap_pattern (d))
 	    return true;
-	  if (shuffle_off_by_one_patterns (d))
+
+	  if (try_shuffle (d, cache, shuffle_off_by_one_patterns))
 	    return true;
-	  if (shuffle_series_patterns (d))
+
+	  if (try_shuffle (d, cache, shuffle_series_patterns))
 	    return true;
-	  if (shuffle_generic_patterns (d))
-	    return true;
-	  return false;
+
+	  return try_shuffle (d, cache, shuffle_generic_patterns, true);
 	}
       else
 	{
@@ -4528,7 +4832,8 @@ expand_vec_perm_const_1 (struct expand_vec_perm_d *d)
  * instructions.  */
 bool
 expand_vec_perm_const (machine_mode vmode, machine_mode op_mode, rtx target,
-		       rtx op0, rtx op1, const vec_perm_indices &sel)
+		       rtx op0, rtx op1, const vec_perm_indices &sel,
+		       vec<vec_perm_op> *perm_ops)
 {
   /* RVV doesn't have Mask type pack/unpack instructions and we don't use
      mask to do the iteration loop control.  Just disable it directly.  */
@@ -4572,13 +4877,26 @@ expand_vec_perm_const (machine_mode vmode, machine_mode op_mode, rtx target,
   else
     d.op1 = op1;
   d.testing_p = !target;
+  d.ops = perm_ops;
 
   if (!d.testing_p)
     return expand_vec_perm_const_1 (&d);
 
+  unsigned int nops = perm_ops ? perm_ops->length () : 0;
   rtx_insn *last = get_last_insn ();
   bool ret = expand_vec_perm_const_1 (&d);
   gcc_assert (last == get_last_insn ());
+
+  if (!ret && perm_ops)
+    {
+      gcc_checking_assert (perm_ops->length () == nops);
+      d.add_op (VEC_PERM_OP_GATHER, vmode);
+      if (!d.one_vector_p)
+	{
+	  d.add_op (VEC_PERM_OP_GATHER, vmode);
+	  d.add_op (VEC_PERM_OP_MERGE, vmode);
+	}
+    }
 
   return ret;
 }

@@ -60,9 +60,25 @@ along with GCC; see the file COPYING3.  If not see
    (e.g. &this_1(D)->D.1766.D.1756).  Note that if the original pointer is
    NULL, ancestor jump function must behave like a simple pass-through.
 
+   IPA_JF_CONST_UNKNOWN_OFFSET describes an interprocedural invariant base
+   address (such as a STRING_CST or a readonly static object) passed with an
+   unknown byte offset added to it (e.g. "abc" + n or a pointer stepping
+   through a string literal).  While the exact pointer value is unknown and must
+   not be used for exact constant propagation, tracking the base object allows
+   IPA-CP and IPA-inline predicates to fold byte/character comparisons against
+   readonly string literals (e.g. evaluating *p == 'Z' or p[k] == 'Z' to false
+   when p is derived from "abc") and to propagate readonly-memory information
+   across calls.  It is a separate jump_func_type rather than a flag on
+   IPA_JF_CONST so existing IPA_JF_CONST consumers cannot accidentally treat it
+   as an exact constant without checking a flag at every use site, and so
+   future work can attach additional offset metadata such as value range and
+   stride of the offset.
+
    Other pass-through functions can either simply pass on an unchanged formal
    parameter or can apply one simple binary operation to it (such jump
-   functions are called polynomial).
+   functions are called polynomial).  As a special case, POINTER_PLUS_EXPR
+   with a NULL_TREE operand represents adjusting a formal pointer parameter by
+   an unknown offset while preserving its base object across wrapper functions.
 
    Jump functions are computed in ipa-prop.cc by function
    update_call_notes_after_inlining.  Some information can be lost and jump
@@ -73,6 +89,7 @@ enum jump_func_type
 {
   IPA_JF_UNKNOWN = 0,  /* newly allocated and zeroed jump functions default */
   IPA_JF_CONST,             /* represented by field constant */
+  IPA_JF_CONST_UNKNOWN_OFFSET, /* Base addr constant with unknown offset.  */
   IPA_JF_PASS_THROUGH,	    /* represented by field pass_through */
   IPA_JF_LOAD_AGG,	    /* represented by field load_agg */
   IPA_JF_ANCESTOR	    /* represented by field ancestor */
@@ -94,7 +111,10 @@ struct GTY(()) ipa_constant_data
 struct GTY(()) ipa_pass_through_data
 {
   /* If an operation is to be performed on the original parameter, this is the
-     second (constant) operand.  */
+     second (constant) operand.  When operation is POINTER_PLUS_EXPR, operand
+     may be NULL_TREE to represent adding an unknown offset (preserving only the
+     base object pointer); no other binary operation may have a NULL_TREE
+     operand.  */
   tree operand;
   /* The result type of the operation.  In case of no operation (represented by
      NOP_EXPR) it should be NULL_TREE.  */
@@ -107,6 +127,8 @@ struct GTY(()) ipa_pass_through_data
        - ASSERT_EXPR means that only the value in operand is allowed to pass
          through (without any change), for all other values the result is
          unknown.
+       - POINTER_PLUS_EXPR with NULL_TREE operand represents adding an unknown
+         offset to a pointer while tracking its invariant base object.
      Otherwise operation must be a simple binary or unary arithmetic operation
      where the caller's parameter is the first operand and (for binary
      operations) the operand field from this structure is the second one.  */
@@ -180,6 +202,7 @@ struct GTY(()) ipa_agg_jf_item
   union jump_func_agg_value
   {
     tree GTY ((tag ("IPA_JF_CONST"))) constant;
+    tree GTY ((tag ("IPA_JF_CONST_UNKNOWN_OFFSET"))) constant_unknown_offset;
     struct ipa_pass_through_data GTY ((tag ("IPA_JF_PASS_THROUGH"))) pass_through;
     struct ipa_load_agg_data GTY ((tag ("IPA_JF_LOAD_AGG"))) load_agg;
   } GTY ((desc ("%1.jftype"))) value;
@@ -220,6 +243,12 @@ struct GTY(()) ipa_argagg_value
      value_numbering.  It is kept around just so that clone materialization can
      distinguish a combined IPA-CP and IPA-SRA from a deleted argument.  */
   unsigned killed : 1;
+  /* Set if the pointer value stored at the known unit_offset field inside
+     the aggregate represents only a base pointer adjusted by an unknown
+     offset.  unit_offset remains the non-negative field offset so
+     ipa_argagg_value vectors stay sorted, while value must not be used for
+     exact-offset pointer lookups.  */
+  unsigned unknown_offset : 1;
 };
 
 /* A view into a sorted list of aggregate values in a particular context, be it
@@ -230,27 +259,39 @@ class ipa_argagg_value_list
 {
 public:
   ipa_argagg_value_list () = delete;
-  ipa_argagg_value_list (const vec<ipa_argagg_value, va_gc> *values)
-    : m_elts (values)
+  ipa_argagg_value_list (const vec<ipa_argagg_value, va_gc> *values,
+			 array_slice<const tree> known_vals = {})
+    : m_elts (values), m_known_vals (known_vals)
   {}
-  ipa_argagg_value_list (const vec<ipa_argagg_value> *values)
-    : m_elts (*values)
+  ipa_argagg_value_list (const vec<ipa_argagg_value> *values,
+			 array_slice<const tree> known_vals = {})
+    : m_elts (*values), m_known_vals (known_vals)
   {}
   ipa_argagg_value_list (const ipa_auto_call_arg_values *aavals);
   ipa_argagg_value_list (const ipa_call_arg_values *gavals);
   ipa_argagg_value_list (const ipcp_transformation *tinfo);
 
   /* Return the aggregate constant stored for INDEX at UNIT_OFFSET, if it is
-     passed by reference or not according to BY_REF, or NULL_TREE
-     otherwise.  */
+     passed by reference or not according to BY_REF (and if MAYBE_MODIFIED is
+     true, only when the memory passed by reference is read-only), or
+     NULL_TREE otherwise.  */
 
-  tree get_value (int index, unsigned unit_offset, bool by_ref) const;
+  tree get_value (int index, unsigned unit_offset, bool by_ref,
+		  bool maybe_modified = false) const;
 
   /* Return the aggregate constant stored for INDEX at UNIT_OFFSET, not
      performing any check of whether value is passed by reference.  Return
      NULL_TREE if there is no such constant.  */
 
   tree get_value (int index, unsigned unit_offset) const;
+
+  /* Return the base pointer constant stored for INDEX at UNIT_OFFSET if it
+     is passed by reference or not according to BY_REF (and if MAYBE_MODIFIED
+     is true, only when the memory passed by reference is read-only), regardless
+     of unknown_offset, or NULL_TREE otherwise.  */
+
+  tree get_base_value (int index, unsigned unit_offset, bool by_ref,
+		       bool maybe_modified = false) const;
 
   /* Return the item describing a constant stored for INDEX at UNIT_OFFSET or
      NULL if there is no such constant.  */
@@ -297,6 +338,10 @@ public:
   /* Array slice pointing to the actual storage.  */
 
   array_slice<const ipa_argagg_value> m_elts;
+
+  /* Array slice of known scalar values of arguments, if available.  */
+
+  array_slice<const tree> m_known_vals;
 };
 
 /* Info about value ranges.  */
@@ -350,6 +395,7 @@ struct GTY (()) ipa_jump_func
   union jump_func_value
   {
     struct ipa_constant_data GTY ((tag ("IPA_JF_CONST"))) constant;
+    tree GTY ((tag ("IPA_JF_CONST_UNKNOWN_OFFSET"))) constant_unknown_offset;
     struct ipa_pass_through_data GTY ((tag ("IPA_JF_PASS_THROUGH"))) pass_through;
     struct ipa_ancestor_jf_data GTY ((tag ("IPA_JF_ANCESTOR"))) ancestor;
   } GTY ((desc ("%1.type"))) value;
@@ -363,6 +409,27 @@ ipa_get_jf_constant (struct ipa_jump_func *jfunc)
 {
   gcc_checking_assert (jfunc->type == IPA_JF_CONST);
   return jfunc->value.constant.value;
+}
+
+/* Return the base constant stored in an unknown-offset constant jump function
+   JFUNC.  */
+
+inline tree
+ipa_get_jf_constant_unknown_offset (struct ipa_jump_func *jfunc)
+{
+  gcc_checking_assert (jfunc->type == IPA_JF_CONST_UNKNOWN_OFFSET);
+  return jfunc->value.constant_unknown_offset;
+}
+
+/* Return true if JFUNC is an unknown-offset pointer pass-through jump
+   function.  */
+
+inline bool
+ipa_jf_pass_through_unknown_offset_p (struct ipa_jump_func *jfunc)
+{
+  return (jfunc->type == IPA_JF_PASS_THROUGH
+	  && jfunc->value.pass_through.operation == POINTER_PLUS_EXPR
+	  && !jfunc->value.pass_through.operand);
 }
 
 inline struct ipa_cst_ref_desc *
@@ -526,8 +593,21 @@ public:
     return NULL;
   }
 
+  /* If m_known_base_vals is sufficiently long, return its element at INDEX,
+     otherwise return NULL.  */
+  tree safe_base_sval_at (int index)
+  {
+    if ((unsigned) index < m_known_base_vals.length ())
+      return m_known_base_vals[index];
+    return NULL;
+  }
+
   /* Vector describing known values of parameters.  */
   auto_vec<tree, 32> m_known_vals;
+
+  /* Vector describing known base pointer values of parameters with unknown
+     offsets.  */
+  auto_vec<tree, 32> m_known_base_vals;
 
   /* Vector describing known polymorphic call contexts.  */
   auto_vec<ipa_polymorphic_call_context, 32> m_known_contexts;
@@ -542,7 +622,7 @@ public:
 inline
 ipa_argagg_value_list
 ::ipa_argagg_value_list (const ipa_auto_call_arg_values *aavals)
-  : m_elts (aavals->m_known_aggs)
+  : m_elts (aavals->m_known_aggs), m_known_vals (aavals->m_known_vals)
 {}
 
 /* Class bundling the various potentially known properties about actual
@@ -564,6 +644,7 @@ public:
      out of sync.  */
   ipa_call_arg_values (ipa_auto_call_arg_values *aavals)
     : m_known_vals (aavals->m_known_vals.to_vec_legacy ()),
+      m_known_base_vals (aavals->m_known_base_vals.to_vec_legacy ()),
       m_known_contexts (aavals->m_known_contexts.to_vec_legacy ()),
       m_known_aggs (aavals->m_known_aggs.to_vec_legacy ()),
       m_known_value_ranges (aavals->m_known_value_ranges.to_vec_legacy ())
@@ -578,8 +659,21 @@ public:
     return NULL;
   }
 
+  /* If m_known_base_vals is sufficiently long, return its element at INDEX,
+     otherwise return NULL.  */
+  tree safe_base_sval_at (int index)
+  {
+    if ((unsigned) index < m_known_base_vals.length ())
+      return m_known_base_vals[index];
+    return NULL;
+  }
+
   /* Vector describing known values of parameters.  */
   vec<tree> m_known_vals = vNULL;
+
+  /* Vector describing known base pointer values of parameters with unknown
+     offsets.  */
+  vec<tree> m_known_base_vals = vNULL;
 
   /* Vector describing known polymorphic call contexts.  */
   vec<ipa_polymorphic_call_context> m_known_contexts = vNULL;
@@ -594,7 +688,7 @@ public:
 inline
 ipa_argagg_value_list
 ::ipa_argagg_value_list (const ipa_call_arg_values *gavals)
-  : m_elts (gavals->m_known_aggs)
+  : m_elts (gavals->m_known_aggs), m_known_vals (gavals->m_known_vals)
 {}
 
 /* Summary describing a single formal parameter.  */
@@ -1210,12 +1304,25 @@ void ipa_analyze_var_static_initializer (varpool_node *node);
 
 /* Aggregate jump function related functions.  */
 tree ipa_find_agg_cst_from_init (tree scalar, HOST_WIDE_INT offset,
-				 bool by_ref);
+				 bool by_ref, tree type = NULL);
 bool ipa_load_from_parm_agg (struct ipa_func_body_info *fbi,
 			     vec<ipa_param_descriptor, va_gc> *descriptors,
 			     gimple *stmt, tree op, int *index_p,
 			     HOST_WIDE_INT *offset_p, poly_int64 *size_p,
-			     bool *by_ref, bool *guaranteed_unmodified = NULL);
+			     bool *by_ref, bool *guaranteed_unmodified = NULL,
+			     bool *unknown_offset_p = NULL);
+
+/* Callback used by ipa_walk_ptr_adjustments when reaching a pointer leaf.
+   STMT is NULL when EXPR is a default-definition SSA_NAME, or the defining
+   statement otherwise (for non-SSA PHI/copy/ADDR_EXPR operands, STMT is the
+   using PHI or assign statement).  Implementations may push additional
+   SSA_NAMEs to traverse onto MORE_PTRS.  */
+typedef bool (*ipa_ptr_leaf_fn) (gimple *stmt, tree expr,
+				 vec<tree> &more_ptrs, void *data);
+
+bool ipa_walk_ptr_adjustments (tree start_ptr, bool allow_null,
+			       ipa_ptr_leaf_fn leaf_cb, void *data,
+			       bool *saw_phi_p = NULL);
 
 /* Debugging interface.  */
 void ipa_print_node_params (FILE *, struct cgraph_node *node);
@@ -1247,6 +1354,8 @@ void ipcp_read_transformation_summaries (void);
 int ipa_get_param_decl_index (class ipa_node_params *, tree);
 tree ipa_value_from_jfunc (class ipa_node_params *info,
 			   struct ipa_jump_func *jfunc, tree type);
+tree ipa_base_value_from_jfunc (class ipa_node_params *info,
+				struct ipa_jump_func *jfunc, tree type);
 tree ipa_agg_value_from_jfunc (ipa_node_params *info, cgraph_node *node,
 			       const ipa_agg_jf_item *item);
 unsigned int ipcp_transform_function (struct cgraph_node *node);
@@ -1259,7 +1368,8 @@ void ipa_value_range_from_jfunc (vrange &, ipa_node_params *, cgraph_edge *,
 void ipa_push_agg_values_from_jfunc (ipa_node_params *info, cgraph_node *node,
 				     ipa_agg_jump_function *agg_jfunc,
 				     unsigned dst_index,
-				     vec<ipa_argagg_value> *res);
+				     vec<ipa_argagg_value> *res,
+				     bool allow_unknown_offset = false);
 void ipa_dump_param (FILE *, class ipa_node_params *info, int i);
 void ipa_dump_jump_function (FILE *f, ipa_jump_func *jfunc,
 			     class ipa_polymorphic_call_context *ctx = NULL);
@@ -1283,6 +1393,8 @@ void ipa_cp_cc_finalize (void);
 bool ipa_return_value_range (value_range &range, tree decl);
 void ipa_record_return_value_range (value_range val);
 bool ipa_jump_functions_equivalent_p (ipa_jump_func *jf1, ipa_jump_func *jf2);
+tree ipa_get_jf_arith_result (enum tree_code, tree, tree, tree);
+tree ipa_get_jf_ancestor_result (struct ipa_jump_func *, tree);
 
 
 #endif /* IPA_PROP_H */

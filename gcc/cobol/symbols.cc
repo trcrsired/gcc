@@ -3022,8 +3022,6 @@ symbol_field( size_t program, size_t parent, const char name[] )
       const auto& field = *cbl_field_of(&sym);
 
       if( parent > 0 && parent != field.parent ) return false;
-      if( field.is_typedef() ) return false;
-
       return 0 == strcasecmp(name, field.name);
     }
   };
@@ -5941,6 +5939,39 @@ ast_file_status_between( file_status_t lower, file_status_t upper ) {
   parser_logop( cond.both, cond.lb, and_op, cond.ub );
 
   return cond.both;
+}
+
+bool
+is_stringworthy( const cbl_field_t *field, bool const_ok ) {
+  switch ( field->type ) {
+  case FldGroup:
+  case FldAlphanumeric:
+  case FldNumericDisplay:
+    return true;
+  case FldLiteralA:
+  case FldLiteralN:
+    return const_ok;
+    // edited ok, too
+  case FldAlphaEdited:
+  case FldNumericEdited:
+    return true;
+  case FldInvalid:
+  case FldClass:
+  case FldConditional:
+  case FldDisplay:
+  case FldFloat:
+  case FldForward:
+  case FldIndex:
+  case FldNumericBin5:
+  case FldNumericBinary:
+  case FldPacked:
+  case FldPointer:
+  case FldSwitch:
+    return false;
+  }
+  cbl_internal_error( "%s:%d: invalid %<symbol_type_t%> %d",
+                      __func__, __LINE__, field->type );
+  return false;
 }
 
 bool

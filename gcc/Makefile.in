@@ -207,6 +207,8 @@ VALGRIND_DRIVER_DEFINES = @valgrind_path_defines@
 .-warn = $(STRICT_WARN)
 build-warn = $(STRICT_WARN)
 rtl-ssa-warn = $(STRICT_WARN)
+sym-exec-warn = $(STRICT_WARN)
+stdbackport-warn = $(STRICT_WARN)
 GCC_WARN_CFLAGS = $(LOOSE_WARN) $(C_LOOSE_WARN) $($(@D)-warn) $(if $(filter-out $(STRICT_WARN),$($(@D)-warn)),,$(C_STRICT_WARN)) $($@-warn)
 GCC_WARN_CXXFLAGS = $(LOOSE_WARN) $($(@D)-warn) $($@-warn)
 
@@ -272,6 +274,7 @@ CPPFLAGS = @CPPFLAGS@
 
 AWK = @AWK@
 CC = @CC@
+ADAC = @ADAC@
 CXX = @CXX@
 BISON = @BISON@
 BISONFLAGS =
@@ -1107,7 +1110,8 @@ RTL_SSA_H = $(PRETTY_PRINT_H) insn-config.h splay-tree-utils.h \
 	    rtl-ssa/accesses.h rtl-ssa/insns.h rtl-ssa/blocks.h \
 	    rtl-ssa/changes.h rtl-ssa/functions.h rtl-ssa/is-a.inl \
 	    rtl-ssa/access-utils.h rtl-ssa/insn-utils.h rtl-ssa/movement.h \
-	    rtl-ssa/change-utils.h rtl-ssa/member-fns.inl
+	    rtl-ssa/change-utils.h rtl-ssa/member-fns.inl \
+	    rtl-ssa/def-propagation.h
 
 #
 # Now figure out from those variables how to compile and link.
@@ -1194,7 +1198,7 @@ BUILD_LIBS = $(BUILD_LIBIBERTY)
 
 BUILD_RTL = build/rtl.o build/read-rtl.o build/ggc-none.o \
 	    build/vec.o build/min-insn-modes.o build/gensupport.o \
-	    build/print-rtl.o build/hash-table.o build/sort.o
+	    build/print-rtl.o build/hash-table.o build/sort.o build/hwint.o
 BUILD_MD = build/read-md.o
 BUILD_ERRORS = build/errors.o
 
@@ -1361,6 +1365,7 @@ ANALYZER_OBJS = \
 	analyzer/checker-event.o \
 	analyzer/checker-path.o \
 	analyzer/complexity.o \
+	analyzer/concrete-ranges.o \
 	analyzer/constraint-manager.o \
 	analyzer/diagnostic-manager.o \
 	analyzer/engine.o \
@@ -1369,6 +1374,9 @@ ANALYZER_OBJS = \
 	analyzer/function-set.o \
 	analyzer/infinite-loop.o \
 	analyzer/infinite-recursion.o \
+	analyzer/initializers.o \
+	analyzer/integer.o \
+	analyzer/integer-with-unit.o \
 	analyzer/kf.o \
 	analyzer/kf-analyzer.o \
 	analyzer/kf-lang-cp.o \
@@ -1378,7 +1386,6 @@ ANALYZER_OBJS = \
 	analyzer/poisoned-value-diagnostic.o \
 	analyzer/program-point.o \
 	analyzer/program-state.o \
-	analyzer/ranges.o \
 	analyzer/record-layout.o \
 	analyzer/region.o \
 	analyzer/region-model.o \
@@ -1398,12 +1405,19 @@ ANALYZER_OBJS = \
 	analyzer/state-purge.o \
 	analyzer/state-transition.o \
 	analyzer/store.o \
+	analyzer/string-scan.o \
 	analyzer/supergraph.o \
 	analyzer/supergraph-fixup-locations.o \
 	analyzer/supergraph-simplify.o \
 	analyzer/supergraph-sorting.o \
 	analyzer/svalue.o \
-	analyzer/symbol.o \
+	analyzer/symbolic-bit-contents.o \
+	analyzer/symbolic-bit-vectors.o \
+	analyzer/symbolic-memory-ranges.o \
+	analyzer/symbolic-nodes.o \
+	analyzer/symbolic-pointers.o \
+	analyzer/symbolic-ranges.o \
+	analyzer/symbolic-scalars.o \
 	analyzer/trimmed-graph.o \
 	analyzer/varargs.o \
 	analyzer/write-to-const-diagnostics.o \
@@ -1582,7 +1596,6 @@ OBJS = \
 	hash-map-tests.o \
 	hash-set-tests.o \
 	hw-doloop.o \
-	hwint.o \
 	ifcvt.o \
 	ree.o \
 	inchash.o \
@@ -1697,7 +1710,6 @@ OBJS = \
 	real.o \
 	realmpfr.o \
 	recog.o \
-	reg-stack.o \
 	regcprop.o \
 	reginfo.o \
 	regrename.o \
@@ -1910,6 +1922,7 @@ OBJS-libcommon = \
 	diagnostics/lazy-paths.o \
 	diagnostics/logging.o \
 	diagnostics/macro-unwinding.o \
+	diagnostics/markup.o \
 	diagnostics/option-classifier.o \
 	diagnostics/paths.o \
 	diagnostics/paths-output.o \
@@ -1927,7 +1940,7 @@ OBJS-libcommon = \
 	pub-sub.o \
 	xml.o \
 	sbitmap.o \
-	vec.o input.o hash-table.o ggc-none.o memory-block.o \
+	vec.o input.o hash-table.o ggc-none.o memory-block.o hwint.o \
 	selftest.o sort.o \
 	selftest-json.o \
 	text-art/box-drawing.o \
@@ -3149,8 +3162,7 @@ GTFILES = $(CPPLIB_H) $(srcdir)/input.h $(srcdir)/coretypes.h \
   $(srcdir)/gcse.cc $(srcdir)/godump.cc \
   $(srcdir)/lists.cc $(srcdir)/optabs-libfuncs.cc \
   $(srcdir)/profile.cc $(srcdir)/mcf.cc \
-  $(srcdir)/reg-stack.cc $(srcdir)/cfgrtl.cc \
-  $(srcdir)/stor-layout.cc \
+  $(srcdir)/cfgrtl.cc $(srcdir)/stor-layout.cc \
   $(srcdir)/stringpool.cc $(srcdir)/tree.cc $(srcdir)/varasm.cc \
   $(srcdir)/gimple.h \
   $(srcdir)/gimple-ssa.h \
@@ -3192,6 +3204,7 @@ GTFILES = $(CPPLIB_H) $(srcdir)/input.h $(srcdir)/coretypes.h \
   $(srcdir)/ipa-strub.cc \
   $(srcdir)/internal-fn.h \
   $(srcdir)/calls.cc \
+  $(srcdir)/gimple-ssa-sprintf.cc \
   $(srcdir)/analyzer/analyzer-language.cc \
   @all_gtfiles@
 
@@ -3283,6 +3296,7 @@ build/vec.o : vec.cc $(BCONFIG_H) $(SYSTEM_H) $(CORETYPES_H) $(VEC_H)	\
 build/hash-table.o : hash-table.cc $(BCONFIG_H) $(SYSTEM_H)		\
   $(CORETYPES_H) $(HASH_TABLE_H) $(GGC_H) toplev.h $(DIAGNOSTIC_CORE_H)
 build/sort.o : sort.cc $(BCONFIG_H) $(SYSTEM_H)
+build/hwint.o : hwint.cc $(BCONFIG_H) $(SYSTEM_H) $(CORETYPES_H)
 build/inchash.o : inchash.cc $(BCONFIG_H) $(SYSTEM_H) $(CORETYPES_H)	\
   $(HASHTAB_H) inchash.h
 build/gencondmd.o : build/gencondmd.cc $(BCONFIG_H) $(SYSTEM_H)		\
@@ -3424,7 +3438,7 @@ build/genautomata$(build_exeext) : BUILD_LIBS += -lm
 
 build/genrecog$(build_exeext) : build/hash-table.o build/inchash.o
 build/gencfn-macros$(build_exeext) : build/hash-table.o build/vec.o \
-  build/ggc-none.o build/sort.o
+  build/ggc-none.o build/sort.o build/hwint.o
 
 # For stage1 and when cross-compiling use the build libcpp which is
 # built with NLS disabled.  For stage2+ use the host library and
@@ -3439,7 +3453,7 @@ build/genmatch.o: BUILD_CPPFLAGS += -DGENMATCH_SELFTESTS
 endif
 
 build/genmatch$(build_exeext) : $(BUILD_CPPLIB) \
-  $(BUILD_ERRORS) build/vec.o build/hash-table.o build/sort.o
+  $(BUILD_ERRORS) build/vec.o build/hash-table.o build/sort.o build/hwint.o
 
 # These programs are not linked with the MD reader.
 build/gengtype$(build_exeext) : build/gengtype-lex.o build/gengtype-parse.o \
@@ -4209,7 +4223,9 @@ PLUGIN_HEADERS = $(TREE_H) $(CONFIG_H) $(SYSTEM_H) coretypes.h $(TM_H) \
   lcm.h cfgloopmanip.h file-prefix-map.h builtins.def $(INSN_ATTR_H) \
   pass-instances.def params.list $(srcdir)/../include/gomp-constants.h \
   $(EXPR_H) $(srcdir)/analyzer/*.h $(srcdir)/diagnostics/*.h \
-  $(srcdir)/text-art/*.h $(srcdir)/topics/*.h
+  $(srcdir)/text-art/*.h $(srcdir)/topics/*.h \
+  $(srcdir)/stdbackport/* \
+  $(srcdir)/stdbackport/gbits/*.h
 
 # generate the 'build fragment' b-header-vars
 s-header-vars: Makefile
@@ -4250,6 +4266,7 @@ install-plugin: installdirs lang.install-plugin s-header-vars install-gengtype
 	  | "$(srcdir)"/diagnostics/* \
 	  | "$(srcdir)"/text-art/* \
 	  | "$(srcdir)"/topics/* \
+	  | "$(srcdir)"/stdbackport/* \
 	  | "$(srcdir)"/config/* | "$(srcdir)"/common/config/* \
 	  | "$(srcdir)"/c-family/* | "$(srcdir)"/*.def ) \
 	    base=`echo "$$path" | sed -e "s|$$srcdirstrip/||"`;; \

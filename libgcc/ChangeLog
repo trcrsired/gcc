@@ -1,3 +1,205 @@
+2026-12-18  Filip Kastl  <fkastl@suse.cz>
+	    Giuliano Belinassi  <gbelinassi@suse.de>
+
+	* Makefile.in (lib2funcs): Add __gcc_ltoa and __gcc_ultoa.
+	* libgcc-std.ver.in (GCC_17.0.0): New version.  Export
+	__gcc_ltoa and __gcc_ultoa.
+	* libgcc2.c (BUF_SIZE): New macro.
+	(__gcc_ultoa_1): New.
+	(__gcc_ltoa, __gcc_ultoa): New.
+	* libgcc2.h (__gcc_ltoa, __gcc_ultoa): Declare.
+
+2026-12-18  Jakub Jelinek  <jakub@redhat.com>
+
+	* config/rs6000/libgcc-glibc.ver: Change %inherit of GCC_17.0.0 from
+	GCC_4.2.0 to GCC_14.0.0.
+	* config/s390/libgcc-glibc.ver: Change %inherit of GCC_16.0.0 from
+	GCC_4.1.0 to GCC_14.0.0.
+
+2026-12-16  Andrew Stubbs  <ams@baylibre.com>
+
+	* config/gcn/t-amdgcn (crt0.o): Compile with -mfixed-waves-per-cu=4.
+
+2026-12-08  liuhongt  <hongtao.liu@intel.com>
+
+	* config/i386/_divhc3.c: Add copyright and license notice.
+	* config/i386/_mulhc3.c: Likewise.
+	* config/i386/avx_resms64.S: Likewise.
+	* config/i386/avx_resms64f.S: Likewise.
+	* config/i386/avx_resms64fx.S: Likewise.
+	* config/i386/avx_resms64x.S: Likewise.
+	* config/i386/avx_savms64.S: Likewise.
+	* config/i386/avx_savms64f.S: Likewise.
+	* config/i386/sse_resms64.S: Likewise.
+	* config/i386/sse_resms64f.S: Likewise.
+	* config/i386/sse_resms64fx.S: Likewise.
+	* config/i386/sse_resms64x.S: Likewise.
+	* config/i386/sse_savms64.S: Likewise.
+	* config/i386/sse_savms64f.S: Likewise.
+
+2026-12-05  Zhongteng Gui  <dragon-archer@outlook.com>
+
+	PR target/127135
+	* config/i386/gthr-win32.h (MINGW32_SUPPORTS_MT_EH): Remove
+	declaration of _CRT_MT.
+	(__gthread_active_p): Always return 1.
+
+2026-12-05  Zhongteng Gui  <dragon-archer@outlook.com>
+
+	PR target/127135
+	* config/i386/t-mingw32: Remove -lmingwthrd.
+
+2026-12-03  Torbjörn SVENSSON  <torbjorn.svensson@foss.st.com>
+
+	PR target/124053
+	* config/arm/t-softfp: Add $(softfp_cflags) to INTERNAL_CFLAGS
+	for _mulhc3 and _divhc3.
+
+2026-12-03  Jiahao Xu  <xujiahao@loongson.cn>
+
+	PR libgcc/127556
+	* libgcc2.c (__lshrdi3): Mask shift count with 2 * W_TYPE_SIZE - 1.
+	(__ashldi3): Likewise.
+	(__ashrdi3): Likewise.
+
+2026-12-01  Stefan Schulze Frielinghaus  <stefansf@gcc.gnu.org>
+
+	* config/s390/_dpd_dd_to_hf.c (force_convert): Replace type
+	_Decimal32 by _Decimal64.  Use TFtype instead of DFtype as
+	return type.
+	(__dpd_truncddhf): Likewise for the intermediate variable.
+	* config/s390/_dpd_sd_to_hf.c (force_convert): Use DFtype
+	instead of SFtype as return type.
+	(__dpd_truncsdhf): Likewise for the intermediate variable.
+
+2026-11-25  Evgeny Karpov  <evgeny.karpov@arm.com>
+
+	* config.host: Update.
+	* config/i386/cygming-crtbegin.c: Move to...
+	* config/mingw/cygming-crtbegin.c: ...here.
+	* config/i386/cygming-crtend.c: Move to...
+	* config/mingw/cygming-crtend.c: ...here.
+	* config/i386/t-cygming: Move to...
+	* config/mingw/t-cygming: ...here.
+	* config/i386/t-slibgcc-cygming: Move to...
+	* config/mingw/t-slibgcc-cygming: ...here.
+	* config/i386/t-slibgcc-mingw: Move to...
+	* config/mingw/t-slibgcc-mingw: ...here.
+
+2026-11-24  Michael Meissner  <meissner@linux.ibm.com>
+
+	* config.host (powerpc*-*-linux*): Add HF/BF emulation functions to
+	PowerPC libgcc.
+	* config/rs6000/float16-eqbf2.c: New file.
+	* config/rs6000/float16-extendbfdf2.c: Likewise.
+	* config/rs6000/float16-fixbfdi.c: Likewise.
+	* config/rs6000/float16-fixbfsi.c: Likewise.
+	* config/rs6000/float16-fixbfti.c: Likewise.
+	* config/rs6000/float16-fixhfti.c: Likewise.
+	* config/rs6000/float16-fixunsbfdi.c: Likewise.
+	* config/rs6000/float16-fixunsbfsi.c: Likewise.
+	* config/rs6000/float16-fixunsbfti.c: Likewise.
+	* config/rs6000/float16-fixunshfti.c: Likewise.
+	* config/rs6000/float16-floattibf.c: Likewise.
+	* config/rs6000/float16-floattihf.c: Likewise.
+	* config/rs6000/float16-floatuntibf.c: Likewise.
+	* config/rs6000/float16-floatuntihf.c: Likewise.
+	* config/rs6000/sfp-machine.h (_FP_NANFRAC_H): New macro.
+	(_FP_NANFRAC_B): Likewise.
+	(_FP_NANSIGN_H): Likewise.
+	(_FP_NANSIGN_B): Likewise.
+	(DFtype2): Add HF/BF emulation function declarations.
+	(SFtype2): Likewise.
+	(DItype2): Likewise.
+	(UDItype2): Likewise.
+	(SItype2): Likewise.
+	(USItype2): Likewise.
+	(TItype2): Likewise.
+	(UTItype2): Likewise.
+	(HFtype2): Likewise.
+	(__eqhf2): Likewise.
+	(__extendhfdf2): Likewise.
+	(__extendhfsf2): Likewise.
+	(__fixhfdi): Likewise.
+	(__fixhfsi): Likewise.
+	(__fixunshfdi): Likewise.
+	(__fixunshfsi): Likewise.
+	(__floatdihf): Likewise.
+	(__floatsihf): Likewise.
+	(__floatundihf): Likewise.
+	(__floatunsihf): Likewise.
+	(__truncdfhf2): Likewise.
+	(__truncsfhf2): Likewise.
+	(__fixhfti): Likewise.
+	(__fixunshfti): Likewise.
+	(__floattihf): Likewise.
+	(__floatuntihf): Likewise.
+	(BFtype2): Likewise.
+	(__eqbf2): Likewise.
+	(__extendbfsf2): Likewise.
+	(__extendbfdf2): Likewise.
+	(__fixbfdi): Likewise.
+	(__fixbfsi): Likewise.
+	(__fixunsbfdi): Likewise.
+	(__fixunsbfsi): Likewise.
+	(__floatdibf): Likewise.
+	(__floatsibf): Likewise.
+	(__floatundibf): Likewise.
+	(__floatunsibf): Likewise.
+	(__truncdfbf2): Likewise.
+	(__truncsfbf2): Likewise.
+	(__fixbfti): Likewise.
+	(__fixunsbfti): Likewise.
+	(__floattibf): Likewise.
+	(__floatuntibf): Likewise.
+	(__truncbfhf2): Likewise.
+	(__trunchfbf2): Likewise.
+	* config/rs6000/t-float16: New file.
+	* configure.ac (powerpc*-*-linux*): Check if the PowerPC compiler
+	supports _Float16 and __bf16 types.
+	* configure: Regenerate.
+
+2026-11-21  Olivier Hainque  <hainque@adacore.com>
+
+	* config/i386/cygwin.S (__alloca, __x86_64__): Remove cfi_ macro
+	calls, add .seh start/endproc/endprologue directives and amend
+	comments at spots where stack state alterations are not reflected.
+	(___chkstk_ms): Likewise. Also rework the code to match the
+	expected patterns for prologue/epilogue sequences and mark the
+	stack space allocation.
+
+2026-11-13  LIU Hao  <lh_mouse@126.com>
+
+	* config/i386/cygwin.S: Fix a typo in `___chkstk`.
+
+2026-11-10  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	* configure: Regenerate.
+	* configure.ac: Set libgcc_topdir to "${srcdir}/.." and remove AC_CONFIG_AUX_DIR.
+
+2026-11-09  Florian Fuchs  <fuchsfl@gmail.com>
+
+	PR target/128472
+	* config/s390/t-float16 (LIB2ADD): Only add the _dpd_ files when
+	decimal_float is set.
+
+2026-11-08  Alexandre Oliva  <oliva@adacore.com>
+
+	* config/gthr-vxworks-thread.c (ENTRYPTR): Rename to...
+	(__gthread_entry_point_t): ... this.  Use gthread
+	conventions.  Drop indirection.
+	(__task_wrapper): Use VxWorks conventions for its formals,
+	and convert to the gthread types.  Drop extraneous and risky
+	double-underscore prefixes.  Add indirection to entry point
+	pointer.
+	(__gthread_create): Use __gthread_entry_point_t.
+
+2026-11-08  Douglas Rupp  <rupp@adacore.com>
+
+	* config/rs6000/vxworks-unwind.h: New file.
+	* config.host (powerpc*-wrs-vxworks7*): Set md_unwind_header
+	to use it.
+
 2026-11-04  Sam Price  <thesamprice@gmail.com>
 
 	* config/microblaze/moddi3.S: Name the register-pair halves by

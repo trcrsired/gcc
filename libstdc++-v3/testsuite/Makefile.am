@@ -97,6 +97,11 @@ new-abi-baseline:
 	@test ! -f $*/site.exp || mv $*/site.exp $*/site.bak
 	@mv $*/site.exp.tmp $*/site.exp
 
+libgomp_dir=${glibcxx_builddir}/../libgomp
+libgomp_flags=-B${glibcxx_builddir}/../libgomp \
+	      -I${glibcxx_builddir}/../libgomp \
+	      -L${glibcxx_builddir}/../libgomp/.libs -lgomp
+
 check_p_numbers0:=1 2 3 4 5 6 7 8 9
 check_p_numbers1:=0 $(check_p_numbers0)
 check_p_numbers2:=$(foreach i,$(check_p_numbers0),$(addprefix $(i),$(check_p_numbers1)))
@@ -131,6 +136,7 @@ check-DEJAGNU $(check_DEJAGNU_normal_targets): check-DEJAGNU%: site.exp
 	  exit 0; \
 	fi; \
 	srcdir=`$(am__cd) $(srcdir) && pwd`; export srcdir; \
+	libgomp_flags="$(libgomp_flags)"; export libgomp_flags; \
 	EXPECT=$(EXPECT); export EXPECT; \
 	runtest=$(RUNTEST); \
 	if [ -z "$$runtest" ]; then runtest=runtest; fi; \
@@ -157,7 +163,7 @@ check-am:
 
 # Use 'new-abi-baseline' to create an initial symbol file.  Then run
 # 'check-abi' to test for changes against that file.
-check-abi: site.exp baseline_symbols 
+check-abi: site.exp baseline_symbols
 	-@runtest $(AM_RUNTESTFLAGS) --tool libstdc++ $(RUNTESTFLAGS) abi.exp
 
 # Runs the testsuite, but in compile only mode.
@@ -200,13 +206,8 @@ check-simd: $(srcdir)/experimental/simd/generate_makefile.sh \
 debug_flags = "unix/-D_GLIBCXX_DEBUG"
 
 # Runs the testsuite in parallel mode.
-libgomp_dir=${glibcxx_builddir}/../libgomp
-libgomp_flags=-B${glibcxx_builddir}/../libgomp \
-              -I${glibcxx_builddir}/../libgomp \
-	      -L${glibcxx_builddir}/../libgomp/.libs -lgomp
-
 atomic_flags=$(ATOMIC_FLAGS)
-parallel_flags="unix/-D_GLIBCXX_PARALLEL/-fopenmp"
+parallel_flags="unix/-D_GLIBCXX_PARALLEL/-fopenmp/-D_GLIBCXX_PARALLEL_NO_DEPRECATION_WARNING"
 
 check-debug: site.exp
 	outputdir=debug; export outputdir; \

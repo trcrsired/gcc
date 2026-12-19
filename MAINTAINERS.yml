@@ -373,13 +373,13 @@ users:
 - sn: Beulich
   cn: Jan Beulich
   email:
-  - jbeulich@suse.com
   - jbeulich@gcc.gnu.org
   roles:
   - WriteAfter
   account: jbeulich
   inactive_email:
   - jbeulich@novell.com
+  - jbeulich@suse.com
 - sn: Bhagat
   cn: Indu Bhagat
   email:
@@ -860,6 +860,14 @@ users:
   - WriteAfter
   account: dehao
   inactive: true
+- sn: Chen
+  cn: Jiawei
+  email:
+  - jiawei@iscas.ac.cn
+  - jiawei@gcc.gnu.org
+  roles:
+  - WriteAfter
+  account: jiawei
 - sn: Chen
   cn: Zhongyao Chen
   email:
@@ -2068,6 +2076,14 @@ users:
   account: guihaoc
   inactive: true
 - sn: Guo
+  cn: Jie Guo
+  email:
+  - guojie@loongson.cn
+  - guojie@gcc.gnu.org
+  roles:
+  - WriteAfter
+  account: guojie
+- sn: Guo
   cn: Jiufu Guo
   email:
   - guojiufu@linux.ibm.com
@@ -2826,10 +2842,13 @@ users:
   cn: Tomasz Kamiński
   email:
   - tkaminsk@redhat.com
+  - tomaszkam@gmail.com
   - tkaminsk@gcc.gnu.org
   roles:
+  - Reviewer: c++ runtime libs
   - WriteAfter
   account: tkaminsk
+  forgeid: tkaminsk
 - sn: Kapelli
   cn: Rohith Kapelli
   email:
@@ -3668,16 +3687,19 @@ users:
   DCO:
   - luolongjuna@gmail.com
 - sn: Luo
-  cn: Xiong Hu Luo
+  cn: Xionghu Luo
   email:
   - luoxhu@gcc.gnu.org
+  - yinyuefengyi@gmail.com
   roles:
   - WriteAfter
   account: luoxhu
-  inactive: true
   inactive_email:
   - luoxhu@linux.ibm.com
   - luoxhu@linux.vnet.ibm.com
+  DCO:
+  - luoxhu@gcc.gnu.org
+  - yinyuefengyi@gmail.com
 - sn: Lv
   cn: Bin Bin Lv
   email:
@@ -5195,15 +5217,16 @@ users:
 - sn: Rozenfeld
   cn: Eugene Rozenfeld
   email:
-  - erozenfeld.pro@gmail.com
+  - erozen@amazon.com
   - erozen@gcc.gnu.org
-  - erozen@microsoft.com
   roles:
   - Maintainer: AutoFDO
   - WriteAfter
   account: erozen
   inactive_email:
   - eugene.rozenfeld@microsoft.com
+  - erozen@microsoft.com
+  - erozenfeld.pro@gmail.com
 - sn: Rozycki
   cn: Maciej W. Rozycki
   email:
@@ -5622,16 +5645,17 @@ users:
   email:
   - igor.shevlyakov@gmail.com
   - ishevlyakov@gcc.gnu.org
-  - igor@tachyum.com
   roles:
   - WriteAfter
   account: ishevlyakov
   inactive_email:
   - igor@microunity.com
   - igor@windriver.com
-  DCO:
   - igor@tachyum.com
+  DCO:
   - igor.shevlyakov@gmail.com
+  inactive_DCO:
+  - igor@tachyum.com
 - sn: Sidwell
   cn: Nathan Sidwell
   email:
@@ -5677,6 +5701,15 @@ users:
   roles:
   - WriteAfter
   account: sirl
+- sn: Sitorus
+  cn: Ezra Sitorus
+  email:
+  - ezra.sitorus@arm.com
+  - ezrasitorus@gcc.gnu.org
+  roles:
+  - WriteAfter
+  account: ezrasitorus
+  forgeid: ezrasitorus
 - sn: Sjodin
   cn: Jan Sjodin
   email:
@@ -5860,6 +5893,14 @@ users:
   inactive_email:
   - robert.suchanek@imgtec.com
   - robert.suchanek@mips.com
+- sn: Sun
+  cn: Qin Sun
+  email:
+  - qin.sun@intel.com
+  - qsun@gcc.gnu.org
+  roles:
+  - WriteAfter
+  account: qsun
 - sn: Supers1ngular
   cn: Supers1ngular
   email:
@@ -6210,6 +6251,14 @@ users:
   - WriteAfter
   account: itsimbal
   inactive: true
+- sn: Turner
+  cn: Matt Turner
+  email:
+  - mattst88@gmail.com
+  - mattst88@gcc.gnu.org
+  roles:
+  - WriteAfter
+  account: mattst88
 - sn: Uecker
   cn: Martin Uecker
   email:
@@ -6459,6 +6508,14 @@ users:
   - WriteAfter
   account: jiwang
   inactive: true
+- sn: Wang
+  cn: Jue Wang
+  email:
+  - juewang@linux.alibaba.com
+  - wangjue@gcc.gnu.org
+  roles:
+  - WriteAfter
+  account: wangjue
 - sn: Waterman
   cn: Andrew Waterman
   email:
@@ -6699,6 +6756,18 @@ users:
   - Xi Ruoyao
   inactive_email:
   - xry111@mengyan1223.wang
+- sn: Xie
+  cn: Zhiheng Xie
+  email:
+  - xiezhiheng@huawei.com
+  - xiezhiheng@gcc.gnu.org
+  roles:
+  - WriteAfter
+  account: xiezhiheng
+  aliases:
+  - xiezhiheng
+  DCO:
+  - xiezhiheng@huawei.com
 - sn: Xing
   cn: Mingjie Xing
   email:
@@ -6719,6 +6788,14 @@ users:
   - WriteAfter: paul.hua.gm@gmail.com
   account: paulhua
 - sn: Xu
+  cn: Jiahao Xu
+  email:
+  - xujiahao@loongson.cn
+  - xujiahao@gcc.gnu.org
+  roles:
+  - WriteAfter
+  account: xujiahao
+- sn: Xu
   cn: Li Xu
   email:
   - xuli1@eswincomputing.com
@@ -6736,6 +6813,16 @@ users:
   roles:
   - WriteAfter
   account: fxue
+- sn: Yan
+  cn: Sendao Yan
+  email:
+  - yansendao@126.com
+  - yansendao@gcc.gnu.org
+  roles:
+  - WriteAfter
+  account: yansendao
+  DCO:
+  - yansendao@126.com
 - sn: Yang
   cn: Canqun Yang
   email:
@@ -6932,6 +7019,15 @@ users:
   - Reviewer: riscv port
   - WriteAfter
   account: juzhe
+- sn: Zhuang
+  cn: Luke Zhuang
+  email:
+  - luke.zhuang@linux.alibaba.com
+  - lukezhuang@gcc.gnu.org
+  - lukezhuang498@gmail.com
+  roles:
+  - WriteAfter
+  account: lukezhuang
 - sn: Zhuykov
   cn: Roman Zhuykov
   email:

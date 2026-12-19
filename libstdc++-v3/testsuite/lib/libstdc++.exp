@@ -257,6 +257,8 @@ proc libstdc++_init { testfile } {
     # Default settings.
     set cxx [transform "g++"]
     set cxxflags "-fmessage-length=0 -fno-show-column"
+    # Keep in sync with testsuite_flags.in.
+    append cxxflags " -D_GLIBCXX_PBDS_NO_DEPRECATION_WARNING"
     set cxxpchflags ""
     set cxxvtvflags ""
     set cxxldflags ""
@@ -574,6 +576,9 @@ set v3-threads 0
 # True if the library supports symbol versioning.
 set v3-symver 0
 
+# True if the library includes pb_ds headers.
+set v3-pbds 0
+
 # Called from libstdc++-dg-test above.  Calls back into system's
 # target_compile to actually do the work.
 proc v3_target_compile { source dest type options } {
@@ -742,6 +747,7 @@ proc v3-build_support { } {
     global v3-threads
     global v3-symver
     global v3-sharedlib
+    global v3-pbds
 
     # Figure out whether or not the library supports certain features.
     set v3-wchar_t 0
@@ -755,6 +761,9 @@ proc v3-build_support { } {
     set f [open $config_src "w"]
     puts $f "#include <bits/c++config.h>"
     puts $f "#include <bits/gthr.h>"
+    puts $f "#if __has_include(<ext/pb_ds/assoc_container.hpp>)"
+    puts $f "# define HAVE_PBDS 1"
+    puts $f "#endif"
     close $f
     v3_target_compile $config_src $config_out preprocess "additional_flags=-dN"
     set file [open $config_out r]
@@ -771,6 +780,10 @@ proc v3-build_support { } {
     if { [string first "__GTHREADS" $preprocessed] != -1 } {
 	verbose -log "thread support detected"
 	set v3-threads 1
+    }
+    if { [string first "HAVE_PBDS" $preprocessed] != -1 } {
+	verbose -log "pbds headers detected"
+	set v3-pbds 1
     }
 
     # Try to build the MO files that are used by some of the locale
@@ -967,6 +980,62 @@ proc check_v3_target_fileio { } {
 	    }
 	} else {
 	    verbose "check_v3_target_fileio: compilation failed" 2
+	}
+	return 0
+    }]
+}
+
+# Return 1 if std::stacktrace can resolve symbol names and source locations.
+# This is not the case on e.g. bare-metal targets without access to debug info.
+proc check_effective_target_stacktrace_has_syms { } {
+    if {![check_v3_target_cpp_feature_test "__cpp_lib_stacktrace"]} {
+	return 0
+    }
+    return [check_v3_target_prop_cached et_stacktrace_has_syms {
+	global tool
+
+	# Set up, compile, and execute a C++ test program that tries to
+	# resolve the symbol name and source location of its own frame
+	set src stacktrace_has_syms[pid].cc
+	set exe stacktrace_has_syms[pid].x
+
+	set f [open $src "w"]
+	puts $f "#include <stacktrace>"
+	puts $f "int main ()"
+	puts $f "{"
+	puts $f "  const auto line = __LINE__; auto t = std::stacktrace::current(0, 1);"
+	puts $f "  if (t.empty ())"
+	puts $f "    return 1;"
+	puts $f "  const std::stacktrace_entry& e = t\[0\];"
+	puts $f "  if (e.source_line () != line)"
+	puts $f "    return 2;"
+	puts $f "  if (e.source_file ().find (\"$src\") == std::string::npos)"
+	puts $f "    return 3;"
+	puts $f "  if (e.description ().find (\"main\") == std::string::npos)"
+	puts $f "    return 4;"
+	puts $f "  return 0;"
+	puts $f "}"
+	close $f
+
+	set lines [v3_target_compile $src $exe executable \
+		       [list "additional_flags=-std=gnu++23" \
+			    "additional_flags=-funwind-tables" \
+			    "additional_flags=-lstdc++exp"]]
+	file delete $src
+
+	if [string match "" $lines] {
+	    # No error message, compilation succeeded.
+	    set result [${tool}_load "./$exe" "" ""]
+	    set status [lindex $result 0]
+	    remote_file build delete $exe
+
+	    verbose "check_effective_target_stacktrace_has_syms: status is <$status>" 2
+
+	    if { $status == "pass" } {
+		return 1
+	    }
+	} else {
+	    verbose "check_effective_target_stacktrace_has_syms: compilation failed" 2
 	}
 	return 0
     }]
@@ -1556,6 +1625,12 @@ proc check_effective_target_tbb_backend { } {
 
         set f [open $src "w"]
         puts $f "#include <tbb/tbb.h>"
+        puts $f "#if _GLIBCXX_USE_OPENMP_PAR_BACKEND"
+        puts $f "#  error OpenMP backend explicitly requested"
+        puts $f "#endif"
+        puts $f "#if defined _GLIBCXX_USE_TBB_PAR_BACKEND && !_GLIBCXX_USE_TBB_PAR_BACKEND"
+        puts $f "#  error TBB backend explicitly disabled"
+        puts $f "#endif"
         puts $f "#if TBB_INTERFACE_VERSION < 10000"
         puts $f "#  error Intel(R) Threading Building Blocks 2018 is required; older versions are not supported."
         puts $f "#endif"
@@ -1575,6 +1650,48 @@ proc check_effective_target_tbb_backend { } {
             return 1
         }
         verbose "check_et_tbb_backend: `0'" 2
+        return 0
+    }]
+}
+
+# Return 1 if openmp parallel backend is available, 0 otherwise.
+proc check_effective_target_openmp_backend { } {
+    return [check_v3_target_prop_cached et_openmp {
+        global env
+        if {![info exists env(libgomp_flags)]} { return 0 }
+
+        # Set up and compile a C++ test program that depends on OpenMP
+        set src openmp_backend[pid].cc
+        set exe openmp_backend[pid].x
+
+        set f [open $src "w"]
+        puts $f "#if _GLIBCXX_USE_TBB_PAR_BACKEND"
+        puts $f "#  error TBB backend explicitly requested"
+        puts $f "#endif"
+        puts $f "#if defined _GLIBCXX_USE_OPENMP_PAR_BACKEND && !_GLIBCXX_USE_OPENMP_PAR_BACKEND"
+        puts $f "#  error OpenMP backend explicitly disabled"
+        puts $f "#endif"
+        puts $f "#include <omp.h>"
+        puts $f "int main ()"
+        puts $f "{"
+        puts $f "  return 0;"
+        puts $f "}"
+        close $f
+
+        set libgomp_flags ""
+        foreach flag $env(libgomp_flags) {
+            append libgomp_flags "additional_flags=$flag "
+        }
+
+        set lines [v3_target_compile $src $exe executable "additional_flags=-std=c++17 additional_flags=-fopenmp $libgomp_flags"]
+        file delete $src
+
+        if [string match "" $lines] {
+            # No error message, compilation succeeded.
+            verbose "check_et_openmp_backend: `1'" 2
+            return 1
+        }
+        verbose "check_et_openmp_backend: `0'" 2
         return 0
     }]
 }

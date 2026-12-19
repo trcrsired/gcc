@@ -809,6 +809,56 @@ symbol_exists( const char name[] ) {
   return e;
 }
 
+/*
+ * 8.3.3.3.3 Floating-point numeric literals 2) The literal to the left of the
+ * 'E' represents the significand. It may be signed and shall include a decimal
+ * point.
+ */
+static bool
+is_numeric_literal( size_t len, const char input[] ) {
+  const char * enput = input + len;
+
+  if( *input == '+' || *input == '-' ) ++input;
+  gcc_assert(input < enput);
+  // lexer dfc pattern admits trailing dot/comma.
+  if( enput[-1] == '.' || enput[-1] == ',' ) enput--;
+
+  auto p = std::find(input, enput, symbol_decimal_point());
+
+  bool digits_only = std::all_of( input, p,
+                                  [](char ch) {
+                                    return ISDIGIT(ch);
+                                  } );
+  if( digits_only ) {
+    if( p == enput ) return true; // integer, no decimal point
+
+    ++p;
+    // fixed or floating point
+    auto pE = std::find_if(p, enput,
+                           [](char ch) {
+                             return 'E' == TOUPPER(ch);
+                           } );
+    if( pE < enput ) { // floating point
+      digits_only = std::all_of(p, pE,
+                                [](char ch) {
+                                  return ISDIGIT(ch);
+                                } );
+      if( ! digits_only ) {
+        return false; // non-numeric "fraction" between . and E
+      }
+      p = ++pE;
+      if( *p == '+' || *p == '-' ) ++p;
+      if( p == enput ) return false;    // no digits after E
+      if( p + 5 < enput ) return false; // up to 4 digits
+    }
+    return std::all_of(p, enput,
+                       [](char ch) {
+                         return ISDIGIT(ch);
+                           } ); // all digits after decimal point or E
+  }
+  return false;
+}
+
 static int
 typed_name( const char name[] ) {
   if( 0 == PROGRAM ) return NAME;
@@ -980,11 +1030,11 @@ skip_string(char delimiter) {
   int ch;
   std::string found;
 
-  while ((ch = yyinput()) != EOF ) {
+  while ((ch = yyinput()) != 0 && ch != EOF ) {
     dbgmsg("%s:%d: input '%c'", __func__, __LINE__, ch);
     found += ch;
     if (ch == delimiter) {
-      if( (ch = yyinput()) == EOF ) break;
+      if( (ch = yyinput()) == 0 || ch == EOF ) break;
       dbgmsg("%s:%d: input '%c'", __func__, __LINE__, ch);
       if (ch == delimiter) {
         found += ch;
@@ -1025,6 +1075,8 @@ is_refmod() {
     int input() {
       int ch = yyinput();
       dbgmsg("%s:%d: input '%c'", __func__, __LINE__, ch);
+      // Flex returns zero at end of input, rather than stdio's EOF.
+      if( ch == 0 ) return EOF;
       if( ch != EOF) text += ch;
       return ch;
     }

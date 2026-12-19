@@ -1,3 +1,172 @@
+2026-12-18  Suvarchal Kumar Cheedela  <suvarchal.cheedela@awi.de>
+
+	PR libfortran/128721
+	* io/async.c (async_io): For skipped AIO_DATA_TRANSFER_INIT items
+	lock io_lock and free the parameter block, for skipped
+	AIO_TRANSFER_ARRAY items free the descriptor.
+
+2026-12-17  John David Anglin  <danglin@gcc.gnu.org>
+
+	* configure.ac (gfortran_use_symver): Default to no on hpux*.
+	* configure: Regenerate.
+	* gfortran.map (GFORTRAN_17): Export strnlen.
+
+2026-12-17  Suvarchal Kumar Cheedela  <suvarchal.cheedela@awi.de>
+
+	PR libfortran/128719
+	* io/async.c (async_wait_id): Wait until id.low exceeds the
+	requested ID.  Clear a stale id.done signal before waiting.
+	Reject IDs that have not been assigned.
+
+2026-12-16  Federico Perini  <federico.perini@gmail.com>
+
+	PR libfortran/128875
+	* io/file_pos.c (st_rewind): Initialize needs_unlock to false.
+	Unlock the unit and the asynchronous I/O lock when the seek
+	fails.
+
+2026-12-16  Federico Perini  <federico.perini@gmail.com>
+
+	PR libfortran/128486
+	* io/unix.c (id_from_fd): Return 0 for a negative file descriptor.
+	(raw_read, raw_write, raw_seek, raw_tell, raw_size): Fail with
+	EBADF for a negative file descriptor.
+	(raw_truncate) [__MINGW32__]: Likewise.
+	(stream_isatty): Likewise, returning 0.
+
+2026-12-15  Suvarchal Kumar Cheedela  <suvarchal.cheedela@awi.de>
+
+	PR libfortran/128720
+	* io/async.c (async_complete_id): New function.
+	* io/async.h (async_complete_id): Declare.
+	* io/transfer.c (transfer_derived): Report an error for DTIO
+	items in asynchronous statements.
+	(data_transfer_init): Perform statements with DTIO items
+	synchronously.
+	(st_read_done): Run st_read_done_worker for synchronous
+	statements on asynchronous units.  Assign an ID to statements
+	completed synchronously.
+	(st_write_done): Assign an ID to statements completed
+	synchronously.
+
+2026-12-09  Igor Shevlyakov  <igor.shevlyakov@gmail.com>
+
+	PR fortran/82968
+	* libgfortran.h (get_fpu_state, set_fpu_state): Document that the
+	buffer has no particular alignment.
+	* config/fpu-387.h (get_fpu_state, set_fpu_state): Go through an
+	aligned local struct fenv.
+	* config/fpu-aarch64.h (get_fpu_state, set_fpu_state): Likewise.
+	* config/fpu-aix.h (get_fpu_state, set_fpu_state): Go through an
+	aligned local fenv_t.
+	* config/fpu-glibc.h (get_fpu_state, set_fpu_state): Likewise.
+	* config/fpu-macppc.h (get_fpu_state, set_fpu_state): Likewise.
+	* config/fpu-sysv.h (get_fpu_state, set_fpu_state): Go through an
+	aligned local fpu_state_t.
+
+2026-12-05  Zhongteng Gui  <dragon-archer@outlook.com>
+
+	PR target/127135
+	* configure: Regenerate.
+
+2026-12-03  John David Anglin  <danglin@gcc.gnu.org>
+
+	PR libfortran/126407
+	* io/read.c (GFC_STRTOD_NEEDS_HEX_FALLBACK): Define on __hpux__.
+	(is_hex_float, hex_strtold, hex_convert_real): New functions.
+	(convert_real): Use hex_convert_real for hexadecimal floating-point
+	strings when GFC_STRTOD_NEEDS_HEX_FALLBACK is defined.
+
+2026-11-29  Jerry DeLisle  <jvdelisle@gcc.gnu.org>
+
+	* io/transfer.c (record_bytes_used): New function.
+	(read_tab): New function.
+	(formatted_transfer_scalar_read): Use them for X, TR, T and TL
+	editing.
+	(data_transfer_init_worker): Flush the format buffer at the start
+	of a formatted STREAM read.
+	(next_record): Forget positions past the end of the record.
+
+2026-11-27  John David Anglin  <danglin@gcc.gnu.org>
+
+	* caf/shmem/shared_memory.c (shared_memory_get_master): Store
+	the aligned offset p.offset in mem->glbl.meta->master.
+
+2026-11-26  Jerry DeLisle  <jvdelisle@gcc.gnu.org>
+
+	PR libfortran/128107
+	* io/read.c (read_x): Count the record terminator in the stream
+	position when it is consumed.
+	* io/transfer.c (read_block_form): Count the record terminator in
+	the stream position only on the read that consumes it.
+
+2026-11-23  Jerry DeLisle  <jvdelisle@gcc.gnu.org>
+
+	PR libfortran/128618
+	* acinclude.m4 (LIBGFOR_CHECK_ATOMIC_FETCH_ADD): Revert
+	r17-6152; test int again.  Note that 64-bit atomics are not
+	covered.
+	* configure: Regenerate.
+	* io/io.h (GFC_ATOMIC_FILE_ID): Define if 64-bit atomics are
+	lock-free.
+	(set_unit_file_id, unit_file_id_matches): Use it instead of
+	HAVE_ATOMIC_FETCH_ADD.
+
+2026-11-21  Jonathan Yong  <10walls@gmail.com>
+
+	Revert:
+	2026-11-21  Julien Marrec  <julien.marrec@gmail.com>
+
+	PR libfortran/128183
+	* io/transfer.c (data_transfer_init_worker): Save a copy of the
+	LC_NUMERIC name, and only switch to "C" if it is not already "C".
+	(finalize_transfer): Only restore if a name was saved, and free it.
+	* io/unit.c (old_locale): Update comment.
+
+2026-11-21  Julien Marrec  <julien.marrec@gmail.com>
+
+	PR libfortran/128183
+	* io/transfer.c (data_transfer_init_worker): Save a copy of the
+	LC_NUMERIC name, and only switch to "C" if it is not already "C".
+	(finalize_transfer): Only restore if a name was saved, and free it.
+	* io/unit.c (old_locale): Update comment.
+
+2026-11-20  Jerry DeLisle  <jvdelisle@gcc.gnu.org>
+
+	* caf/shmem/shared_memory.c (shared_memory_init): Check the result
+	of mmap against MAP_FAILED before comparing it with the requested
+	address.
+
+2026-11-12  Hans-Peter Nilsson  <hp@axis.com>
+
+	PR libfortran/128618
+	* acinclude.m4 (LIBGFOR_CHECK_ATOMIC_FETCH_ADD): Check that
+	__atomic_fetch_add works on a 64-bit type, not just int.
+	* configure: Regenerate.
+
+2026-11-10  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	PR bootstrap/103459
+	* configure: Regenerate.
+	* configure.ac: Use AC_CANONICAL_TARGET instead of
+	AC_CANONICAL_SYSTEM.  Remove unneeded AC_SUBST(target_alias).
+
+2026-11-08  Jerry DeLisle  <jvdelisle@gcc.gnu.org>
+
+	PR libfortran/118935
+	* io/io.h (gfc_unit): Add file_dev and file_ino.
+	(set_unit_stream, get_unit_stream, set_unit_file_id)
+	(unit_file_id_matches): New functions.
+	* io/open.c (new_unit): Use connect_unit_stream.
+	(already_open): Use set_unit_stream.
+	* io/transfer.c (finalize_transfer): Likewise.
+	* io/unit.c (set_internal_unit): Use connect_unit_stream.
+	(init_units): Likewise.
+	* io/unix.c (connect_unit_stream): New function.
+	(find_file0): Use get_unit_stream and unit_file_id_matches
+	instead of dereferencing the stream.
+	* io/unix.h (connect_unit_stream): Declare.
+
 2026-11-04  Richard Biener  <rguenther@suse.de>
 
 	PR libfortran/103886

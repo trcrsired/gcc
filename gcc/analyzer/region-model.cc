@@ -27,7 +27,6 @@ along with GCC; see the file COPYING3.  If not see
 #include "cfg.h"
 #include "sbitmap.h"
 #include "diagnostics/event-id.h"
-#include "stor-layout.h"
 #include "stringpool.h"
 #include "attribs.h"
 #include "tree-object-size.h"
@@ -51,7 +50,9 @@ along with GCC; see the file COPYING3.  If not see
 #include "ipa-utils.h"
 #include "gimple-iterator.h"
 #include "gimple-fold.h"
+#include "attr-fnspec.h"
 
+#include "diagnostics/markup.h"
 #include "text-art/tree-widget.h"
 
 #include "analyzer/analyzer-logging.h"
@@ -77,6 +78,9 @@ along with GCC; see the file COPYING3.  If not see
 #if ENABLE_ANALYZER
 
 namespace ana {
+
+static bool
+unusable_in_infinite_loop_constraint_p (const svalue *sval);
 
 /* Dump T to PP in language-independent form, for debugging/logging/dumping
    purposes.  */
@@ -174,49 +178,6 @@ region_to_value_map::operator== (const region_to_value_map &other) const
   return true;
 }
 
-/* Dump this object to PP.  */
-
-void
-region_to_value_map::dump_to_pp (pretty_printer *pp, bool simple,
-				 bool multiline) const
-{
-  auto_vec<const region *> regs;
-  for (iterator iter = begin (); iter != end (); ++iter)
-    regs.safe_push ((*iter).first);
-  regs.qsort (region::cmp_ptr_ptr);
-  if (multiline)
-    pp_newline (pp);
-  else
-    pp_string (pp, " {");
-  unsigned i;
-  const region *reg;
-  FOR_EACH_VEC_ELT (regs, i, reg)
-    {
-      if (multiline)
-	pp_string (pp, "  ");
-      else if (i > 0)
-	pp_string (pp, ", ");
-      reg->dump_to_pp (pp, simple);
-      pp_string (pp, ": ");
-      const svalue *sval = *get (reg);
-      sval->dump_to_pp (pp, true);
-      if (multiline)
-	pp_newline (pp);
-    }
-  if (!multiline)
-    pp_string (pp, "}");
-}
-
-/* Dump this object to stderr.  */
-
-DEBUG_FUNCTION void
-region_to_value_map::dump (bool simple) const
-{
-  tree_dump_pretty_printer pp (stderr);
-  dump_to_pp (&pp, simple, true);
-  pp_newline (&pp);
-}
-
 /* Generate a JSON value for this region_to_value_map.
    This is intended for debugging the analyzer rather than
    serialization.  */
@@ -245,13 +206,13 @@ region_to_value_map::to_json () const
 
 std::unique_ptr<text_art::tree_widget>
 region_to_value_map::
-make_dump_widget (const text_art::dump_widget_info &dwi) const
+make_dump_widget (symbolic::node_dump_state &nds) const
 {
   if (is_empty ())
     return nullptr;
 
   std::unique_ptr<text_art::tree_widget> w
-    (text_art::tree_widget::make (dwi, "Dynamic Extents"));
+    (text_art::tree_widget::make (nds, "Dynamic Extents"));
 
   auto_vec<const region *> regs;
   for (iterator iter = begin (); iter != end (); ++iter)
@@ -271,7 +232,7 @@ make_dump_widget (const text_art::dump_widget_info &dwi) const
       pp_string (pp, ": ");
       const svalue *sval = *get (reg);
       sval->dump_to_pp (pp, true);
-      w->add_child (text_art::tree_widget::make (dwi, pp));
+      w->add_child (text_art::tree_widget::make (nds, pp));
     }
   return w;
 }
@@ -307,14 +268,14 @@ region_to_value_map::can_merge_with_p (const region_to_value_map &other,
 /* Purge any state involving SVAL.  */
 
 void
-region_to_value_map::purge_state_involving (const svalue *sval)
+region_to_value_map::purge_state_involving (const symbolic::node &node)
 {
   auto_vec<const region *> to_purge;
   for (auto iter : *this)
     {
       const region *iter_reg = iter.first;
       const svalue *iter_sval = iter.second;
-      if (iter_reg->involves_p (sval) || iter_sval->involves_p (sval))
+      if (iter_reg->involves_p (node) || iter_sval->involves_p (node))
 	to_purge.safe_push (iter_reg);
     }
   for (auto iter : to_purge)
@@ -331,39 +292,16 @@ exception_node::operator== (const exception_node &other) const
 	  && m_destructor_sval == other.m_destructor_sval);
 }
 
-void
-exception_node::dump_to_pp (pretty_printer *pp,
-			    bool simple) const
-{
-  pp_printf (pp, "{exception: ");
-  m_exception_sval->dump_to_pp (pp, simple);
-  pp_string (pp, ", typeinfo: ");
-  m_typeinfo_sval->dump_to_pp (pp, simple);
-  pp_string (pp, ", destructor: ");
-  m_destructor_sval->dump_to_pp (pp, simple);
-  pp_string (pp, "}");
-}
-
-void
-exception_node::dump (FILE *fp, bool simple) const
-{
-  tree_dump_pretty_printer pp (fp);
-  dump_to_pp (&pp, simple);
-  pp_newline (&pp);
-}
-
-/* Dump a multiline representation of this model to stderr.  */
-
-DEBUG_FUNCTION void
-exception_node::dump (bool simple) const
-{
-  dump (stderr, simple);
-}
-
 DEBUG_FUNCTION void
 exception_node::dump () const
 {
-  text_art::dump (*this);
+  symbolic::dump_node_tree_to_stderr<exception_node> (*this);
+}
+
+void
+exception_node::dump_to_logger (logger &log) const
+{
+  symbolic::dump_node_tree_to_logger<exception_node> (*this, log);
 }
 
 std::unique_ptr<json::object>
@@ -377,15 +315,15 @@ exception_node::to_json () const
 }
 
 std::unique_ptr<text_art::tree_widget>
-exception_node::make_dump_widget (const text_art::dump_widget_info &dwi) const
+exception_node::make_dump_widget (symbolic::node_dump_state &nds) const
 {
   using text_art::tree_widget;
   std::unique_ptr<tree_widget> w
-    (tree_widget::from_fmt (dwi, nullptr, "Exception Node"));
+    (tree_widget::from_fmt (nds, nullptr, "Exception Node"));
 
-  w->add_child (m_exception_sval->make_dump_widget (dwi, "exception"));
-  w->add_child (m_typeinfo_sval->make_dump_widget (dwi, "typeinfo"));
-  w->add_child (m_destructor_sval->make_dump_widget (dwi, "destructor"));
+  w->add_child (m_exception_sval->make_dump_widget (nds, "exception"));
+  w->add_child (m_typeinfo_sval->make_dump_widget (nds, "typeinfo"));
+  w->add_child (m_destructor_sval->make_dump_widget (nds, "destructor"));
 
   return w;
 }
@@ -399,28 +337,33 @@ exception_node::maybe_get_type () const
 void
 exception_node::add_to_reachable_regions (reachable_regions &regs) const
 {
-  regs.handle_sval (m_exception_sval);
-  regs.handle_sval (m_typeinfo_sval);
-  regs.handle_sval (m_destructor_sval);
+  regs.handle_value (*m_exception_sval);
+  regs.handle_value (*m_typeinfo_sval);
+  regs.handle_value (*m_destructor_sval);
 }
 
 /* class region_model.  */
 
 /* Ctor for region_model: construct an "empty" model.  */
 
-region_model::region_model (region_model_manager *mgr)
-: m_mgr (mgr), m_store (), m_current_frame (nullptr),
+region_model::region_model (symbolic::node_manager &node_mgr)
+: m_node_mgr (node_mgr),
+  m_mgr (&node_mgr.get_region_model_manager ()),
+  m_store (node_mgr),
+  m_current_frame (nullptr),
   m_thrown_exceptions_stack (),
   m_caught_exceptions_stack (),
   m_dynamic_extents ()
 {
-  m_constraints = new constraint_manager (mgr);
+  m_constraints = new constraint_manager (m_mgr);
 }
 
 /* region_model's copy ctor.  */
 
 region_model::region_model (const region_model &other)
-: m_mgr (other.m_mgr), m_store (other.m_store),
+: m_node_mgr (other.m_node_mgr),
+  m_mgr (other.m_mgr),
+  m_store (other.m_store),
   m_constraints (new constraint_manager (*other.m_constraints)),
   m_current_frame (other.m_current_frame),
   m_thrown_exceptions_stack (other.m_thrown_exceptions_stack),
@@ -503,137 +446,29 @@ region_model::hash () const
   return result;
 }
 
-/* Dump a representation of this model to PP, showing the
-   stack, the store, and any constraints.
-   Use SIMPLE to control how svalues and regions are printed.  */
-
-void
-region_model::dump_to_pp (pretty_printer *pp, bool simple,
-			  bool multiline) const
-{
-  /* Dump frame stack.  */
-  pp_printf (pp, "stack depth: %i", get_stack_depth ());
-  if (multiline)
-    pp_newline (pp);
-  else
-    pp_string (pp, " {");
-  for (const frame_region *iter_frame = m_current_frame; iter_frame;
-       iter_frame = iter_frame->get_calling_frame ())
-    {
-      if (multiline)
-	pp_string (pp, "  ");
-      else if (iter_frame != m_current_frame)
-	pp_string (pp, ", ");
-      pp_printf (pp, "frame (index %i): ", iter_frame->get_index ());
-      iter_frame->dump_to_pp (pp, simple);
-      if (multiline)
-	pp_newline (pp);
-    }
-  if (!multiline)
-    pp_string (pp, "}");
-
-  /* Dump exception stacks.  */
-  if (m_thrown_exceptions_stack.size () > 0)
-    {
-      pp_printf (pp, "thrown exceptions: %i", (int)m_thrown_exceptions_stack.size ());
-      if (multiline)
-	pp_newline (pp);
-      else
-	pp_string (pp, " {");
-      for (size_t idx = 0; idx < m_thrown_exceptions_stack.size (); ++idx)
-	{
-	  if (multiline)
-	    pp_string (pp, "  ");
-	  else if (idx > 0)
-	    pp_string (pp, ", ");
-	  pp_printf (pp, "exception (index %i): ", (int)idx);
-	  m_thrown_exceptions_stack[idx].dump_to_pp (pp, simple);
-	  if (multiline)
-	    pp_newline (pp);
-	}
-      if (!multiline)
-	pp_string (pp, "}");
-    }
-  if (m_caught_exceptions_stack.size () > 0)
-    {
-      pp_printf (pp, "caught exceptions: %i", (int)m_caught_exceptions_stack.size ());
-      if (multiline)
-	pp_newline (pp);
-      else
-	pp_string (pp, " {");
-      for (size_t idx = 0; idx < m_caught_exceptions_stack.size (); ++idx)
-	{
-	  if (multiline)
-	    pp_string (pp, "  ");
-	  else if (idx > 0)
-	    pp_string (pp, ", ");
-	  pp_printf (pp, "exception (index %i): ", (int)idx);
-	  m_caught_exceptions_stack[idx].dump_to_pp (pp, simple);
-	  if (multiline)
-	    pp_newline (pp);
-	}
-      if (!multiline)
-	pp_string (pp, "}");
-    }
-
-  /* Dump store.  */
-  if (!multiline)
-    pp_string (pp, ", {");
-  m_store.dump_to_pp (pp, simple, multiline,
-		      m_mgr->get_store_manager ());
-  if (!multiline)
-    pp_string (pp, "}");
-
-  /* Dump constraints.  */
-  pp_string (pp, "constraint_manager:");
-  if (multiline)
-    pp_newline (pp);
-  else
-    pp_string (pp, " {");
-  m_constraints->dump_to_pp (pp, multiline);
-  if (!multiline)
-    pp_string (pp, "}");
-
-  /* Dump sizes of dynamic regions, if any are known.  */
-  if (!m_dynamic_extents.is_empty ())
-    {
-      pp_string (pp, "dynamic_extents:");
-      m_dynamic_extents.dump_to_pp (pp, simple, multiline);
-    }
-}
-
-/* Dump a representation of this model to FILE.  */
-
-void
-region_model::dump (FILE *fp, bool simple, bool multiline) const
-{
-  tree_dump_pretty_printer pp (fp);
-  dump_to_pp (&pp, simple, multiline);
-  pp_newline (&pp);
-}
-
-/* Dump a multiline representation of this model to stderr.  */
-
-DEBUG_FUNCTION void
-region_model::dump (bool simple) const
-{
-  dump (stderr, simple, true);
-}
-
-/* Dump a tree-like representation of this state to stderr.  */
+/* Dump a tree-like representation of this region_model to stderr.  */
 
 DEBUG_FUNCTION void
 region_model::dump () const
 {
-  text_art::dump (*this);
+  symbolic::dump_node_tree_to_stderr<region_model> (*this);
 }
 
-/* Dump a multiline representation of this model to stderr.  */
+/* Dump a tree-like representation of this region_model to PP.  */
 
-DEBUG_FUNCTION void
-region_model::debug () const
+void
+region_model::dump_to_pp (pretty_printer *pp) const
 {
-  dump (true);
+  text_art::theme *theme = global_dc->get_diagram_theme ();
+  symbolic::dump_node_tree_to_pp<region_model> (*this, theme, pp, true, true);
+}
+
+/* Dump a tree-like representation of this region_model to LOG.  */
+
+void
+region_model::dump_to_logger (logger &log) const
+{
+  symbolic::dump_node_tree_to_logger<region_model> (*this, log);
 }
 
 /* Generate a JSON value for this region_model.
@@ -664,11 +499,11 @@ region_model::to_json () const
 }
 
 std::unique_ptr<text_art::tree_widget>
-region_model::make_dump_widget (const text_art::dump_widget_info &dwi) const
+region_model::make_dump_widget (symbolic::node_dump_state &nds) const
 {
   using text_art::tree_widget;
   std::unique_ptr<tree_widget> model_widget
-    (tree_widget::from_fmt (dwi, nullptr, "Region Model"));
+    (tree_widget::from_fmt (nds, nullptr, "Region Model"));
 
   if (m_current_frame)
     {
@@ -680,33 +515,31 @@ region_model::make_dump_widget (const text_art::dump_widget_info &dwi) const
 
       pp_string (pp, "Current Frame: ");
       m_current_frame->dump_to_pp (pp, simple);
-      model_widget->add_child (tree_widget::make (dwi, pp));
+      model_widget->add_child (tree_widget::make (nds, pp));
     }
 
   if (m_thrown_exceptions_stack.size () > 0)
     {
       auto thrown_exceptions_widget
-	= tree_widget::make (dwi, "Thrown Exceptions");
+	= tree_widget::make (nds, "Thrown Exceptions");
       for (auto &thrown_exception : m_thrown_exceptions_stack)
 	thrown_exceptions_widget->add_child
-	  (thrown_exception.make_dump_widget (dwi));
+	  (thrown_exception.make_dump_widget (nds));
       model_widget->add_child (std::move (thrown_exceptions_widget));
     }
   if (m_caught_exceptions_stack.size () > 0)
     {
       auto caught_exceptions_widget
-	= tree_widget::make (dwi, "Caught Exceptions");
+	= tree_widget::make (nds, "Caught Exceptions");
       for (auto &caught_exception : m_caught_exceptions_stack)
 	caught_exceptions_widget->add_child
-	  (caught_exception.make_dump_widget (dwi));
+	  (caught_exception.make_dump_widget (nds));
       model_widget->add_child (std::move (caught_exceptions_widget));
     }
 
-  model_widget->add_child
-    (m_store.make_dump_widget (dwi,
-			       m_mgr->get_store_manager ()));
-  model_widget->add_child (m_constraints->make_dump_widget (dwi));
-  model_widget->add_child (m_dynamic_extents.make_dump_widget (dwi));
+  model_widget->add_child (m_store.make_dump_widget (nds));
+  model_widget->add_child (m_constraints->make_dump_widget (nds));
+  model_widget->add_child (m_dynamic_extents.make_dump_widget (nds));
   return model_widget;
 }
 
@@ -724,7 +557,7 @@ region_model::validate () const
 void
 region_model::canonicalize ()
 {
-  m_store.canonicalize (m_mgr->get_store_manager ());
+  m_store.canonicalize ();
   m_constraints->canonicalize ();
 }
 
@@ -743,7 +576,9 @@ region_model::canonicalized_p () const
 void
 region_model::loop_replay_fixup (const region_model *dst_state)
 {
-  m_store.loop_replay_fixup (dst_state->get_store (), m_mgr);
+  m_store.loop_replay_fixup (dst_state->get_store (),
+			     get_baseline_state (),
+			     m_mgr);
 }
 
 /* A subclass of pending_diagnostic for complaining about pointer
@@ -785,15 +620,15 @@ public:
   undefined_ptrdiff_diagnostic (const gassign *assign,
 				const svalue *sval_a,
 				const svalue *sval_b,
-				const region *base_reg_a,
-				const region *base_reg_b)
+				const cluster_region &cluster_reg_a,
+				const cluster_region &cluster_reg_b)
   : m_assign (assign),
     m_sval_a (sval_a),
     m_sval_b (sval_b),
-    m_base_reg_a (base_reg_a),
-    m_base_reg_b (base_reg_b)
+    m_cluster_reg_a (cluster_reg_a),
+    m_cluster_reg_b (cluster_reg_b)
   {
-    gcc_assert (m_base_reg_a != m_base_reg_b);
+    gcc_assert (&m_cluster_reg_a != &m_cluster_reg_b);
   }
 
   const char *get_kind () const final override
@@ -806,8 +641,8 @@ public:
     return (m_assign == other.m_assign
 	    && m_sval_a == other.m_sval_a
 	    && m_sval_b == other.m_sval_b
-	    && m_base_reg_a == other.m_base_reg_a
-	    && m_base_reg_b == other.m_base_reg_b);
+	    && &m_cluster_reg_a == &other.m_cluster_reg_a
+	    && &m_cluster_reg_b == &other.m_cluster_reg_b);
   }
 
   int get_controlling_option () const final override
@@ -827,10 +662,10 @@ public:
 				   const event_loc_info &loc_info,
 				   checker_path &emission_path) final override
   {
-    if (reg == m_base_reg_a)
+    if (reg == &m_cluster_reg_a)
       emission_path.add_event
 	(std::make_unique<ptrdiff_region_creation_event> (loc_info, true));
-    else if (reg == m_base_reg_b)
+    else if (reg == &m_cluster_reg_b)
       emission_path.add_event
 	(std::make_unique<ptrdiff_region_creation_event> (loc_info, false));
   }
@@ -847,16 +682,16 @@ public:
 
   void mark_interesting_stuff (interesting_t *interesting) final override
   {
-    interesting->add_region_creation (m_base_reg_a);
-    interesting->add_region_creation (m_base_reg_b);
+    interesting->add_region_creation (&m_cluster_reg_a);
+    interesting->add_region_creation (&m_cluster_reg_b);
   }
 
 private:
   const gassign *m_assign;
   const svalue *m_sval_a;
   const svalue *m_sval_b;
-  const region *m_base_reg_a;
-  const region *m_base_reg_b;
+  const cluster_region &m_cluster_reg_a;
+  const cluster_region &m_cluster_reg_b;
 };
 
 /* Locate the parameter with the given index within FNDECL.
@@ -1087,27 +922,29 @@ check_for_invalid_ptrdiff (const gassign *assign,
 			   region_model_context &ctxt,
 			   const svalue *sval_a, const svalue *sval_b)
 {
-  const region *base_reg_a = sval_a->maybe_get_deref_base_region ();
-  if (!base_reg_a)
+  const cluster_region *cluster_reg_a
+    = sval_a->maybe_get_deref_cluster_region ();
+  if (!cluster_reg_a)
     return;
-  const region *base_reg_b = sval_b->maybe_get_deref_base_region ();
-  if (!base_reg_b)
+  const cluster_region *cluster_reg_b
+    = sval_b->maybe_get_deref_cluster_region ();
+  if (!cluster_reg_b)
     return;
 
-  if (base_reg_a == base_reg_b)
+  if (cluster_reg_a == cluster_reg_b)
     return;
 
-  if (base_reg_a->get_kind () == RK_SYMBOLIC)
+  if (cluster_reg_a->get_kind () == RK_SYMBOLIC)
     return;
-  if (base_reg_b->get_kind () == RK_SYMBOLIC)
+  if (cluster_reg_b->get_kind () == RK_SYMBOLIC)
     return;
 
   ctxt.warn
     (std::make_unique<undefined_ptrdiff_diagnostic> (assign,
 						     sval_a,
 						     sval_b,
-						     base_reg_a,
-						     base_reg_b));
+						     *cluster_reg_a,
+						     *cluster_reg_b));
 }
 
 /* If ASSIGN is a stmt that can be modelled via
@@ -1230,6 +1067,14 @@ region_model::get_gassign_result (const gassign *assign,
 	if (TREE_TYPE (lhs) == boolean_type_node)
 	  {
 	    /* Consider constraints between svalues.  */
+
+	    /* Update infinite loop detection before eval_condition
+	       does any folding.  */
+	    if (ctxt && ctxt->checking_for_infinite_loop_p ())
+	      if (unusable_in_infinite_loop_constraint_p (rhs1_sval)
+		  || unusable_in_infinite_loop_constraint_p (rhs2_sval))
+		ctxt->on_unusable_in_infinite_loop ();
+
 	    tristate t = eval_condition (rhs1_sval, op, rhs2_sval);
 	    if (t.is_known ())
 	      return m_mgr->get_or_create_constant_svalue
@@ -1503,6 +1348,69 @@ due_to_ifn_deferred_init_p (const gassign *assign_stmt)
   return false;
 }
 
+const svalue *
+region_model::complain_about_poison (const svalue *sval,
+				     tree expr,
+				     const region *src_region,
+				     region_model_context *ctxt,
+				     enum poison_kind pkind) const
+{
+  /* Ignore uninitialized uses of empty types; there's nothing
+     to initialize.  */
+  if (pkind == poison_kind::uninit
+      && sval->get_type ()
+      && is_empty_type (sval->get_type ()))
+    return sval;
+
+  if (pkind == poison_kind::uninit)
+    if (const gimple *curr_stmt = ctxt->get_stmt ())
+      if (const gassign *assign_stmt
+	  = dyn_cast <const gassign *> (curr_stmt))
+	{
+	  /* Special case to avoid certain false positives.  */
+	  if (within_short_circuited_stmt_p (this, assign_stmt))
+	    return sval;
+
+	  /* Special case to avoid false positive on
+	     -ftrivial-auto-var-init=.  */
+	  if (due_to_ifn_deferred_init_p (assign_stmt))
+	    return sval;
+	}
+
+  /* If we have an SSA name for a temporary, we don't want to print
+     '<unknown>'.
+     Poisoned values are shared by type, and so we can't reconstruct
+     the tree other than via the def stmts, using
+     fixup_tree_for_diagnostic.  */
+  tree diag_arg = fixup_tree_for_diagnostic (expr);
+  if (src_region == nullptr && pkind == poison_kind::uninit)
+    src_region = get_region_for_poisoned_expr (expr);
+
+  /* Can we reliably get the poisoned value from "expr"?
+     This is for use by poisoned_value_diagnostic::check_valid_fpath_p.
+     Unfortunately, we might not have a reliable value for EXPR.
+     Hence we only query its value now, and only use it if we get the
+     poisoned value back again.  */
+  tree check_expr = expr;
+  const svalue *foo_sval = get_rvalue (expr, nullptr);
+  if (foo_sval == sval)
+    check_expr = expr;
+  else
+    check_expr = nullptr;
+  if (ctxt->warn (make_poisoned_value_diagnostic (diag_arg,
+						  pkind,
+						  src_region,
+						  check_expr)))
+    {
+      /* We only want to report use of a poisoned value at the first
+	 place it gets used; return an unknown value to avoid generating
+	 a chain of followup warnings.  */
+      sval = m_mgr->get_or_create_unknown_svalue (sval->get_type ());
+    }
+
+  return sval;
+}
+
 /* Check for SVAL being poisoned, adding a warning to CTXT.
    Return SVAL, or, if a warning is added, another value, to avoid
    repeatedly complaining about the same poisoned value in followup code.
@@ -1517,67 +1425,49 @@ region_model::check_for_poison (const svalue *sval,
   if (!ctxt)
     return sval;
 
-  if (const poisoned_svalue *poisoned_sval = sval->dyn_cast_poisoned_svalue ())
+  // Complain about SVAL being fully poisoned:
+  if (auto *sval_from_bv = sval->dyn_cast_svalue_from_bit_vector ())
     {
-      enum poison_kind pkind = poisoned_sval->get_poison_kind ();
-
-      /* Ignore uninitialized uses of empty types; there's nothing
-	 to initialize.  */
-      if (pkind == poison_kind::uninit
-	  && sval->get_type ()
-	  && is_empty_type (sval->get_type ()))
-	return sval;
-
-      if (pkind == poison_kind::uninit)
-	if (const gimple *curr_stmt = ctxt->get_stmt ())
-	  if (const gassign *assign_stmt
-		= dyn_cast <const gassign *> (curr_stmt))
-	    {
-	      /* Special case to avoid certain false positives.  */
-	      if (within_short_circuited_stmt_p (this, assign_stmt))
-		return sval;
-
-	      /* Special case to avoid false positive on
-		 -ftrivial-auto-var-init=.  */
-	      if (due_to_ifn_deferred_init_p (assign_stmt))
-		return sval;
-	  }
-
-      /* If we have an SSA name for a temporary, we don't want to print
-	 '<unknown>'.
-	 Poisoned values are shared by type, and so we can't reconstruct
-	 the tree other than via the def stmts, using
-	 fixup_tree_for_diagnostic.  */
-      tree diag_arg = fixup_tree_for_diagnostic (expr);
-      if (src_region == nullptr && pkind == poison_kind::uninit)
-	src_region = get_region_for_poisoned_expr (expr);
-
-      /* Can we reliably get the poisoned value from "expr"?
-	 This is for use by poisoned_value_diagnostic::check_valid_fpath_p.
-	 Unfortunately, we might not have a reliable value for EXPR.
-	 Hence we only query its value now, and only use it if we get the
-	 poisoned value back again.  */
-      tree check_expr = expr;
-      const svalue *foo_sval = get_rvalue (expr, nullptr);
-      if (foo_sval == sval)
-	check_expr = expr;
-      else
-	check_expr = nullptr;
-      if (ctxt->warn (make_poisoned_value_diagnostic (diag_arg,
-						      pkind,
-						      src_region,
-						      check_expr)))
-	{
-	  /* We only want to report use of a poisoned value at the first
-	     place it gets used; return an unknown value to avoid generating
-	     a chain of followup warnings.  */
-	  sval = m_mgr->get_or_create_unknown_svalue (sval->get_type ());
-	}
-
-      return sval;
+      auto &bv = sval_from_bv->get_bit_vector ();
+      if (auto *poison = bv.dyn_cast_poisoned_bit_vector ())
+	return complain_about_poison (sval, expr, src_region, ctxt,
+				      poison->get_poison_kind ());
     }
 
   return sval;
+}
+
+void
+region_model::
+check_bytes_for_poison (const symbolic::bit_vector &bv,
+			symbolic::pointer sym_ptr,
+			tree sym_ptr_expr,
+			region_model_context *ctxt) const
+{
+  if (!ctxt)
+    return;
+
+  // Complain about any poison being found in BV:
+  auto *sval = m_mgr->get_svalue_from_bit_vector (NULL_TREE, bv);
+  poison_finder v;
+  sval->accept_node_visitor (v);
+  if (v.m_found_poison)
+    {
+      auto &cluster_reg = sym_ptr.get_cluster_region ();
+      auto *byte_offset_sval
+	= m_mgr->get_svalue_from_scalar (size_type_node,
+					 sym_ptr.get_byte_offset ());
+      auto *byte_size_sval
+	= m_mgr->get_svalue_from_scalar (size_type_node,
+					 *bv.maybe_get_size_in_bytes ());
+      
+      auto *src_region = m_mgr->get_sized_region
+	(m_mgr->get_offset_region (&cluster_reg, NULL_TREE,
+				   byte_offset_sval),
+	 NULL_TREE,
+	 byte_size_sval);
+      complain_about_poison (sval, sym_ptr_expr, src_region, ctxt, v.m_pkind);
+    }
 }
 
 /* Attempt to get a region for describing EXPR, the source of region of
@@ -1613,8 +1503,8 @@ region_model::on_assignment (const gassign *assign, region_model_context *ctxt)
      as externally visible.  */
   if (ctxt)
     {
-      enum memory_space memspace = lhs_reg->get_memory_space ();
-      if (memspace != MEMSPACE_STACK)
+      memory_space memspace = lhs_reg->get_memory_space ();
+      if (memspace != memory_space::stack)
 	ctxt->maybe_did_work ();
     }
 
@@ -1683,9 +1573,7 @@ region_model::on_assignment (const gassign *assign, region_model_context *ctxt)
       {
 	/* e.g. "struct s2 x = {{'A', 'B', 'C', 'D'}};".  */
 	const svalue *rhs_sval = get_rvalue (rhs1, ctxt);
-	m_store.set_value (m_mgr->get_store_manager(), lhs_reg, rhs_sval,
-			   ctxt ? ctxt->get_uncertainty () : nullptr,
-			   *this);
+	set_value (lhs_reg, rhs_sval, ctxt);
       }
       break;
     }
@@ -1982,8 +1870,8 @@ region_model::maybe_get_copy_bounds (const region *src_reg,
   /* For now, try just guessing the size as the capacity of the
      base region of the src.
      This is a hack; we might get too large a value.  */
-  const region *src_base_reg = src_reg->get_base_region ();
-  num_bytes_sval = get_capacity (src_base_reg);
+  const cluster_region *src_cluster_reg = src_reg->get_cluster_region ();
+  num_bytes_sval = get_capacity (src_cluster_reg);
 
   if (num_bytes_sval->maybe_get_constant ())
     return num_bytes_sval;
@@ -2099,7 +1987,7 @@ public:
 		region_model_context *ctxt) const final override
   {
     /* Allocate an exception and set it as the current exception.  */
-    const region *exception_reg
+    const cluster_region *exception_reg
       = model->get_or_create_region_for_heap_alloc
 	  (nullptr, /* We don't know the size of the region.  */
 	   ctxt);
@@ -2107,12 +1995,13 @@ public:
     region_model_manager *mgr = model->get_manager ();
     conjured_purge p (model, ctxt);
 
-    /* The contents of the region are some conjured svalue.  */
-    const svalue *exception_sval
-      = mgr->get_or_create_conjured_svalue (NULL_TREE,
-					    &m_call,
-					    exception_reg, p, 0);
-    model->set_value (exception_reg, exception_sval, ctxt);
+    /* Conjure a bit_contents for the exception region.  */
+    auto &bc_mgr = mgr->get_node_manager ().get_bit_contents_manager ();
+    auto &exception_bc = bc_mgr.get_conjured_bit_contents (*exception_reg,
+							   &m_call,
+							   p, 0);
+    model->set_bit_contents_raw (*exception_reg, exception_bc);
+
     const svalue *exception_ptr_sval
       = mgr->get_ptr_svalue (ptr_type_node, exception_reg);
     const svalue *tinfo_sval
@@ -2369,6 +2258,21 @@ region_model::on_call_pre (const gcall &call, region_model_context *ctxt)
   if (callee_fndecl_flags & (ECF_CONST | ECF_PURE))
     return false; /* No side effects.  */
 
+  attr_fnspec fnspec = gimple_call_fnspec (&call);
+  if (fnspec.known_p () && fnspec.errno_maybe_written_p ())
+    {
+      bool args_written = false;
+      for (unsigned i = 0; i < gimple_call_num_args (&call); i++)
+	if (POINTER_TYPE_P (TREE_TYPE (gimple_call_arg (&call, i)))
+	    && (!fnspec.arg_specified_p (i) || fnspec.arg_maybe_written_p (i)))
+	  args_written = true;
+      if (!args_written)
+	{
+	  mark_region_as_conjured (*m_mgr->get_errno_region (), call, ctxt);
+	  return false; /* No side effects other than on errno.  */
+	}
+    }
+
   if (fndecl_built_in_p (callee_fndecl))
     return true; /* Unknown side effects.  */
 
@@ -2421,7 +2325,7 @@ region_model::on_call_post (const gcall &call,
     }
 }
 
-/* Purge state involving SVAL from this region_model, using CTXT
+/* Purge state involving NODE from this region_model, using CTXT
    (if non-NULL) to purge other state in a program_state.
 
    For example, if we're at the def-stmt of an SSA name, then we need to
@@ -2443,16 +2347,14 @@ region_model::on_call_post (const gcall &call,
    refers to the previous value.  */
 
 void
-region_model::purge_state_involving (const svalue *sval,
+region_model::purge_state_involving (const symbolic::node &node,
 				     region_model_context *ctxt)
 {
-  if (!sval->can_have_associated_state_p ())
-    return;
-  m_store.purge_state_involving (sval, m_mgr);
-  m_constraints->purge_state_involving (sval);
-  m_dynamic_extents.purge_state_involving (sval);
+  m_store.purge_state_involving (node);
+  m_constraints->purge_state_involving (node);
+  m_dynamic_extents.purge_state_involving (node);
   if (ctxt)
-    ctxt->purge_state_involving (sval);
+    ctxt->purge_state_involving (node);
 }
 
 /* A pending_note subclass for adding a note about an
@@ -2594,18 +2496,18 @@ check_one_function_attr_null_terminated_string_arg (const gcall &call,
 	&& access->sizarg != UINT_MAX)
       {
 	call_details cd_checked (call, this, ctxt);
-	const svalue *limit_sval
-	  = cd_checked.get_arg_svalue (access->sizarg);
-	const svalue *ptr_sval
-	  = cd_checked.get_arg_svalue (arg_idx);
+	auto &limit_num_bytes = cd_checked.get_arg_as_num_bytes (access->sizarg);
+	auto sym_ptr = cd_checked.get_arg_as_sym_ptr (arg_idx);
 	/* Try reading all of the bytes expressed by the size param,
 	   but without emitting warnings (via a null context).  */
-	const svalue *limited_sval
-	  = read_bytes (deref_rvalue (ptr_sval, NULL_TREE, nullptr),
-			NULL_TREE,
-			limit_sval,
-			nullptr);
-	if (limited_sval->get_kind () == SK_POISONED)
+	auto &bv = read_bytes (sym_ptr,
+			       NULL_TREE,
+			       limit_num_bytes,
+			       nullptr);
+
+	poison_finder v;
+	bv.accept_node_visitor (v);
+	if (v.m_found_poison)
 	  {
 	    /* Reading up to the truncation limit caused issues.
 	       Assume that the string is meant to be terminated
@@ -2618,9 +2520,9 @@ check_one_function_attr_null_terminated_string_arg (const gcall &call,
 	  {
 	    /* Reading up to the truncation limit seems OK; repeat
 	       the read, but with checking enabled.  */
-	    read_bytes (deref_rvalue (ptr_sval, NULL_TREE, ctxt),
+	    read_bytes (sym_ptr,
 			NULL_TREE,
-			limit_sval,
+			limit_num_bytes,
 			ctxt);
 	  }
 	return;
@@ -2747,23 +2649,21 @@ region_model::handle_unrecognized_call (const gcall &call,
 
   /* Purge sm-state for the svalues that were reachable,
      both in non-mutable and mutable form.  */
-  for (svalue_set::iterator iter
+  for (value_set::iterator iter
 	 = reachable_regs.begin_reachable_svals ();
        iter != reachable_regs.end_reachable_svals (); ++iter)
     {
-      const svalue *sval = (*iter);
       if (ctxt)
-	ctxt->on_unknown_change (sval, false);
+	ctxt->on_unknown_change (**iter, false);
     }
-  for (svalue_set::iterator iter
+  for (value_set::iterator iter
 	 = reachable_regs.begin_mutable_svals ();
        iter != reachable_regs.end_mutable_svals (); ++iter)
     {
-      const svalue *sval = (*iter);
       if (ctxt)
-	ctxt->on_unknown_change (sval, true);
+	ctxt->on_unknown_change (**iter, true);
       if (uncertainty)
-	uncertainty->on_mutable_sval_at_unknown_call (sval);
+	uncertainty->on_mutable_value_at_unknown_call (**iter);
     }
 
   /* Mark any clusters that have escaped.  */
@@ -2771,18 +2671,18 @@ region_model::handle_unrecognized_call (const gcall &call,
 
   /* Update bindings for all clusters that have escaped, whether above,
      or previously.  */
-  m_store.on_unknown_fncall (call, m_mgr->get_store_manager (),
+  m_store.on_unknown_fncall (call,
 			     conjured_purge (this, ctxt));
 
   /* Purge dynamic extents from any regions that have escaped mutably:
      realloc could have been called on them.  */
-  for (hash_set<const region *>::iterator
-	 iter = reachable_regs.begin_mutable_base_regs ();
-       iter != reachable_regs.end_mutable_base_regs ();
+  for (hash_set<const cluster_region *>::iterator
+	 iter = reachable_regs.begin_mutable_cluster_regs ();
+       iter != reachable_regs.end_mutable_cluster_regs ();
        ++iter)
     {
-      const region *base_reg = (*iter);
-      unset_dynamic_extents (base_reg);
+      const cluster_region *cluster_reg = (*iter);
+      unset_dynamic_extents (cluster_reg);
     }
 }
 
@@ -2799,7 +2699,7 @@ region_model::handle_unrecognized_call (const gcall &call,
    Find svalues that haven't leaked.    */
 
 void
-region_model::get_reachable_svalues (svalue_set *out,
+region_model::get_reachable_svalues (value_set *out,
 				     const svalue *extra_sval,
 				     const uncertainty_t *uncertainty)
 {
@@ -2811,13 +2711,13 @@ region_model::get_reachable_svalues (svalue_set *out,
 			    &reachable_regs);
 
   if (extra_sval)
-    reachable_regs.handle_sval (extra_sval);
+    reachable_regs.handle_value (*extra_sval);
 
   if (uncertainty)
     for (uncertainty_t::iterator iter
 	   = uncertainty->begin_maybe_bound_svals ();
 	 iter != uncertainty->end_maybe_bound_svals (); ++iter)
-      reachable_regs.handle_sval (*iter);
+      reachable_regs.handle_value (**iter);
 
   /* Get regions for locals that have explicitly bound values.  */
   for (store::cluster_map_t::iterator iter = m_store.begin ();
@@ -2830,7 +2730,7 @@ region_model::get_reachable_svalues (svalue_set *out,
     }
 
   /* Populate *OUT based on the values that were reachable.  */
-  for (svalue_set::iterator iter
+  for (value_set::iterator iter
 	 = reachable_regs.begin_reachable_svals ();
        iter != reachable_regs.end_reachable_svals (); ++iter)
     out->add (*iter);
@@ -2893,8 +2793,9 @@ region_model::get_lvalue_1 (path_var pv, region_model_context *ctxt) const
 	tree first_bit_offset = TREE_OPERAND (expr, 2);
 	gcc_assert (TREE_CODE (num_bits) == INTEGER_CST);
 	gcc_assert (TREE_CODE (first_bit_offset) == INTEGER_CST);
-	bit_range bits (TREE_INT_CST_LOW (first_bit_offset),
-			TREE_INT_CST_LOW (num_bits));
+	concrete_bit_range bits
+	  (concrete_bit_offset (convert_from_integer_cst (first_bit_offset)),
+	   concrete_bit_size (convert_from_integer_cst (num_bits)));
 	return m_mgr->get_bit_range (inner_reg, TREE_TYPE (expr), bits);
       }
       break;
@@ -3167,6 +3068,15 @@ region_model::called_from_main_p () const
   return id_equal (DECL_NAME (frame0->get_function ().decl), "main");
 }
 
+baseline_state
+region_model::get_baseline_state () const
+{
+  if (called_from_main_p ())
+    return baseline_state::main;
+  else
+    return baseline_state::after_main;
+}
+
 /* Subroutine of region_model::get_store_value for when REG is (or is within)
    a global variable that hasn't been touched since the start of this path
    (or was implicitly touched due to a call to an unknown function).  */
@@ -3175,10 +3085,10 @@ const svalue *
 region_model::get_initial_value_for_global (const region *reg) const
 {
   /* Get the decl that REG is for (or is within).  */
-  const decl_region *base_reg
-    = reg->get_base_region ()->dyn_cast_decl_region ();
-  gcc_assert (base_reg);
-  tree decl = base_reg->get_decl ();
+  const decl_region *cluster_reg
+    = reg->get_cluster_region ()->dyn_cast_decl_region ();
+  gcc_assert (cluster_reg);
+  tree decl = cluster_reg->get_decl ();
 
   /* Special-case: to avoid having to explicitly update all previously
      untracked globals when calling an unknown fn, they implicitly have
@@ -3210,65 +3120,55 @@ region_model::get_store_value (const region *reg,
 			       region_model_context *ctxt) const
 {
   /* Getting the value of an empty region gives an unknown_svalue.  */
-  if (reg->empty_p ())
+  if (reg->empty_p (*m_mgr))
     return m_mgr->get_or_create_unknown_svalue (reg->get_type ());
-
-  bool check_poisoned = true;
-  if (check_region_for_read (reg, ctxt))
-    check_poisoned = false;
 
   /* Special-case: handle var_decls in the constant pool.  */
   if (const decl_region *decl_reg = reg->dyn_cast_decl_region ())
     if (const svalue *sval = decl_reg->maybe_get_constant_value (m_mgr))
       return sval;
 
-  const svalue *sval
-    = m_store.get_any_binding (m_mgr->get_store_manager (), reg);
-  if (sval)
+  auto &bv = get_store_bits (reg->get_memory_range (*m_mgr), ctxt);
+  return m_mgr->get_svalue_from_bit_vector (reg->get_type (), bv);
+}
+
+/* Simulate reading the bits for MEM_RANGE.
+   If CTXT is non-null, complain to CTXT about any problems associated
+   with the read.  */
+
+const symbolic::bit_vector &
+region_model::get_store_bits (const symbolic::memory_range &mem_range,
+			      region_model_context *ctxt) const
+{
+  if (check_memory_range_access (mem_range,
+				 access_direction::read,
+				 nullptr,
+				 ctxt))
     {
-      if (reg->get_type ())
-	sval = m_mgr->get_or_create_cast (reg->get_type (), sval);
-      return sval;
+      /* Return a dummy bit_vector if any part of the access is invalid.  */
+      auto &bv_mgr = m_mgr->get_node_manager ().get_bit_vector_manager ();
+      return bv_mgr.get_unknown_bits (mem_range.get_size ());
     }
+  return m_store.get_bits (mem_range, get_baseline_state ());
+}
 
-  /* Special-case: read at a constant index within a STRING_CST.  */
-  if (const offset_region *offset_reg = reg->dyn_cast_offset_region ())
-    if (tree byte_offset_cst
-	  = offset_reg->get_byte_offset ()->maybe_get_constant ())
-      if (const string_region *str_reg
-	  = reg->get_parent_region ()->dyn_cast_string_region ())
-	{
-	  tree string_cst = str_reg->get_string_cst ();
-	  if (const svalue *char_sval
-		= m_mgr->maybe_get_char_from_string_cst (string_cst,
-							 byte_offset_cst))
-	    return m_mgr->get_or_create_cast (reg->get_type (), char_sval);
-	}
+/* Get the bit_contents of CLUSTER_REG.
+   No access checking is performed.  */
 
-  /* Special-case: read the initial char of a STRING_CST.  */
-  if (const cast_region *cast_reg = reg->dyn_cast_cast_region ())
-    if (const string_region *str_reg
-	= cast_reg->get_parent_region ()->dyn_cast_string_region ())
-      {
-	tree string_cst = str_reg->get_string_cst ();
-	tree byte_offset_cst = integer_zero_node;
-	if (const svalue *char_sval
-	    = m_mgr->maybe_get_char_from_string_cst (string_cst,
-						     byte_offset_cst))
-	  return m_mgr->get_or_create_cast (reg->get_type (), char_sval);
-      }
+const symbolic::bit_contents &
+region_model::get_bit_contents (const cluster_region &cluster_reg) const
+{
+  return get_store ()->get_bit_contents (cluster_reg, get_baseline_state ());
+}
 
-  /* Otherwise we implicitly have the initial value of the region
-     (if the cluster had been touched, binding_cluster::get_any_binding,
-     would have returned UNKNOWN, and we would already have returned
-     that above).  */
+/* Set the bit_contents of CLUSTER_REG.
+   No access checking or alias-handling is performed.  */
 
-  /* Handle globals.  */
-  if (reg->get_base_region ()->get_parent_region ()->get_kind ()
-      == RK_GLOBALS)
-    return get_initial_value_for_global (reg);
-
-  return m_mgr->get_or_create_initial_value (reg, check_poisoned);
+void
+region_model::set_bit_contents_raw (const cluster_region &cluster_reg,
+				    const symbolic::bit_contents &new_bc)
+{
+  return get_store ()->set_bit_contents_raw (cluster_reg, new_bc, *this);
 }
 
 /* Return false if REG does not exist, true if it may do.
@@ -3304,6 +3204,7 @@ region_model::deref_rvalue (const svalue *ptr_sval, tree ptr_tree,
 			    bool add_nonnull_constraint) const
 {
   gcc_assert (ptr_sval);
+  gcc_assert (ptr_sval->get_type ());
   gcc_assert (POINTER_TYPE_P (ptr_sval->get_type ()));
 
   /* If we're dereferencing PTR_SVAL, assume that it is non-NULL; add this
@@ -3323,13 +3224,6 @@ region_model::deref_rvalue (const svalue *ptr_sval, tree ptr_tree,
     {
     default:
       break;
-
-    case SK_REGION:
-      {
-	const region_svalue *region_sval
-	  = as_a <const region_svalue *> (ptr_sval);
-	return region_sval->get_pointee ();
-      }
 
     case SK_BINOP:
       {
@@ -3391,21 +3285,21 @@ region_model::get_rvalue_for_bits (tree type,
 				   const bit_range &bits,
 				   region_model_context *ctxt) const
 {
-  const svalue *sval = get_store_value (reg, ctxt);
-  return m_mgr->get_or_create_bits_within (type, bits, sval);
+  auto &bv = get_store_bits (reg->get_memory_range (*m_mgr), ctxt);
+  auto &cropped = bv.get_cropped_bits (convert_from_bit_range (bits));
+  return get_manager ()->get_svalue_from_bit_vector (type, cropped);
 }
 
-/* Use CTXT to warn If DEST_REG is a region that shouldn't be written to.  */
+/* Use CTXT to warn If BASE_REG is a region that shouldn't be written to.  */
 
 void
-region_model::check_for_writable_region (const region* dest_reg,
+region_model::check_for_writable_region (const region *base_reg,
 					 region_model_context *ctxt) const
 {
   /* Fail gracefully if CTXT is nullptr.  */
   if (!ctxt)
     return;
 
-  const region *base_reg = dest_reg->get_base_region ();
   switch (base_reg->get_kind ())
     {
     default:
@@ -3434,11 +3328,11 @@ region_model::check_for_writable_region (const region* dest_reg,
 	   "this" param is "T* const").  */
 	if (TREE_READONLY (decl)
 	    && is_global_var (decl))
-	  ctxt->warn (make_write_to_const_diagnostic (dest_reg, decl));
+	  ctxt->warn (make_write_to_const_diagnostic (base_reg, decl));
       }
       break;
     case RK_STRING:
-      ctxt->warn (make_write_to_string_literal_diagnostic (dest_reg));
+      ctxt->warn (make_write_to_string_literal_diagnostic (base_reg));
       break;
     }
 }
@@ -3491,6 +3385,51 @@ region_model::get_capacity (const region *reg) const
   return m_mgr->get_or_create_unknown_svalue (sizetype);
 }
 
+const symbolic::scalar<integer_with_unit<units::byte>> &
+region_model::get_capacity_as_scalar (const region *reg) const
+{
+  const svalue *sval = get_capacity (reg);
+
+  auto &byte_mgr = m_mgr->get_node_manager ().get_scalars ().get_bytes ();
+  return byte_mgr.get_scalar_from_svalue (*sval);
+}
+
+/* If CTXT is non-NULL, use it to warn about any problems accessing MEM_RANGE,
+   using DIR to determine if this access is a read or write.
+   Return TRUE if an OOB access was detected.
+   If SVAL_HINT is non-NULL, use it as a hint in diagnostics
+   about the value that would be written to the memory.  */
+
+bool
+region_model::
+check_memory_range_access (const symbolic::memory_range &mem_range,
+			   enum access_direction dir,
+			   const svalue *sval_hint,
+			   region_model_context *ctxt) const
+{
+  /* Fail gracefully if CTXT is NULL.  */
+  if (!ctxt)
+    return false;
+
+  bool oob_access_detected = false;
+  check_memory_range_for_taint (mem_range, ctxt);
+  if (!check_memory_range_bounds (mem_range, dir, sval_hint, ctxt))
+    oob_access_detected = true;
+
+  switch (dir)
+    {
+    default:
+      gcc_unreachable ();
+    case access_direction::read:
+      /* Currently a no-op.  */
+      break;
+    case access_direction::write:
+      check_for_writable_region (&mem_range.get_cluster_region (), ctxt);
+      break;
+    }
+  return oob_access_detected;
+}
+
 /* If CTXT is non-NULL, use it to warn about any problems accessing REG,
    using DIR to determine if this access is a read or write.
    Return TRUE if an OOB access was detected.
@@ -3503,27 +3442,10 @@ region_model::check_region_access (const region *reg,
 				   const svalue *sval_hint,
 				   region_model_context *ctxt) const
 {
-  /* Fail gracefully if CTXT is NULL.  */
-  if (!ctxt)
-    return false;
-
-  bool oob_access_detected = false;
-  check_region_for_taint (reg, dir, ctxt);
-  if (!check_region_bounds (reg, dir, sval_hint, ctxt))
-    oob_access_detected = true;
-
-  switch (dir)
-    {
-    default:
-      gcc_unreachable ();
-    case access_direction::read:
-      /* Currently a no-op.  */
-      break;
-    case access_direction::write:
-      check_for_writable_region (reg, ctxt);
-      break;
-    }
-  return oob_access_detected;
+  return check_memory_range_access (reg->get_memory_range (*get_manager ()),
+				    dir,
+				    sval_hint,
+				    ctxt);
 }
 
 /* If CTXT is non-NULL, use it to warn about any problems writing to REG.  */
@@ -3534,16 +3456,6 @@ region_model::check_region_for_write (const region *dest_reg,
 				      region_model_context *ctxt) const
 {
   check_region_access (dest_reg, access_direction::write, sval_hint, ctxt);
-}
-
-/* If CTXT is non-NULL, use it to warn about any problems reading from REG.
-  Returns TRUE if an OOB read was detected.  */
-
-bool
-region_model::check_region_for_read (const region *src_reg,
-				     region_model_context *ctxt) const
-{
-  return check_region_access (src_reg, access_direction::read, nullptr, ctxt);
 }
 
 /* Concrete subclass for casts of pointers that lead to trailing bytes.  */
@@ -3777,12 +3689,23 @@ public:
       }
   }
 
-  void visit_conjured_svalue (const conjured_svalue *sval) final override
+  void
+  visit_svalue_from_bit_vector (const svalue_from_bit_vector *sval)
+    final override
   {
     equiv_class_id id = equiv_class_id::null ();
     if (m_cm->get_equiv_class_by_svalue (sval, &id))
       if (tree cst = id.get_obj (*m_cm).get_any_constant ())
-	check_constant (cst, sval);
+	{
+	  check_constant (cst, sval);
+	  return;
+	}
+
+    tree type = sval->get_type ();
+    if (type && INTEGRAL_TYPE_P (type))
+      if (tree cst = m_cm->get_any_constant_for_bit_vector
+		       (sval->get_bit_vector ()))
+	check_constant (fold_convert (type, cst), sval);
   }
 
 private:
@@ -3803,7 +3726,7 @@ private:
   tree m_size_cst;
   const svalue *m_root_sval;
   constraint_manager *m_cm;
-  svalue_set result_set; /* Used as a mapping of svalue*->bool.  */
+  value_set result_set; /* Used as a mapping of svalue*->bool.  */
 };
 
 /* Return true if SIZE_CST is a power of 2, and we have
@@ -3903,7 +3826,8 @@ struct_or_union_with_inheritance_p (tree struc)
   return false;
 }
 
-/* Return true if the lhs and rhs of an assignment have different types.  */
+/* Return true if the lhs and rhs of an assignment have different types,
+   ignoring qualifiers and typedefs.  */
 
 static bool
 is_any_cast_p (const gimple *stmt)
@@ -3911,14 +3835,14 @@ is_any_cast_p (const gimple *stmt)
   if (const gassign *assign = dyn_cast <const gassign *> (stmt))
     return gimple_assign_cast_p (assign)
 	   || !pending_diagnostic::same_tree_p (
-		  TREE_TYPE (gimple_assign_lhs (assign)),
-		  TREE_TYPE (gimple_assign_rhs1 (assign)));
+		  TYPE_MAIN_VARIANT (TREE_TYPE (gimple_assign_lhs (assign))),
+		  TYPE_MAIN_VARIANT (TREE_TYPE (gimple_assign_rhs1 (assign))));
   else if (const gcall *call = dyn_cast <const gcall *> (stmt))
     {
       tree lhs = gimple_call_lhs (call);
       return lhs != NULL_TREE && !pending_diagnostic::same_tree_p (
-				    TREE_TYPE (gimple_call_lhs (call)),
-				    gimple_call_return_type (call));
+		  TYPE_MAIN_VARIANT (TREE_TYPE (lhs)),
+		  TYPE_MAIN_VARIANT (gimple_call_return_type (call)));
     }
 
   return false;
@@ -4005,6 +3929,33 @@ region_model::check_region_size (const region *lhs_reg, const svalue *rhs_sval,
     }
 }
 
+/* Write BIT_VEC to the memory starting at MEM_OFFSET.
+   If non-null, complain to CTXT about any problems that occur.  */
+
+void
+region_model::
+write_to_memory_offset (const symbolic::memory_offset &mem_offset,
+			const symbolic::bit_vector &bv,
+			region_model_context *ctxt)
+{
+  symbolic::memory_range mem_range
+    (mem_offset.get_cluster_region (),
+     symbolic_bit_range (mem_offset.get_bit_offset (),
+			 bv.get_size ()));
+  const svalue *sval_hint = nullptr;
+  if (auto *bv_sval = bv.dyn_cast_bit_vector_from_svalue ())
+    sval_hint = &bv_sval->get_svalue ();
+  if (check_memory_range_access (mem_range,
+				 access_direction::write,
+				 sval_hint,
+				 ctxt))
+    /* Bail out if any part of the access is invalid.  */
+    return;
+  m_store.set_bits (mem_range, bv,
+		    ctxt ? ctxt->get_uncertainty () : nullptr,
+		    *this);
+}
+
 /* Set the value of the region given by LHS_REG to the value given
    by RHS_SVAL.
    Use CTXT to report any warnings associated with writing to LHS_REG.  */
@@ -4017,16 +3968,16 @@ region_model::set_value (const region *lhs_reg, const svalue *rhs_sval,
   gcc_assert (rhs_sval);
 
   /* Setting the value of an empty region is a no-op.  */
-  if (lhs_reg->empty_p ())
+  if (lhs_reg->empty_p (*m_mgr))
     return;
 
   check_region_size (lhs_reg, rhs_sval, ctxt);
 
-  check_region_for_write (lhs_reg, rhs_sval, ctxt);
+  auto &bv_mgr = m_mgr->get_node_manager ().get_bit_vector_manager ();
+  auto &bv = bv_mgr.get_bit_vector_from_svalue (*rhs_sval);
 
-  m_store.set_value (m_mgr->get_store_manager(), lhs_reg, rhs_sval,
-		     ctxt ? ctxt->get_uncertainty () : nullptr,
-		     *this);
+  symbolic::memory_offset mem_offset = lhs_reg->get_memory_offset (*m_mgr);
+  write_to_memory_offset (mem_offset, bv, ctxt);
 }
 
 /* Set the value of the region given by LHS to the value given by RHS.  */
@@ -4053,361 +4004,16 @@ inform_about_expected_null_terminated_string_arg (const call_arg_details &ad)
 	  ad.m_arg_idx + 1, ad.m_called_fndecl);
 }
 
-/* A binding of a specific svalue at a concrete byte range.  */
-
-struct fragment
-{
-  fragment ()
-  : m_byte_range (0, 0), m_sval (nullptr)
-  {
-  }
-
-  fragment (const byte_range &bytes, const svalue *sval)
-    : m_byte_range (bytes), m_sval (sval)
-  {
-  }
-
-  static int cmp_ptrs (const void *p1, const void *p2)
-  {
-    const fragment *f1 = (const fragment *)p1;
-    const fragment *f2 = (const fragment *)p2;
-    return byte_range::cmp (f1->m_byte_range, f2->m_byte_range);
-  }
-
-  void
-  dump_to_pp (pretty_printer *pp) const
-  {
-    pp_string (pp, "fragment(");
-    m_byte_range.dump_to_pp (pp);
-    pp_string (pp, ", sval: ");
-    if (m_sval)
-      m_sval->dump_to_pp (pp, true);
-    else
-      pp_string (pp, "nullptr");
-    pp_string (pp, ")");
-  }
-
-  byte_range m_byte_range;
-  const svalue *m_sval;
-};
-
-/* Determine if there is a zero terminator somewhere in the
-   part of STRING_CST covered by BYTES (where BYTES is relative to the
-   start of the constant).
-
-   Return a tristate:
-   - true if there definitely is a zero byte, writing to *OUT_BYTES_READ
-   the number of bytes from that would be read, including the zero byte.
-   - false if there definitely isn't a zero byte
-   - unknown if we don't know.  */
-
-static tristate
-string_cst_has_null_terminator (tree string_cst,
-				const byte_range &bytes,
-				byte_offset_t *out_bytes_read)
-{
-  gcc_assert (bytes.m_start_byte_offset >= 0);
-
-  /* If we're beyond the string_cst, reads are unsuccessful.  */
-  if (tree cst_size = get_string_cst_size (string_cst))
-    if (TREE_CODE (cst_size) == INTEGER_CST)
-      if (bytes.m_start_byte_offset >= TREE_INT_CST_LOW (cst_size))
-	return tristate::unknown ();
-
-  /* Assume all bytes after TREE_STRING_LENGTH are zero.  This handles
-     the case where an array is initialized with a string_cst that isn't
-     as long as the array, where the remaining elements are
-     empty-initialized and thus zeroed.  */
-  if (bytes.m_start_byte_offset >= TREE_STRING_LENGTH (string_cst))
-    {
-      *out_bytes_read = 1;
-      return tristate (true);
-    }
-
-  /* Look for the first 0 byte within STRING_CST
-     from START_READ_OFFSET onwards.  */
-  const byte_offset_t num_bytes_to_search
-    = std::min<byte_offset_t> ((TREE_STRING_LENGTH (string_cst)
-				- bytes.m_start_byte_offset),
-			       bytes.m_size_in_bytes);
-  const char *start = (TREE_STRING_POINTER (string_cst)
-		       + bytes.m_start_byte_offset.slow ());
-  if (num_bytes_to_search >= 0)
-    if (const void *p = memchr (start, 0, bytes.m_size_in_bytes.slow ()))
-      {
-	*out_bytes_read = (const char *)p - start + 1;
-	return tristate (true);
-      }
-
-  *out_bytes_read = bytes.m_size_in_bytes;
-  return tristate (false);
-}
-
-static tristate
-svalue_byte_range_has_null_terminator (const svalue *sval,
-				       const byte_range &bytes,
-				       byte_offset_t *out_bytes_read,
-				       logger *logger);
-
-/* Determine if there is a zero terminator somewhere in the
-   part of SVAL covered by BYTES (where BYTES is relative to the svalue).
-
-   Return a tristate:
-   - true if there definitely is a zero byte, writing to *OUT_BYTES_READ
-   the number of bytes from that would be read, including the zero byte.
-   - false if there definitely isn't a zero byte
-   - unknown if we don't know.
-
-   Use LOGGER (if non-null) for any logging.  */
-
-static tristate
-svalue_byte_range_has_null_terminator_1 (const svalue *sval,
-					 const byte_range &bytes,
-					 byte_offset_t *out_bytes_read,
-					 logger *logger)
-{
-  if (bytes.m_start_byte_offset == 0
-      && sval->all_zeroes_p ())
-    {
-      /* The initial byte of an all-zeroes SVAL is a zero byte.  */
-      *out_bytes_read = 1;
-      return tristate (true);
-    }
-
-  switch (sval->get_kind ())
-    {
-    case SK_CONSTANT:
-      {
-	tree cst
-	  = as_a <const constant_svalue *> (sval)->get_constant ();
-	switch (TREE_CODE (cst))
-	  {
-	  case STRING_CST:
-	    return string_cst_has_null_terminator (cst, bytes, out_bytes_read);
-	  case INTEGER_CST:
-	    if (bytes.m_start_byte_offset == 0
-		&& integer_onep (TYPE_SIZE_UNIT (TREE_TYPE (cst))))
-	      {
-		/* Model accesses to the initial byte of a 1-byte
-		   INTEGER_CST.  */
-		*out_bytes_read = 1;
-		if (zerop (cst))
-		  return tristate (true);
-		else
-		  return tristate (false);
-	      }
-	    /* Treat any other access to an INTEGER_CST as unknown.  */
-	    return tristate::TS_UNKNOWN;
-
-	  default:
-	    break;
-	  }
-      }
-      break;
-
-    case SK_INITIAL:
-      {
-	const initial_svalue *initial_sval = (const initial_svalue *)sval;
-	const region *reg = initial_sval->get_region ();
-	if (const string_region *string_reg = reg->dyn_cast_string_region ())
-	  {
-	    tree string_cst = string_reg->get_string_cst ();
-	    return string_cst_has_null_terminator (string_cst,
-						   bytes,
-						   out_bytes_read);
-	  }
-	return tristate::TS_UNKNOWN;
-      }
-      break;
-
-    case SK_BITS_WITHIN:
-      {
-	const bits_within_svalue *bits_within_sval
-	  = (const bits_within_svalue *)sval;
-	byte_range bytes_within_inner (0, 0);
-	if (bits_within_sval->get_bits ().as_byte_range (&bytes_within_inner))
-	  {
-	    /* Consider e.g. looking for null terminator of
-	       bytes 2-4 of BITS_WITHIN(bytes 10-15 of inner_sval)
-
-	       This is equivalent to looking within bytes 12-14 of
-	       inner_sval. */
-	    const byte_offset_t start_byte_relative_to_inner
-	      = (bytes.m_start_byte_offset
-		 + bytes_within_inner.m_start_byte_offset);
-	    const byte_offset_t next_byte_relative_to_inner
-	      = (bytes.get_next_byte_offset ()
-		 + bytes_within_inner.m_start_byte_offset);
-	    if (next_byte_relative_to_inner > start_byte_relative_to_inner)
-	      {
-		const byte_range relative_to_inner
-		  (start_byte_relative_to_inner,
-		   next_byte_relative_to_inner - start_byte_relative_to_inner);
-		const svalue *inner_sval
-		  = bits_within_sval->get_inner_svalue ();
-		return svalue_byte_range_has_null_terminator (inner_sval,
-							      relative_to_inner,
-							      out_bytes_read,
-							      logger);
-	      }
-	  }
-      }
-      break;
-
-    default:
-      // TODO: it may be possible to handle other cases here.
-      break;
-    }
-  return tristate::TS_UNKNOWN;
-}
-
-/* Like svalue_byte_range_has_null_terminator_1, but add logging.  */
-
-static tristate
-svalue_byte_range_has_null_terminator (const svalue *sval,
-				       const byte_range &bytes,
-				       byte_offset_t *out_bytes_read,
-				       logger *logger)
-{
-  LOG_SCOPE (logger);
-  if (logger)
-    {
-      pretty_printer *pp = logger->get_printer ();
-      logger->start_log_line ();
-      bytes.dump_to_pp (pp);
-      logger->log_partial (" of sval: ");
-      sval->dump_to_pp (pp, true);
-      logger->end_log_line ();
-    }
-  tristate ts
-    = svalue_byte_range_has_null_terminator_1 (sval, bytes,
-					       out_bytes_read, logger);
-  if (logger)
-    {
-      pretty_printer *pp = logger->get_printer ();
-      logger->start_log_line ();
-      pp_printf (pp, "has null terminator: %s", ts.as_string ());
-      if (ts.is_true ())
-	{
-	  pp_string (pp, "; bytes read: ");
-	  pp_wide_int (pp, *out_bytes_read, SIGNED);
-	}
-      logger->end_log_line ();
-    }
-  return ts;
-}
-
-/* A frozen copy of a single base region's binding_cluster within a store,
-   optimized for traversal of the concrete parts in byte order.
-   This only captures concrete bindings, and is an implementation detail
-   of region_model::scan_for_null_terminator.  */
-
-class iterable_cluster
-{
-public:
-  iterable_cluster (const binding_cluster *cluster)
-  {
-    if (!cluster)
-      return;
-    for (auto iter : cluster->get_map ().get_concrete_bindings ())
-      {
-	const bit_range &bits = iter.first;
-	const svalue *sval = iter.second;
-
-	byte_range fragment_bytes (0, 0);
-	if (bits.as_byte_range (&fragment_bytes))
-	  m_fragments.safe_push (fragment (fragment_bytes, sval));
-      }
-    for (auto iter : cluster->get_map ().get_symbolic_bindings ())
-      m_symbolic_bindings.safe_push (iter);
-    m_fragments.qsort (fragment::cmp_ptrs);
-  }
-
-  bool
-  get_fragment_for_byte (byte_offset_t byte, fragment *out_frag) const
-  {
-    /* TODO: binary search rather than linear.  */
-    unsigned iter_idx;
-    for (iter_idx = 0; iter_idx < m_fragments.length (); iter_idx++)
-      {
-	if (m_fragments[iter_idx].m_byte_range.contains_p (byte))
-	{
-	  *out_frag = m_fragments[iter_idx];
-	  return true;
-	}
-      }
-    return false;
-  }
-
-  bool has_symbolic_bindings_p () const
-  {
-    return !m_symbolic_bindings.is_empty ();
-  }
-
-  void dump_to_pp (pretty_printer *pp) const
-  {
-    pp_string (pp, "iterable_cluster (fragments: [");
-    for (auto const &iter : &m_fragments)
-      {
-	if (&iter != m_fragments.begin ())
-	  pp_string (pp, ", ");
-	iter.dump_to_pp (pp);
-      }
-    pp_printf (pp, "], symbolic bindings: [");
-    for (auto const &iter : m_symbolic_bindings)
-      {
-	if (&iter != m_symbolic_bindings.begin ())
-	  pp_string (pp, ", ");
-	iter.m_region->dump_to_pp (pp, true);
-      }
-    pp_string (pp, "])");
-  }
-
-private:
-  auto_vec<fragment> m_fragments;
-  auto_vec<binding_map::symbolic_binding> m_symbolic_bindings;
-};
-
-/* Simulate reading the bytes at BYTES from BASE_REG.
-   Complain to CTXT about any issues with the read e.g. out-of-bounds.  */
-
-const svalue *
-region_model::get_store_bytes (const region *base_reg,
-			       const byte_range &bytes,
-			       region_model_context *ctxt) const
-{
-  /* Shortcut reading all of a string_region.  */
-  if (bytes.get_start_byte_offset () == 0)
-    if (const string_region *string_reg = base_reg->dyn_cast_string_region ())
-      if (bytes.m_size_in_bytes
-	  == TREE_STRING_LENGTH (string_reg->get_string_cst ()))
-	return m_mgr->get_or_create_initial_value (base_reg);
-
-  const svalue *index_sval
-    = m_mgr->get_or_create_int_cst (size_type_node,
-				    bytes.get_start_byte_offset ());
-  const region *offset_reg = m_mgr->get_offset_region (base_reg,
-						       NULL_TREE,
-						       index_sval);
-  const svalue *byte_size_sval
-    = m_mgr->get_or_create_int_cst (size_type_node, bytes.m_size_in_bytes);
-  const region *read_reg = m_mgr->get_sized_region (offset_reg,
-						    NULL_TREE,
-						    byte_size_sval);
-
-  /* Simulate reading those bytes from the store.  */
-  const svalue *sval = get_store_value (read_reg, ctxt);
-  return sval;
-}
-
 static tree
-get_tree_for_byte_offset (tree ptr_expr, byte_offset_t byte_offset)
+get_tree_for_byte_offset (tree ptr_expr, concrete_byte_offset byte_offset)
 {
   gcc_assert (ptr_expr);
   tree ptype = build_pointer_type_for_mode (char_type_node, ptr_mode, true);
-  return fold_build2 (MEM_REF,
-		      char_type_node,
-		      ptr_expr, wide_int_to_tree (ptype, byte_offset));
+  return fold_build2
+    (MEM_REF,
+     char_type_node,
+     ptr_expr,
+     make_integer_cst_from_integer (ptype, byte_offset.get_integer (), true));
 }
 
 /* Simulate a series of reads of REG until we find a 0 byte
@@ -4419,208 +4025,88 @@ get_tree_for_byte_offset (tree ptr_expr, byte_offset_t byte_offset)
    - any of the reads aren't within the bounds of the underlying base region
 
    Otherwise, return a svalue for the number of bytes read (strlen + 1),
-   and, if OUT_SVAL is non-NULL, write to *OUT_SVAL with an svalue
-   representing the content of REG up to and including the terminator.
-
-   Algorithm
-   =========
-
-   Get offset for first byte to read.
-   Find the binding (if any) that contains it.
-   Find the size in bits of that binding.
-   Round to the nearest byte (which way???)
-     Or maybe give up if we have a partial binding there.
-   Get the svalue from the binding.
-   Determine the strlen (if any) of that svalue.
-     Does it have a 0-terminator within it?
-      If so, we have a partial read up to and including that terminator
-       Read those bytes from the store; add to the result in the correct place.
-       Finish
-      If not, we have a full read of that svalue
-       Read those bytes from the store; add to the result in the correct place.
-       Update read/write offsets
-       Continue
-      If unknown:
-       Result is unknown
-       Finish
-*/
+   and, if OUT_BV is non-NULL, write to *OUT_BV with a bit_vector
+   representing the content of REG up to and including the terminator.  */
 
 const svalue *
-region_model::scan_for_null_terminator_1 (const region *reg,
-					  tree expr,
-					  const svalue **out_sval,
-					  region_model_context *ctxt) const
+region_model::
+scan_for_null_terminator_1 (const region *reg,
+			    tree expr,
+			    const symbolic::bit_vector **out_bv,
+			    region_model_context *ctxt) const
 {
   logger *logger = ctxt ? ctxt->get_logger () : nullptr;
 
-  region_offset offset = reg->get_offset (m_mgr);
-  if (offset.symbolic_p ())
+  auto sym_ptr = reg->get_pointer (*m_mgr);
+  auto &bc = m_store.get_bit_contents (sym_ptr.get_cluster_region (),
+				       get_baseline_state ());
+
+  auto &bv_mgr = m_mgr->get_node_manager ().get_bit_vector_manager ();
+
+  integer_with_unit<units::byte> conc_offset;
+  if (!concrete_from_symbolic (sym_ptr.get_byte_offset (), &conc_offset))
     {
-      if (out_sval)
-	*out_sval = get_store_value (reg, nullptr);
+      if (out_bv)
+	*out_bv = &bv_mgr.get_unknown_bits ();
       if (logger)
 	logger->log ("offset is symbolic");
       return m_mgr->get_or_create_unknown_svalue (size_type_node);
     }
-  byte_offset_t src_byte_offset;
-  if (!offset.get_concrete_byte_offset (&src_byte_offset))
+  string_scan scan = bc.scan_for_first_zero_byte (conc_offset);
+
+  if (scan.m_state == string_scan::state::cannot_scan)
     {
-      if (out_sval)
-	*out_sval = get_store_value (reg, nullptr);
-      if (logger)
-	logger->log ("can't get concrete byte offset");
-      return m_mgr->get_or_create_unknown_svalue (size_type_node);
-    }
-  const byte_offset_t initial_src_byte_offset = src_byte_offset;
-  byte_offset_t dst_byte_offset = 0;
-
-  const region *base_reg = reg->get_base_region ();
-
-  if (const string_region *str_reg = base_reg->dyn_cast_string_region ())
-    {
-      tree string_cst = str_reg->get_string_cst ();
-      if (src_byte_offset >= 0
-	  && src_byte_offset < TREE_STRING_LENGTH (string_cst)
-	  && wi::fits_shwi_p (src_byte_offset))
-	{
-	  HOST_WIDE_INT str_byte_offset = src_byte_offset.to_shwi ();
-	  const char *effective_start
-	    = TREE_STRING_POINTER (string_cst) + str_byte_offset;
-	  size_t effective_len
-	    = TREE_STRING_LENGTH (string_cst) - str_byte_offset;
-	  if (const void *p = memchr (effective_start, 0, effective_len))
-	    {
-	      size_t num_bytes_read
-		= (const char *)p - effective_start + 1;
-	      /* Simulate the read.  */
-	      byte_range bytes_to_read (0, num_bytes_read);
-	      const svalue *sval = get_store_bytes (reg, bytes_to_read, ctxt);
-	      if (out_sval)
-		*out_sval = sval;
-	      if (logger)
-		logger->log ("using string_cst");
-	      return m_mgr->get_or_create_int_cst (size_type_node,
-						   num_bytes_read);
-	    }
-	}
-    }
-  const binding_cluster *cluster = m_store.get_cluster (base_reg);
-  iterable_cluster c (cluster);
-  if (logger)
-    {
-      pretty_printer *pp = logger->get_printer ();
-      logger->start_log_line ();
-      c.dump_to_pp (pp);
-      logger->end_log_line ();
-    }
-
-  concrete_binding_map result;
-
-  while (1)
-    {
-      fragment f;
-      if (c.get_fragment_for_byte (src_byte_offset, &f))
-	{
-	  if (logger)
-	    {
-	      logger->start_log_line ();
-	      pretty_printer *pp = logger->get_printer ();
-	      pp_printf (pp, "src_byte_offset: ");
-	      pp_wide_int (pp, src_byte_offset, SIGNED);
-	      pp_string (pp, ": ");
-	      f.dump_to_pp (pp);
-	      logger->end_log_line ();
-	    }
-	  gcc_assert (f.m_byte_range.contains_p (src_byte_offset));
-	  /* src_byte_offset and f.m_byte_range are both expressed relative to
-	     the base region.
-	     Convert to a byte_range relative to the svalue.  */
-	  const byte_range bytes_relative_to_svalue
-	    (src_byte_offset - f.m_byte_range.get_start_byte_offset (),
-	     f.m_byte_range.get_next_byte_offset () - src_byte_offset);
-	  byte_offset_t fragment_bytes_read;
-	  tristate is_terminated
-	    = svalue_byte_range_has_null_terminator (f.m_sval,
-						     bytes_relative_to_svalue,
-						     &fragment_bytes_read,
-						     logger);
-	  if (is_terminated.is_unknown ())
-	    {
-	      if (out_sval)
-		*out_sval = get_store_value (reg, nullptr);
-	      return m_mgr->get_or_create_unknown_svalue (size_type_node);
-	    }
-
-	  /* Simulate reading those bytes from the store.  */
-	  byte_range bytes_to_read (src_byte_offset, fragment_bytes_read);
-	  const svalue *sval = get_store_bytes (base_reg, bytes_to_read, ctxt);
-	  check_for_poison (sval, expr, nullptr, ctxt);
-
-	  if (out_sval)
-	    {
-	      byte_range bytes_to_write (dst_byte_offset, fragment_bytes_read);
-	      result.insert (bytes_to_write, sval);
-	    }
-
-	  src_byte_offset += fragment_bytes_read;
-	  dst_byte_offset += fragment_bytes_read;
-
-	  if (is_terminated.is_true ())
-	    {
-	      if (out_sval)
-		*out_sval = m_mgr->get_or_create_compound_svalue (NULL_TREE,
-								  std::move (result));
-	      if (logger)
-		logger->log ("got terminator");
-	      return m_mgr->get_or_create_int_cst (size_type_node,
-						   dst_byte_offset);
-	    }
-	}
-      else
-	break;
-    }
-
-  /* No binding for this base_region, or no binding at src_byte_offset
-     (or a symbolic binding).  */
-
-  if (c.has_symbolic_bindings_p ())
-    {
-      if (out_sval)
-	*out_sval = get_store_value (reg, nullptr);
-      if (logger)
-	logger->log ("got symbolic binding");
+      if (out_bv)
+	*out_bv = &bv_mgr.get_unknown_bits ();
       return m_mgr->get_or_create_unknown_svalue (size_type_node);
     }
 
-  /* TODO: the various special-cases seen in
-     region_model::get_store_value.  */
+  auto &byte_mgr = m_mgr->get_node_manager ().get_scalars ().get_bytes ();
 
-  /* Simulate reading from this byte, then give up.  */
-  byte_range bytes_to_read (src_byte_offset, 1);
-  const svalue *sval = get_store_bytes (base_reg, bytes_to_read, ctxt);
-  tree byte_expr
-    = (expr
-       ? get_tree_for_byte_offset (expr,
-				   src_byte_offset - initial_src_byte_offset)
-       : NULL_TREE);
-  check_for_poison (sval, byte_expr, nullptr, ctxt);
-  if (base_reg->can_have_initial_svalue_p ())
+  /* If we ran into a problem, then don't trust the bit_vector or the
+     bytes read: provide "unknown" for both.  */
+  if (scan.m_state == string_scan::state::found_poison)
     {
-      if (out_sval)
-	*out_sval = get_store_value (reg, nullptr);
+      /* Simulate reading from the bad byte to trigger a warning,
+	 then give up.  */
+      symbolic::pointer bad_byte_ptr (sym_ptr.get_cluster_region (),
+				      symbolic_from_concrete (scan.m_byte_offset,
+							      byte_mgr));
+      tree bad_byte_expr
+	= (expr
+	   ? get_tree_for_byte_offset (expr, scan.m_byte_offset)
+	   : NULL_TREE);
+      read_bytes (bad_byte_ptr,
+		  bad_byte_expr,
+		  byte_mgr.get_concrete (1_byte),
+		  ctxt);
+      if (out_bv)
+	*out_bv = &bv_mgr.get_unknown_bits ();
       return m_mgr->get_or_create_unknown_svalue (size_type_node);
     }
-  else
-    return nullptr;
+
+  /* Simulate accessing the bytes read, which ought to trigger
+     any warnings (out-of-bounds, uninit, etc).  */
+  // number of bytes read == offset of last byte read + 1:
+  concrete_byte_size num_bytes_read = scan.m_byte_offset + 1_byte - conc_offset;
+  auto &bv = read_bytes (sym_ptr, expr,
+			 byte_mgr.get_concrete (num_bytes_read),
+			 ctxt);
+  if (out_bv)
+    *out_bv = &bv;
+
+  return m_mgr->get_or_create_int_cst (size_type_node,
+				       num_bytes_read.as_unsigned_long ());
 }
 
 /* Like region_model::scan_for_null_terminator_1, but add logging.  */
 
 const svalue *
-region_model::scan_for_null_terminator (const region *reg,
-					tree expr,
-					const svalue **out_sval,
-					region_model_context *ctxt) const
+region_model::
+scan_for_null_terminator (const region *reg,
+			  tree expr,
+			  const symbolic::bit_vector **out_bv,
+			  region_model_context *ctxt) const
 {
   logger *logger = ctxt ? ctxt->get_logger () : nullptr;
   LOG_SCOPE (logger);
@@ -4632,11 +4118,12 @@ region_model::scan_for_null_terminator (const region *reg,
       reg->dump_to_pp (pp, true);
       logger->end_log_line ();
     }
-  if (out_sval)
-    *out_sval = nullptr;
-  const svalue *sval = scan_for_null_terminator_1 (reg, expr, out_sval, ctxt);
-  if (sval && out_sval)
-    gcc_assert (*out_sval);
+  if (out_bv)
+    *out_bv = nullptr;
+  const svalue *sval
+    = scan_for_null_terminator_1 (reg, expr, out_bv, ctxt);
+  if (sval && out_bv)
+    gcc_assert (*out_bv);
   if (logger)
     {
       pretty_printer *pp = logger->get_printer ();
@@ -4647,12 +4134,12 @@ region_model::scan_for_null_terminator (const region *reg,
       else
 	pp_printf (pp, "NULL");
       logger->end_log_line ();
-      if (out_sval)
+      if (out_bv)
 	{
 	  logger->start_log_line ();
 	  logger->log_partial ("content result: ");
-	  if (*out_sval)
-	    (*out_sval)->dump_to_pp (pp, true);
+	  if (*out_bv)
+	    (*out_bv)->dump_to_pp (pp);
 	  else
 	    pp_printf (pp, "NULL");
 	  logger->end_log_line ();
@@ -4704,18 +4191,20 @@ region_model::check_for_null_terminated_string_arg (const call_details &cd,
    (including the null terminator) if INCLUDE_TERMINATOR is true, or strlen
    of the buffer (not including the null terminator) if it is false.
 
-   Also, when returning an svalue, if OUT_SVAL is non-nullptr, write to
-   *OUT_SVAL with an svalue representing the content of the buffer up to
+   Also, when returning an svalue, if OUT_BV is non-nullptr, write to
+   *OUT_BV with a bit_vector representing the content of the buffer up to
    and including the terminator.
 
    TODO: we should also complain if:
    - the pointer is NULL (or could be).  */
 
 const svalue *
-region_model::check_for_null_terminated_string_arg (const call_details &cd,
-						    unsigned arg_idx,
-						    bool include_terminator,
-						    const svalue **out_sval) const
+region_model::
+check_for_null_terminated_string_arg (const call_details &cd,
+				      unsigned arg_idx,
+				      bool include_terminator,
+				      const symbolic::bit_vector **out_bv)
+  const
 {
   class null_terminator_check_event : public custom_event
   {
@@ -4817,11 +4306,11 @@ region_model::check_for_null_terminated_string_arg (const call_details &cd,
   if (const svalue *num_bytes_read_sval
       = scan_for_null_terminator (buf_reg,
 				  cd.get_arg_tree (arg_idx),
-				  out_sval,
+				  out_bv,
 				  &my_ctxt))
     {
-      if (out_sval)
-	gcc_assert (*out_sval);
+      if (out_bv)
+	gcc_assert (*out_bv);
       if (include_terminator)
 	return num_bytes_read_sval;
       else
@@ -4843,28 +4332,15 @@ region_model::check_for_null_terminated_string_arg (const call_details &cd,
 void
 region_model::clobber_region (const region *reg)
 {
-  m_store.clobber_region (m_mgr->get_store_manager(), reg);
+  m_store.clobber_region (reg, get_baseline_state (), *m_mgr);
 }
 
-/* Remove any bindings for REG within the store.  */
+/* Remove any bindings for CLUSTER_REG within the store.  */
 
 void
-region_model::purge_region (const region *reg)
+region_model::purge_cluster_region (const cluster_region &cluster_reg)
 {
-  m_store.purge_region (m_mgr->get_store_manager(), reg);
-}
-
-/* Fill REG with SVAL.
-   Use CTXT to report any warnings associated with the write
-   (e.g. out-of-bounds).  */
-
-void
-region_model::fill_region (const region *reg,
-			   const svalue *sval,
-			   region_model_context *ctxt)
-{
-  check_region_for_write (reg, nullptr, ctxt);
-  m_store.fill_region (m_mgr->get_store_manager(), reg, sval);
+  m_store.purge_cluster_region (cluster_reg);
 }
 
 /* Zero-fill REG.
@@ -4875,43 +4351,52 @@ void
 region_model::zero_fill_region (const region *reg,
 				region_model_context *ctxt)
 {
-  check_region_for_write (reg, nullptr, ctxt);
-  m_store.zero_fill_region (m_mgr->get_store_manager(), reg);
+  auto mem_range = reg->get_memory_range (*m_mgr);
+  if (mem_range.get_size ().is_zero_p ())
+    return;
+  auto &bv_mgr = m_mgr->get_node_manager ().get_bit_vector_manager ();
+  auto &all_zeros = bv_mgr.get_all_zeros (mem_range.get_size ());
+  write_to_memory_offset
+    (symbolic::memory_offset (mem_range.get_cluster_region (),
+			      mem_range.get_start_offset ()),
+     all_zeros,
+     ctxt);
 }
 
-/* Copy NUM_BYTES_SVAL of SVAL to DEST_REG.
+/* Copy BYTES to DEST_SYM_PTR.
    Use CTXT to report any warnings associated with the copy
    (e.g. out-of-bounds writes).  */
 
 void
-region_model::write_bytes (const region *dest_reg,
-			   const svalue *num_bytes_sval,
-			   const svalue *sval,
+region_model::write_bytes (symbolic::pointer dest_sym_ptr,
+			   const symbolic::bit_vector &bytes,
 			   region_model_context *ctxt)
 {
-  const region *sized_dest_reg
-    = m_mgr->get_sized_region (dest_reg, NULL_TREE, num_bytes_sval);
-  set_value (sized_dest_reg, sval, ctxt);
+  symbolic::memory_offset mem_offset (dest_sym_ptr.get_cluster_region (),
+				      bits_from_bytes (dest_sym_ptr.get_byte_offset ()));
+  write_to_memory_offset (mem_offset, bytes, ctxt);
 }
 
-/* Read NUM_BYTES_SVAL from SRC_REG.
+/* Read NUM_BYTES bytes from SRC_SYM_PTR.
    Use CTXT to report any warnings associated with the copy
    (e.g. out-of-bounds reads, copying of uninitialized values, etc).  */
 
-const svalue *
-region_model::read_bytes (const region *src_reg,
+const symbolic::bit_vector &
+region_model::read_bytes (symbolic::pointer src_sym_ptr,
 			  tree src_ptr_expr,
-			  const svalue *num_bytes_sval,
+			  const symbolic_byte_size &num_bytes,
 			  region_model_context *ctxt) const
 {
-  if (num_bytes_sval->get_kind () == SK_UNKNOWN)
-    return m_mgr->get_or_create_unknown_svalue (NULL_TREE);
-  const region *sized_src_reg
-    = m_mgr->get_sized_region (src_reg, NULL_TREE, num_bytes_sval);
-  const svalue *src_contents_sval = get_store_value (sized_src_reg, ctxt);
-  check_for_poison (src_contents_sval, src_ptr_expr,
-		    sized_src_reg, ctxt);
-  return src_contents_sval;
+  auto &bv_mgr = m_mgr->get_node_manager ().get_bit_vector_manager ();
+  if (auto *from_val = num_bytes.dyn_cast_scalar_from_svalue ())
+    {
+      if (from_val->get_svalue ().get_kind () == SK_UNKNOWN)
+	return bv_mgr.get_unknown_bytes (num_bytes);
+    }
+  symbolic::memory_range src_mem_range (src_sym_ptr, num_bytes);
+  auto &bytes = get_store_bits (src_mem_range, ctxt);
+  check_bytes_for_poison (bytes, src_sym_ptr, src_ptr_expr, ctxt);
+  return bytes;
 }
 
 /* Copy NUM_BYTES_SVAL bytes from SRC_REG to DEST_REG.
@@ -4920,15 +4405,16 @@ region_model::read_bytes (const region *src_reg,
    etc).  */
 
 void
-region_model::copy_bytes (const region *dest_reg,
-			  const region *src_reg,
+region_model::copy_bytes (symbolic::pointer dest_sym_ptr,
+			  symbolic::pointer src_sym_ptr,
 			  tree src_ptr_expr,
-			  const svalue *num_bytes_sval,
+			  const symbolic_byte_size &num_bytes,
 			  region_model_context *ctxt)
 {
-  const svalue *data_sval
-    = read_bytes (src_reg, src_ptr_expr, num_bytes_sval, ctxt);
-  write_bytes (dest_reg, num_bytes_sval, data_sval, ctxt);
+  if (num_bytes.is_zero_p ())
+    return;
+  auto &bytes = read_bytes (src_sym_ptr, src_ptr_expr, num_bytes, ctxt);
+  write_bytes (dest_sym_ptr, bytes, ctxt);
 }
 
 /* Mark REG as having unknown content.  */
@@ -4937,11 +4423,61 @@ void
 region_model::mark_region_as_unknown (const region *reg,
 				      uncertainty_t *uncertainty)
 {
-  svalue_set maybe_live_values;
-  m_store.mark_region_as_unknown (m_mgr->get_store_manager(), reg,
-				  uncertainty, &maybe_live_values);
-  m_store.on_maybe_live_values (*m_mgr->get_store_manager (),
-				maybe_live_values);
+  m_store.mark_region_as_unknown (reg, uncertainty, *this);
+}
+
+/* Conjure a new new bit_contents for the effect of STMT on CLUSTER_REG
+   and update the region in the store accordingly.  */
+
+void
+region_model::mark_region_as_conjured (const cluster_region &cluster_reg,
+				       const gimple &stmt,
+				       region_model_context *ctxt)
+{
+  m_store.mark_region_as_conjured (cluster_reg,
+				   get_baseline_state (),
+				   stmt,
+				   conjured_purge (this, ctxt));
+}
+
+bool
+equal_bit_vectors_p (const svalue &lhs,
+		     const svalue &rhs,
+		     const region_model_manager &rmm)
+{
+  auto &bv_mgr = rmm.get_node_manager ().get_bit_vector_manager ();
+  auto &lhs_bv = bv_mgr.get_bit_vector_from_svalue (lhs);
+  auto &rhs_bv = bv_mgr.get_bit_vector_from_svalue (rhs);
+
+  // TODO: not necessarily true e.g. if contains unknown bits
+  return &lhs_bv == &rhs_bv;
+}
+
+const svalue *
+region_model::canonicalize_svalue_for_constraint (const svalue *sval) const
+{
+  /* Unwrap any unmergeable values.  */
+  sval = sval->unwrap_any_unmergeable ();
+
+  // Canonicalize pointers involved in constraints to use (void *)
+  if (sval->get_type () && POINTER_TYPE_P (sval->get_type ()))
+    sval = get_manager ()->get_or_create_cast (ptr_type_node, sval);
+  if (auto *sym_ptr = sval->maybe_get_symbolic_pointer ())
+    sval = get_manager ()->get_ptr_svalue (ptr_type_node, *sym_ptr);
+
+  return sval;
+}
+
+/* Predicate for guarding against infinite recursion in eval_condition,
+   preventing a case where we cycle between canonicalization that adds
+   a cast and folding that tries to remove the cast.  */
+
+bool
+region_model::
+can_recurse_eval_condition_p (const unaryop_svalue *unary_op) const
+{
+  return (canonicalize_svalue_for_constraint (unary_op->get_arg ())
+	  != unary_op);
 }
 
 /* Determine what is known about the condition "LHS_SVAL OP RHS_SVAL" within
@@ -4963,11 +4499,11 @@ region_model::eval_condition (const svalue *lhs,
 
   /* See what we know based on the values.  */
 
-  /* Unwrap any unmergeable values.  */
-  lhs = lhs->unwrap_any_unmergeable ();
-  rhs = rhs->unwrap_any_unmergeable ();
+  lhs = canonicalize_svalue_for_constraint (lhs);
+  rhs = canonicalize_svalue_for_constraint (rhs);
 
-  if (lhs == rhs)
+  if (lhs == rhs
+      || equal_bit_vectors_p (*lhs, *rhs, *get_manager ()))
     {
       /* If we have the same svalue, then we have equality
 	 (apart from NaN-handling).
@@ -4995,12 +4531,14 @@ region_model::eval_condition (const svalue *lhs,
 	}
     }
 
-  /* If we have a pair of region_svalues, compare them.  */
-  if (const region_svalue *lhs_ptr = lhs->dyn_cast_region_svalue ())
-    if (const region_svalue *rhs_ptr = rhs->dyn_cast_region_svalue ())
+  /* If we have a pair of pointer_svalues, compare them.  */
+  if (auto *lhs_sym_ptr = lhs->maybe_get_symbolic_pointer ())
+    if (auto *rhs_sym_ptr = rhs->maybe_get_symbolic_pointer ())
       {
-	tristate res = region_svalue::eval_condition (lhs_ptr, op, rhs_ptr,
-						      *this);
+	tristate res = symbolic::pointer::eval_condition (*lhs_sym_ptr,
+							  op,
+							  *rhs_sym_ptr,
+							  *this);
 	if (res.is_known ())
 	  return res;
 	/* Otherwise, only known through constraints.  */
@@ -5024,12 +4562,9 @@ region_model::eval_condition (const svalue *lhs,
   if (const constant_svalue *cst_rhs = rhs->dyn_cast_constant_svalue ())
     if (zerop (cst_rhs->get_constant ()))
       {
-	if (const region_svalue *ptr = lhs->dyn_cast_region_svalue ())
+	if (const pointer_svalue *ptr = lhs->dyn_cast_pointer_svalue ())
 	  {
-	    /* A region_svalue is a non-NULL pointer, except in certain
-	       special cases (see the comment for region::non_null_p).  */
-	    const region *pointee = ptr->get_pointee ();
-	    if (pointee->non_null_p ())
+	    if (ptr->non_null_p ())
 	      {
 		switch (op)
 		  {
@@ -5080,16 +4615,16 @@ region_model::eval_condition (const svalue *lhs,
   /* Handle rejection of equality for comparisons of the initial values of
      "external" values (such as params) with the address of locals.  */
   if (const initial_svalue *init_lhs = lhs->dyn_cast_initial_svalue ())
-    if (const region_svalue *rhs_ptr = rhs->dyn_cast_region_svalue ())
+    if (auto *sym_ptr = rhs->maybe_get_symbolic_pointer ())
       {
-	tristate res = compare_initial_and_pointer (init_lhs, rhs_ptr);
+	tristate res = compare_initial_and_pointer (init_lhs, *sym_ptr);
 	if (res.is_known ())
 	  return res;
       }
   if (const initial_svalue *init_rhs = rhs->dyn_cast_initial_svalue ())
-    if (const region_svalue *lhs_ptr = lhs->dyn_cast_region_svalue ())
+    if (auto *sym_ptr = lhs->maybe_get_symbolic_pointer ())
       {
-	tristate res = compare_initial_and_pointer (init_rhs, lhs_ptr);
+	tristate res = compare_initial_and_pointer (init_rhs, *sym_ptr);
 	if (res.is_known ())
 	  return res;
       }
@@ -5169,16 +4704,20 @@ region_model::eval_condition (const svalue *lhs,
 	  }
     }
 
-  /* Attempt to unwrap cast if there is one, and the types match.  */
+  /* Attempt to unwrap cast if there is one, and the types match.
+     Don't do it if the cast is due to the canonicalization above.  */
   tree lhs_type = lhs->get_type ();
   tree rhs_type = rhs->get_type ();
   if (lhs_type && rhs_type)
   {
+    const bool types_match_p = types_compatible_p (lhs_type, rhs_type);
     const unaryop_svalue *lhs_un_op = dyn_cast <const unaryop_svalue *> (lhs);
     const unaryop_svalue *rhs_un_op = dyn_cast <const unaryop_svalue *> (rhs);
     if (lhs_un_op && CONVERT_EXPR_CODE_P (lhs_un_op->get_op ())
 	&& rhs_un_op && CONVERT_EXPR_CODE_P (rhs_un_op->get_op ())
-	&& lhs_type == rhs_type)
+	&& types_match_p
+	&& (can_recurse_eval_condition_p (lhs_un_op)
+	    || can_recurse_eval_condition_p (rhs_un_op)))
       {
 	tristate res = eval_condition (lhs_un_op->get_arg (),
 				       op,
@@ -5187,14 +4726,16 @@ region_model::eval_condition (const svalue *lhs,
 	  return res;
       }
     else if (lhs_un_op && CONVERT_EXPR_CODE_P (lhs_un_op->get_op ())
-	     && lhs_type == rhs_type)
+	     && types_match_p
+	     && can_recurse_eval_condition_p (lhs_un_op))
       {
 	tristate res = eval_condition (lhs_un_op->get_arg (), op, rhs);
 	if (res.is_known ())
 	  return res;
       }
     else if (rhs_un_op && CONVERT_EXPR_CODE_P (rhs_un_op->get_op ())
-	     && lhs_type == rhs_type)
+	     && types_match_p
+	     && can_recurse_eval_condition_p (rhs_un_op))
       {
 	tristate res = eval_condition (lhs, op, rhs_un_op->get_arg ());
 	if (res.is_known ())
@@ -5214,13 +4755,11 @@ region_model::eval_condition (const svalue *lhs,
 
 tristate
 region_model::compare_initial_and_pointer (const initial_svalue *init,
-					    const region_svalue *ptr) const
+					   const symbolic::pointer &ptr) const
 {
-  const region *pointee = ptr->get_pointee ();
-
   /* If we have a pointer to something within a stack frame, it can't be the
      initial value of a param.  */
-  if (pointee->maybe_get_frame_region ())
+  if (ptr.get_cluster_region ().maybe_get_frame_region ())
     if (init->initial_value_of_param_p ())
       return tristate::TS_FALSE;
 
@@ -5244,6 +4783,13 @@ is_positive_svalue (const svalue *sval)
   if (const unaryop_svalue *un_op = dyn_cast <const unaryop_svalue *> (sval))
     return CONVERT_EXPR_CODE_P (un_op->get_op ()) && TYPE_UNSIGNED (type)
 	   && is_positive_svalue (un_op->get_arg ());
+
+  if (const binop_svalue *bin_op = dyn_cast <const binop_svalue *> (sval))
+    if (bin_op->get_op () == MULT_EXPR)
+      /* (definitely +ve * definitely +ve) == definitely +ve.  */
+      return (is_positive_svalue (bin_op->get_arg0 ())
+	      && is_positive_svalue (bin_op->get_arg1 ()));
+
   return TYPE_UNSIGNED (type);
 }
 
@@ -5518,6 +5064,9 @@ region_model::add_constraint (const svalue *lhs,
 	}
     }
 
+  lhs = canonicalize_svalue_for_constraint (lhs);
+  rhs = canonicalize_svalue_for_constraint (rhs);
+
   tristate t_cond = eval_condition (lhs, op, rhs);
 
   /* If we already have the condition, do nothing.  */
@@ -5557,8 +5106,8 @@ region_model::add_constraint (const svalue *lhs,
      the case where REGION is heap-allocated and thus could be NULL).  */
   if (tree rhs_cst = rhs->maybe_get_constant ())
     if (op == EQ_EXPR && zerop (rhs_cst))
-      if (const region_svalue *region_sval = lhs->dyn_cast_region_svalue ())
-	unset_dynamic_extents (region_sval->get_pointee ());
+      if (auto *sym_ptr = lhs->maybe_get_symbolic_pointer ())
+	unset_dynamic_extents (&sym_ptr->get_cluster_region ());
 
   return true;
 }
@@ -5600,6 +5149,31 @@ region_model::eval_condition (tree lhs,
   return eval_condition (get_rvalue (lhs, ctxt), op, get_rvalue (rhs, ctxt));
 }
 
+/* Convert EXPR to ORIG_TYPE.
+
+   If EXPR is of RECORD_TYPE, then detect the case where the initial field
+   is of ORIG_TYPE (or we have a chain of such initial fields ending in
+   ORIG_TYPE), and return a COMPONENT_REF accessing the field.
+
+   Otherwise, return a NOP_EXPR for a cast.  */
+
+static tree
+convert_to_type (tree orig_type, tree expr)
+{
+  for (tree iter_expr = expr;
+       TREE_CODE (TREE_TYPE (iter_expr)) == RECORD_TYPE;
+       )
+    {
+      tree initial_field = TYPE_FIELDS (TREE_TYPE (iter_expr));
+      iter_expr = build3 (COMPONENT_REF,
+			  TREE_TYPE (initial_field),
+			  iter_expr, initial_field, NULL_TREE);
+      if (types_compatible_p (TREE_TYPE (iter_expr), orig_type))
+	return iter_expr;
+    }
+  return build1 (NOP_EXPR, orig_type, expr);
+}
+
 /* Implementation of region_model::get_representative_path_var.
    Attempt to return a path_var that represents SVAL, or return NULL_TREE.
    Use VISITED to prevent infinite mutual recursion with the overload for
@@ -5607,7 +5181,7 @@ region_model::eval_condition (tree lhs,
 
 path_var
 region_model::get_representative_path_var_1 (const svalue *sval,
-					     svalue_set *visited,
+					     value_set *visited,
 					     logger *logger) const
 {
   gcc_assert (sval);
@@ -5622,50 +5196,39 @@ region_model::get_representative_path_var_1 (const svalue *sval,
     }
   visited->add (sval);
 
-  /* Handle casts by recursion into get_representative_path_var.  */
+  /* Gather candidates.  */
+  auto_vec<path_var> pvs;
+
+  /* Consider casts.  */
   if (const svalue *cast_sval = sval->maybe_undo_cast ())
     {
       path_var result = get_representative_path_var (cast_sval, visited,
 						     logger);
       tree orig_type = sval->get_type ();
-      /* If necessary, wrap the result in a cast.  */
+      /* If necessary, wrap the result in a cast, or in a field lookup.  */
       if (result.m_tree && orig_type)
-	result.m_tree = build1 (NOP_EXPR, orig_type, result.m_tree);
-      return result;
+	result.m_tree = convert_to_type (orig_type, result.m_tree);
+      if (result)
+	pvs.safe_push (result);
     }
 
-  auto_vec<path_var> pvs;
   m_store.get_representative_path_vars (this, visited, sval, logger, &pvs);
 
   if (tree cst = sval->maybe_get_constant ())
     pvs.safe_push (path_var (cst, 0));
 
   /* Handle string literals and various other pointers.  */
-  if (const region_svalue *ptr_sval = sval->dyn_cast_region_svalue ())
-    {
-      const region *reg = ptr_sval->get_pointee ();
-      if (path_var pv = get_representative_path_var (reg, visited, logger))
-	return path_var (build1 (ADDR_EXPR,
-				 sval->get_type (),
-				 pv.m_tree),
-			 pv.m_stack_depth);
-    }
+  if (auto *sym_ptr = sval->maybe_get_symbolic_pointer ())
+    if (sym_ptr->zero_offset_p ())
+      {
+	auto &reg = sym_ptr->get_cluster_region ();
+	if (path_var pv = get_representative_path_var (&reg, visited, logger))
+	  pvs.safe_push (path_var (build1 (ADDR_EXPR,
+					   sval->get_type (),
+					   pv.m_tree),
+				   pv.m_stack_depth));
+      }
 
-  /* If we have a sub_svalue, look for ways to represent the parent.  */
-  if (const sub_svalue *sub_sval = sval->dyn_cast_sub_svalue ())
-    {
-      const svalue *parent_sval = sub_sval->get_parent ();
-      const region *subreg = sub_sval->get_subregion ();
-      if (path_var parent_pv
-	    = get_representative_path_var (parent_sval, visited, logger))
-	if (const field_region *field_reg = subreg->dyn_cast_field_region ())
-	  return path_var (build3 (COMPONENT_REF,
-				   sval->get_type (),
-				   parent_pv.m_tree,
-				   field_reg->get_field (),
-				   NULL_TREE),
-			   parent_pv.m_stack_depth);
-    }
 
   /* Handle binops.  */
   if (const binop_svalue *binop_sval = sval->dyn_cast_binop_svalue ())
@@ -5675,10 +5238,69 @@ region_model::get_representative_path_var_1 (const svalue *sval,
       if (path_var rhs_pv
 	  = get_representative_path_var (binop_sval->get_arg1 (), visited,
 					 logger))
-	return path_var (build2 (binop_sval->get_op (),
-				 sval->get_type (),
-				 lhs_pv.m_tree, rhs_pv.m_tree),
-			 lhs_pv.m_stack_depth);
+	pvs.safe_push (path_var (build2 (binop_sval->get_op (),
+					 sval->get_type (),
+					 lhs_pv.m_tree, rhs_pv.m_tree),
+				 lhs_pv.m_stack_depth));
+
+  /* Handle bit vectors.  */
+  if (const auto *bv_sval = sval->dyn_cast_svalue_from_bit_vector ())
+    {
+      const auto &bv = bv_sval->get_bit_vector ();
+      if (const auto *sval_bv = bv.dyn_cast_bit_vector_from_svalue ())
+	{
+	  path_var result
+	    = get_representative_path_var (&sval_bv->get_svalue (),
+					   visited,
+					   logger);
+	  tree orig_type = sval->get_type ();
+	  /* If necessary, wrap the result in a cast.  */
+	  if (result.m_tree && orig_type)
+	    result.m_tree = build1 (NOP_EXPR, orig_type, result.m_tree);
+	  if (result)
+	    pvs.safe_push (result);
+	}
+      if (const auto *cropped_bv = bv.dyn_cast_cropped_bit_vector ())
+	{
+	  auto &uncropped_bv = cropped_bv->get_uncropped_bit_vector ();
+	  if (auto *from_sval = uncropped_bv.dyn_cast_bit_vector_from_svalue ())
+	    if (auto *init_sval = from_sval->get_svalue ().dyn_cast_initial_svalue ())
+	      {
+		symbolic_bit_range uncropped_bit_range
+		  = cropped_bv->get_uncropped_bits_to_use ();
+		if (const region *reg
+		    = maybe_get_subregion_for_symbolic_bit_range (*init_sval->get_region (),
+								  sval->get_type (),
+								  uncropped_bit_range))
+		  if (path_var result = get_representative_path_var (reg,
+								     visited,
+								     logger))
+		    pvs.safe_push (result);
+	      }
+	}
+      if (const auto *bv_from_ubc = bv.dyn_cast_bit_vector_from_ubc ())
+	if (auto *baseline_bc
+	      = bv_from_ubc->get_bit_contents ().dyn_cast_baseline_bit_contents ())
+	  {
+	    /* Are the bits implicitly live due to the region
+	       being untouched?  */
+	    const cluster_region *cluster_reg
+	      = baseline_bc->get_baseline_key ().m_cluster_reg;
+	    symbolic::memory_range mem_range (*cluster_reg,
+					      bv_from_ubc->get_bit_range ());
+	    if (&m_store.get_bits (mem_range, get_baseline_state ())
+		== bv_from_ubc)
+		if (const region *reg
+		      = maybe_get_subregion_for_symbolic_bit_range
+			  (*cluster_reg,
+			   sval->get_type (),
+			   bv_from_ubc->get_bit_range ()))
+		  if (path_var result = get_representative_path_var (reg,
+								     visited,
+								     logger))
+		    pvs.safe_push (result);
+	  }
+    }
 
   if (pvs.length () < 1)
     return path_var (NULL_TREE, 0);
@@ -5697,7 +5319,7 @@ region_model::get_representative_path_var_1 (const svalue *sval,
 
 path_var
 region_model::get_representative_path_var (const svalue *sval,
-					   svalue_set *visited,
+					   value_set *visited,
 					   logger *logger) const
 {
   if (sval == nullptr)
@@ -5716,9 +5338,9 @@ region_model::get_representative_path_var (const svalue *sval,
 
   path_var result = get_representative_path_var_1 (sval, visited, logger);
 
-  /* Verify that the result has the same type as SVAL, if any.  */
+  /* Verify that the result has compatible type with SVAL, if any.  */
   if (result.m_tree && orig_type)
-    gcc_assert (TREE_TYPE (result.m_tree) == orig_type);
+    gcc_assert (types_compatible_p (TREE_TYPE (result.m_tree), orig_type));
 
   if (logger)
     {
@@ -5745,8 +5367,27 @@ region_model::get_representative_path_var (const svalue *sval,
 tree
 region_model::get_representative_tree (const svalue *sval, logger *logger) const
 {
-  svalue_set visited;
+  value_set visited;
   tree expr = get_representative_path_var (sval, &visited, logger).m_tree;
+
+  /* Strip off any top-level casts.  */
+  while (expr && TREE_CODE (expr) == NOP_EXPR)
+    expr = TREE_OPERAND (expr, 0);
+
+  expr = fixup_tree_for_diagnostic (expr);
+
+  /* The fixup can add a cast; strip it too.  */
+  while (expr && TREE_CODE (expr) == NOP_EXPR)
+    expr = TREE_OPERAND (expr, 0);
+
+  return expr;
+}
+
+tree
+region_model::get_representative_tree (const region *reg, logger *logger) const
+{
+  value_set visited;
+  tree expr = get_representative_path_var (reg, &visited, logger).m_tree;
 
   /* Strip off any top-level cast.  */
   if (expr && TREE_CODE (expr) == NOP_EXPR)
@@ -5755,17 +5396,397 @@ region_model::get_representative_tree (const svalue *sval, logger *logger) const
   return fixup_tree_for_diagnostic (expr);
 }
 
-tree
-region_model::get_representative_tree (const region *reg, logger *logger) const
+const region *
+region_model::
+maybe_get_region_for_mem_range (const symbolic::memory_range &mem_range,
+				tree desired_type,
+				logger *) const
 {
-  svalue_set visited;
-  tree expr = get_representative_path_var (reg, &visited, logger).m_tree;
+  return maybe_get_subregion_for_symbolic_bit_range
+    (mem_range.get_cluster_region (),
+     desired_type,
+     mem_range.get_bit_range ());
+}
 
-  /* Strip off any top-level cast.  */
-  if (expr && TREE_CODE (expr) == NOP_EXPR)
-    expr = TREE_OPERAND (expr, 0);
+const region *
+region_model::
+maybe_get_subregion_for_symbolic_bit_range (const region &reg,
+					    tree desired_type,
+					    symbolic_bit_range bit_range) const
+{
+  concrete_bit_range conc_bit_range;
+  if (concrete_from_symbolic (bit_range, &conc_bit_range))
+    return maybe_get_subregion_for_concrete_bit_range (reg,
+						       desired_type,
+						       conc_bit_range);
 
-  return fixup_tree_for_diagnostic (expr);
+  /* Symbolic case.  */
+  if (reg.get_type ())
+    switch (TREE_CODE (reg.get_type ()))
+      {
+      default:
+	break;
+
+      case ARRAY_TYPE:
+	if (auto *result
+	      = maybe_get_subregion_for_symbolic_bit_range_in_array (reg,
+								     desired_type,
+								     bit_range))
+	  return result;
+	break;
+
+      case RECORD_TYPE:
+	if (auto *result
+	      = maybe_get_subregion_for_symbolic_bit_range_in_record (reg,
+								      desired_type,
+								      bit_range))
+	  return result;
+	break;
+      }
+
+  /* Fallback: see if we can express this using offset_region and
+     sized_region.  */
+  if (auto *byte_size = maybe_bytes_from_bits (bit_range.get_size ()))
+    if (auto *byte_offset
+	  = maybe_bytes_from_bits (bit_range.get_start_offset ()))
+      {
+	auto *byte_offset_sval
+	  = m_mgr->get_svalue_from_scalar<concrete_byte_offset>
+	      (ptrdiff_type_node, *byte_offset);
+	auto *offset_reg = m_mgr->get_offset_region (&reg,
+						     NULL_TREE,
+						     byte_offset_sval);
+	auto *byte_size_sval
+	  = m_mgr->get_svalue_from_scalar<concrete_byte_size> (size_type_node,
+							       *byte_size);
+	return m_mgr->get_sized_region (offset_reg, desired_type,
+					byte_size_sval);
+      }
+
+  return nullptr;
+}
+
+/* Subroutine of maybe_get_subregion_for_symbolic_bit_range for the
+   purely concrete case; we shouldn't need this region_model.  */
+
+const region *
+region_model::
+maybe_get_subregion_for_concrete_bit_range (const region &reg,
+					    tree desired_type,
+					    concrete_bit_range conc_bit_range) const
+{
+  auto_vec<const region *> regions;
+  reg.get_subregions_for_bit_range (m_mgr, conc_bit_range,
+				    desired_type,
+				    &regions);
+  if (regions.length () < 1)
+    {
+      /* Fallback: see if we can express this using offset_region and
+	 sized_region.  */
+      concrete_byte_size conc_byte_size;
+      if (maybe_bytes_from_bits (conc_bit_range.get_size (),
+				 &conc_byte_size))
+	{
+	  concrete_byte_offset conc_byte_offset;
+	  if (maybe_bytes_from_bits (conc_bit_range.get_start_offset (),
+				     &conc_byte_offset))
+	    {
+	      auto &byte_mgr
+		= m_mgr->get_node_manager ().get_scalars ().get_bytes ();
+	      auto *byte_offset_sval
+		= m_mgr->get_svalue_from_scalar<concrete_byte_offset>
+		(ptrdiff_type_node,
+		 byte_mgr.get_concrete (conc_byte_offset));
+	      auto *offset_reg
+		= m_mgr->get_offset_region (&reg,
+					    NULL_TREE,
+					    byte_offset_sval);
+	      auto *byte_size_sval
+		= m_mgr->get_svalue_from_scalar<concrete_byte_size>
+		(size_type_node,
+		 byte_mgr.get_concrete (conc_byte_size));
+	      return m_mgr->get_sized_region (offset_reg, desired_type,
+					      byte_size_sval);
+	    }
+	}
+      return nullptr;
+    }
+  return regions[0]; // TODO: sort by readability?
+}
+
+/* Subroutine for ARRAY_TYPE case of
+   region_model::maybe_get_subregion_for_symbolic_bit_range
+   for getting a type for the index of an element_region.  */
+
+template <typename ConcreteValueType>
+static tree
+get_underlying_index_type (const symbolic::scalar<ConcreteValueType> &sym_offset)
+{
+  /* Try to preserve the type of an underlying integral svalue.  */
+  if (auto *from_sval
+      = sym_offset.dyn_cast_scalar_from_svalue ())
+    {
+      auto &sval = from_sval->get_svalue ();
+      if (sval.get_type ()
+	  && TREE_CODE (sval.get_type ()) == INTEGER_TYPE)
+	return sval.get_type ();
+    }
+
+  return integer_type_node;
+}
+
+namespace {
+
+/* Support code for maybe_get_subregion_for_symbolic_bit_range_in_array
+   for reconstructing array indices from bit/byte offsets.  */
+
+/* Result of splitting an expression into (quotient * divisor) + residual.  */
+
+template <typename ConcreteValueType>
+struct quotient_and_residual
+{
+  quotient_and_residual (const symbolic::scalar<integer> *quotient,
+			 const symbolic::scalar<ConcreteValueType> *residual)
+   : m_quotient (quotient),
+     m_residual (residual)
+  {
+    gcc_assert (quotient);
+    gcc_assert (residual);
+  }
+
+  quotient_and_residual &
+  operator+= (const quotient_and_residual &other)
+  {
+    m_quotient = &(*m_quotient + *other.m_quotient);
+    m_residual = &(*m_residual + *other.m_residual);
+    return *this;
+  }
+
+  DEBUG_FUNCTION void
+  dump () const
+  {
+    symbolic::dump_node_tree_to_stderr<quotient_and_residual> (*this);
+  }
+
+  std::unique_ptr<text_art::tree_widget>
+  make_dump_widget (symbolic::node_dump_state &nds) const
+  {
+    using text_art::tree_widget;
+    std::unique_ptr<tree_widget> w
+      (tree_widget::from_fmt (nds, nullptr, "quotient_and_residual"));
+    w->add_child (m_quotient->make_dump_widget (nds));
+    w->add_child (m_residual->make_dump_widget (nds));
+    return w;
+  }
+
+  const symbolic::scalar<integer> *m_quotient;
+  const symbolic::scalar<ConcreteValueType> *m_residual;
+};
+
+template <typename ConcreteValueType>
+quotient_and_residual<ConcreteValueType>
+handle_bits_from_bytes (const symbolic::scalar<ConcreteValueType> &scalar,
+			ConcreteValueType divisor);
+
+/* Try to split SCALAR into the form
+     (quotient * DIVISOR) + residual
+   This is always possible with quotient == 0 and residual == SCALAR,
+   but we want it in a form that will help when trying to reconstruct
+   an array index from a bit offset.  */
+
+template <typename ConcreteValueType>
+quotient_and_residual<ConcreteValueType>
+try_split_exact_multiple (const symbolic::scalar<ConcreteValueType> &scalar,
+			  ConcreteValueType divisor)
+{
+  auto &unit_mgr = scalar.get_mgr ();
+  auto &unitless_mgr = unit_mgr.get_unitless_manager ();
+
+  auto &zero_quotient = unitless_mgr.get_concrete (0);
+  auto &zero_units = unit_mgr.get_concrete (ConcreteValueType (0));
+
+  switch (scalar.get_kind ())
+    {
+    default:
+      gcc_unreachable ();
+
+    case symbolic::scalar<ConcreteValueType>::kind::concrete:
+      {
+	auto &concrete
+	  = static_cast<const symbolic::concrete_scalar<ConcreteValueType> &> (scalar);
+	auto &conc_val = concrete.get_concrete ();
+	return quotient_and_residual<ConcreteValueType>
+	  {&unitless_mgr.get_concrete (conc_val.floor_div (divisor)),
+	   &unit_mgr.get_concrete (conc_val.floor_mod (divisor))};
+      }
+      break;
+
+    case symbolic::scalar<ConcreteValueType>::kind::sum:
+      {
+	auto &sum
+	  = static_cast<const symbolic::sum<ConcreteValueType> &> (scalar);
+	quotient_and_residual<ConcreteValueType> result {&zero_quotient, &zero_units};
+	for (size_t i = 0; i < sum.get_num_symbolic_addends (); ++i)
+	  {
+	    auto result_for_term
+	      = try_split_exact_multiple (sum.get_symbolic_addend (i),
+					  divisor);
+	    result += result_for_term;
+	  }
+	if (auto *conc = sum.get_any_concrete_addend ())
+	  result += try_split_exact_multiple (*conc, divisor);
+	return result;
+      }
+      break;
+
+    case symbolic::scalar<ConcreteValueType>::kind::product:
+      {
+	auto &product
+	  = static_cast<const symbolic::product<ConcreteValueType> &> (scalar);
+	// Does factor == divisor?
+	ConcreteValueType conc_lhs;
+	if (concrete_from_symbolic (product.get_lhs (), &conc_lhs)
+	    && conc_lhs == divisor)
+	  return quotient_and_residual<ConcreteValueType> {&product.get_rhs (),
+							   &zero_units};
+      }
+      break;
+
+    case symbolic::scalar<ConcreteValueType>::kind::from_svalue:
+      if (divisor.is_one_p ())
+	{
+	  auto &from_sval
+	    = static_cast<const symbolic::scalar_from_svalue<ConcreteValueType> &> (scalar);
+	  return quotient_and_residual<ConcreteValueType>
+	    {&unitless_mgr.get_scalar_from_svalue (from_sval.get_svalue ()),
+	     &zero_units};
+	}
+      break;
+
+    case symbolic::scalar<ConcreteValueType>::kind::named_test:
+      break;
+
+    case symbolic::scalar<ConcreteValueType>::kind::bits_from_bytes:
+      return handle_bits_from_bytes (scalar, divisor);
+    }
+
+  // Can't split:
+  return quotient_and_residual<ConcreteValueType> {&zero_quotient, &scalar};
+}
+
+template <>
+quotient_and_residual<concrete_bit_offset>
+handle_bits_from_bytes (const symbolic::scalar<concrete_bit_offset> &scalar,
+			concrete_bit_offset divisor)
+{
+  auto &unit_mgr = scalar.get_mgr ();
+  auto &unitless_mgr = unit_mgr.get_unitless_manager ();
+
+  auto &zero_quotient = unitless_mgr.get_concrete (0);
+
+  auto *bits_from_bytes
+    = scalar.dyn_cast_bits_from_bytes_scalar ();
+  gcc_assert (bits_from_bytes);
+
+  if (divisor.get_integer ().floor_mod (BITS_PER_UNIT) == 0)
+    {
+      concrete_byte_offset divisor_as_bytes
+	(divisor.get_integer ().floor_div (BITS_PER_UNIT));
+      auto &bytes = bits_from_bytes->get_bytes ();
+      auto bytes_result
+	= try_split_exact_multiple<concrete_byte_offset> (bytes, divisor_as_bytes);
+      return quotient_and_residual<concrete_bit_offset>
+	{bytes_result.m_quotient,
+	 &unit_mgr.get_bits_from_bytes (*bytes_result.m_residual)};
+    }
+
+  // Can't split:
+  return quotient_and_residual<concrete_bit_offset> {&zero_quotient, &scalar};
+}
+
+template <>
+quotient_and_residual<concrete_byte_offset>
+handle_bits_from_bytes (const symbolic::scalar<concrete_byte_offset> &,
+			concrete_byte_offset)
+{
+  gcc_unreachable ();
+}
+
+} // anonymous namespace
+
+/* Subroutine of maybe_get_subregion_for_symbolic_bit_range for the
+   case where ARRAY_REG is of ARRAY_TYPE.  */
+
+const region *
+region_model::
+maybe_get_subregion_for_symbolic_bit_range_in_array (const region &array_reg,
+						     tree desired_type,
+						     symbolic_bit_range bit_range) const
+{
+  gcc_assert (TREE_CODE (array_reg.get_type ()) == ARRAY_TYPE);
+
+  tree element_type = TREE_TYPE (array_reg.get_type ());
+  concrete_bit_size element_size;
+  if (!get_type_size (element_type, &element_size))
+    return nullptr;
+
+  auto split = try_split_exact_multiple<concrete_bit_offset>
+    (bit_range.get_start_offset (),
+     element_size);
+
+  tree index_type = get_underlying_index_type (*split.m_quotient);
+  auto *index_sval = m_mgr->get_svalue_from_scalar<integer>
+    (index_type, *split.m_quotient);
+
+  auto *element_reg = m_mgr->get_element_region (&array_reg,
+						 element_type,
+						 index_sval);
+  symbolic_bit_range relative_bit_range (*split.m_residual,
+					 bit_range.get_size ());
+  return maybe_get_subregion_for_symbolic_bit_range
+    (*element_reg, desired_type, relative_bit_range);
+}
+
+const region *
+region_model::
+maybe_get_subregion_for_symbolic_bit_range_in_record (const region &record_reg,
+						      tree desired_type,
+						      symbolic_bit_range bit_range) const
+{
+  auto &start_offset = bit_range.get_start_offset ();
+
+  /* Determine if we have sum(X, concrete), possibly of bytes.  */
+  concrete_bit_offset conc_bit_offset;
+  if (auto *bits_from_bytes_scalar = start_offset.dyn_cast_bits_from_bytes_scalar ())
+    {
+      if (auto *byte_sum = bits_from_bytes_scalar->get_bytes ().dyn_cast_sum ())
+	if (auto *conc_byte_addend = byte_sum->get_any_concrete_addend_value ())
+	  conc_bit_offset = bits_from_bytes (*conc_byte_addend);
+    }
+  else if (auto *bit_sum = start_offset.dyn_cast_sum ())
+    if (auto *conc_bit_addend = bit_sum->get_any_concrete_addend_value ())
+      conc_bit_offset = *conc_bit_addend;
+
+  /* If we have sum(X, concrete), then offset into the struct
+     and do something with that... */
+  {
+      /* Determine where the concrete addend is within the record.  */
+      // TODO: amortize this?
+      record_layout layout (record_reg.get_type ());
+      if (auto *item = layout.get_item_at (conc_bit_offset))
+	{
+	  auto *field_reg
+	    = m_mgr->get_field_region (&record_reg,
+				       const_cast<tree> (item->m_field));
+	  symbolic_bit_range relative_bit_range
+	    (bit_range.get_start_offset () - item->get_start_offset (),
+	     bit_range.get_size ());
+	  return maybe_get_subregion_for_symbolic_bit_range
+	    (*field_reg, desired_type, relative_bit_range);
+	}
+    }
+
+  return nullptr;
 }
 
 /* Implementation of region_model::get_representative_path_var.
@@ -5779,7 +5800,7 @@ region_model::get_representative_tree (const region *reg, logger *logger) const
 
 path_var
 region_model::get_representative_path_var_1 (const region *reg,
-					     svalue_set *visited,
+					     value_set *visited,
 					     logger *logger) const
 {
   switch (reg->get_kind ())
@@ -5788,11 +5809,7 @@ region_model::get_representative_path_var_1 (const region *reg,
       gcc_unreachable ();
 
     case RK_FRAME:
-    case RK_GLOBALS:
-    case RK_CODE:
-    case RK_HEAP:
-    case RK_STACK:
-    case RK_THREAD_LOCAL:
+    case RK_MEMORY_SPACE:
     case RK_ROOT:
        /* Regions that represent memory spaces are not expressible as trees.  */
       return path_var (NULL_TREE, 0);
@@ -5939,7 +5956,7 @@ region_model::get_representative_path_var_1 (const region *reg,
 
 path_var
 region_model::get_representative_path_var (const region *reg,
-					   svalue_set *visited,
+					   value_set *visited,
 					   logger *logger) const
 {
   LOG_SCOPE (logger);
@@ -6028,7 +6045,8 @@ region_model::replay_call_summary (call_summary_replay &r,
 {
   gcc_assert (summary.get_stack_depth () == 1);
 
-  m_store.replay_call_summary (r, summary.m_store);
+  if (!m_store.replay_call_summary (r, summary.m_store))
+    return false;
 
   if (r.get_ctxt ())
     r.get_ctxt ()->maybe_did_work ();
@@ -6070,8 +6088,8 @@ region_model::on_top_level_param (tree param,
       const svalue *init_ptr_sval
 	= m_mgr->get_or_create_initial_value (param_reg);
       const region *pointee_reg = m_mgr->get_symbolic_region (init_ptr_sval);
-      store_manager *store_mgr = m_mgr->get_store_manager ();
-      m_store.mark_as_escaped (*store_mgr, pointee_reg);
+      m_store.mark_as_escaped (pointee_reg->get_cluster_region (),
+			       get_baseline_state ());
       if (nonnull)
 	{
 	  const svalue *null_ptr_sval
@@ -6144,6 +6162,10 @@ region_model::push_frame (const function &fun,
       for (; idx < arg_svals->length (); idx++, va_arg_idx++)
 	{
 	  const svalue *arg_sval = (*arg_svals)[idx];
+	  /* Try to preserve the type of arg_sval in the store,
+	     by wrapping it in an "unmergeable" decorator.  */
+	  if (arg_sval->get_kind () == SK_CONSTANT)
+	    arg_sval = m_mgr->get_or_create_unmergeable (arg_sval);
 	  const region *var_arg_reg
 	    = m_mgr->get_var_arg_region (m_current_frame,
 					 va_arg_idx);
@@ -6380,17 +6402,16 @@ region_model::unbind_region_and_descendents (const region *reg,
 					     enum poison_kind pkind)
 {
   /* Gather a set of base regions to be unbound.  */
-  hash_set<const region *> base_regs;
+  symbolic::node_set<cluster_region> cluster_regs;
   for (store::cluster_map_t::iterator iter = m_store.begin ();
        iter != m_store.end (); ++iter)
     {
-      const region *iter_base_reg = (*iter).first;
-      if (iter_base_reg->descendent_of_p (reg))
-	base_regs.add (iter_base_reg);
+      const cluster_region *iter_cluster_reg = (*iter).first;
+      if (iter_cluster_reg->descendent_of_p (reg))
+	cluster_regs.add (iter_cluster_reg);
     }
-  for (hash_set<const region *>::iterator iter = base_regs.begin ();
-       iter != base_regs.end (); ++iter)
-    m_store.purge_cluster (*iter);
+  for (auto iter : cluster_regs)
+    m_store.purge_cluster_region (*iter);
 
   /* Find any pointers to REG or its descendents; convert to poisoned.  */
   poison_any_pointers_to_descendents (reg, pkind);
@@ -6415,28 +6436,7 @@ region_model::poison_any_pointers_to_descendents (const region *reg,
   for (const auto &cluster_iter : m_store)
     {
       binding_cluster *cluster = cluster_iter.second;
-      for (auto iter = cluster->begin ();
-	   iter != cluster->end ();
-	   ++iter)
-	{
-	  auto bp = *iter;
-	  const svalue *sval = bp.m_sval;
-	  if (const region_svalue *ptr_sval = sval->dyn_cast_region_svalue ())
-	    {
-	      const region *ptr_dst = ptr_sval->get_pointee ();
-	      /* Poison ptrs to descendents of REG, but not to REG itself,
-		 otherwise double-free detection doesn't work (since sm-state
-		 for "free" is stored on the original ptr svalue).  */
-	      if (ptr_dst->descendent_of_p (reg)
-		  && ptr_dst != reg)
-		{
-		  const svalue *new_sval
-		    = m_mgr->get_or_create_poisoned_svalue (pkind,
-							    sval->get_type ());
-		  cluster->get_map ().overwrite (iter, new_sval);
-		}
-	    }
-	}
+      cluster->poison_any_pointers_to_descendents (reg, pkind);
     }
 }
 
@@ -6464,7 +6464,7 @@ region_model::can_merge_with_p (const region_model &other_model,
 		  ext_state, state_a, state_b);
 
   if (!store::can_merge_p (&m_store, &other_model.m_store,
-			   &out_model->m_store, m_mgr->get_store_manager (),
+			   &out_model->m_store,
 			   &m))
     return false;
 
@@ -6478,7 +6478,7 @@ region_model::can_merge_with_p (const region_model &other_model,
 			      out_model->m_constraints);
 
   for (auto iter : m.m_svals_changing_meaning)
-    out_model->m_constraints->purge_state_involving (iter);
+    out_model->m_constraints->purge_state_involving (*iter);
 
   if (m_thrown_exceptions_stack != other_model.m_thrown_exceptions_stack)
     return false;
@@ -6519,27 +6519,15 @@ region_model::get_vtable_from_obj (tree obj, tree obj_type,
   const region *vptr_reg = mgr->get_field_region (obj_reg, vfield);
 
   const svalue *vptr_sval = get_store_value (vptr_reg, ctxt);
-  while (const svalue *cast = vptr_sval->maybe_undo_cast ())
-    vptr_sval = cast;
-
-  const binop_svalue *b = vptr_sval->dyn_cast_binop_svalue ();
-  if (!b || b->get_op () != POINTER_PLUS_EXPR)
+  auto *sym_ptr = vptr_sval->maybe_get_symbolic_pointer ();
+  if (!sym_ptr)
     return NULL_TREE;
-
-  const svalue *offset_sval = b->get_arg1 ();
-  tree offset_const = offset_sval->maybe_get_constant ();
-  if (!offset_const || TREE_CODE (offset_const) != INTEGER_CST)
+  concrete_byte_offset conc_byte_offset;
+  if (!concrete_from_symbolic (sym_ptr->get_byte_offset (), &conc_byte_offset))
     return NULL_TREE;
   if (out)
-    *out = tree_to_uhwi (offset_const);
-
-  vptr_sval = b->get_arg0 ();
-  const region_svalue *vptr = vptr_sval->dyn_cast_region_svalue ();
-  /* Give up if we have a conjured vptr.  */
-  if (!vptr)
-    return NULL_TREE;
-
-  tree vtable = vptr->get_pointee ()->maybe_get_decl ();
+    *out = conc_byte_offset.get_integer ().as_unsigned_long ();
+  tree vtable = sym_ptr->get_cluster_region ().maybe_get_decl ();
   return vtable;
 }
 
@@ -6608,21 +6596,21 @@ region_model::get_fndecl_for_call (const gcall &call,
     return get_fndecl_for_virtual_call (fn_ptr, ctxt);
 
   const svalue *fn_ptr_sval = get_rvalue (fn_ptr, ctxt);
-  if (const region_svalue *fn_ptr_ptr
-	= fn_ptr_sval->dyn_cast_region_svalue ())
-    {
-      const region *reg = fn_ptr_ptr->get_pointee ();
-      if (const function_region *fn_reg = reg->dyn_cast_function_region ())
-	{
-	  tree fn_decl = fn_reg->get_fndecl ();
-	  cgraph_node *node = cgraph_node::get (fn_decl);
-	  if (!node)
-	    return NULL_TREE;
-	  const cgraph_node *ultimate_node = node->ultimate_alias_target ();
-	  if (ultimate_node)
-	    return ultimate_node->decl;
+  if (auto sym_ptr = fn_ptr_sval->maybe_get_symbolic_pointer ())
+    if (sym_ptr->zero_offset_p ())
+      {
+	const region &reg = sym_ptr->get_cluster_region ();
+	if (const function_region *fn_reg = reg.dyn_cast_function_region ())
+	  {
+	    tree fn_decl = fn_reg->get_fndecl ();
+	    cgraph_node *node = cgraph_node::get (fn_decl);
+	    if (!node)
+	      return NULL_TREE;
+	    const cgraph_node *ultimate_node = node->ultimate_alias_target ();
+	    if (ultimate_node)
+	      return ultimate_node->decl;
 	}
-    }
+      }
 
   return NULL_TREE;
 }
@@ -6651,12 +6639,12 @@ get_regions_for_current_frame (auto_vec<const decl_region *> *out) const
 /* Implementation detail of get_regions_for_current_frame.  */
 
 void
-region_model::append_regions_cb (const region *base_reg,
+region_model::append_regions_cb (const cluster_region &cluster_reg,
 				 append_regions_cb_data *cb_data)
 {
-  if (base_reg->get_parent_region () != cb_data->model->m_current_frame)
+  if (cluster_reg.get_parent_region () != cb_data->model->m_current_frame)
     return;
-  if (const decl_region *decl_reg = base_reg->dyn_cast_decl_region ())
+  if (const decl_region *decl_reg = cluster_reg.dyn_cast_decl_region ())
     cb_data->out->safe_push (decl_reg);
 }
 
@@ -6748,13 +6736,6 @@ public:
       m_result = sval;
   }
 
-  void visit_conjured_svalue (const conjured_svalue *sval) final override
-  {
-    tree type = sval->get_type ();
-    if (type && FLOAT_TYPE_P (type))
-      m_result = sval;
-  }
-
   void visit_initial_svalue (const initial_svalue *sval) final override
   {
     tree type = sval->get_type ();
@@ -6792,11 +6773,11 @@ region_model::check_dynamic_size_for_floats (const svalue *size_in_bytes,
    Optionally (update_state_machine) transitions the pointer pointing to the
    heap_allocated_region from start to assumed non-null.  */
 
-const region *
+const cluster_region *
 region_model::get_or_create_region_for_heap_alloc (const svalue *size_in_bytes,
-       region_model_context *ctxt,
-       bool update_state_machine,
-       const call_details *cd)
+						   region_model_context *ctxt,
+						   bool update_state_machine,
+						   const call_details *cd)
 {
   /* Determine which regions are referenced in this region_model, so that
      we can reuse an existing heap_allocated_region if it's not in use on
@@ -6813,7 +6794,7 @@ region_model::get_or_create_region_for_heap_alloc (const svalue *size_in_bytes,
 	bitmap_set_bit (base_regs_in_use, base_reg->get_id ());
       }
 
-  const region *reg
+  const cluster_region *reg
     = m_mgr->get_or_create_region_for_heap_alloc (base_regs_in_use);
   if (size_in_bytes)
     if (compat_types_p (size_in_bytes->get_type (), size_type_node))
@@ -6863,11 +6844,11 @@ region_model::get_referenced_base_regions (auto_bitmap &out_ids) const
    current frame.
    Use CTXT to complain about tainted sizes.  */
 
-const region *
+const cluster_region *
 region_model::create_region_for_alloca (const svalue *size_in_bytes,
 					region_model_context *ctxt)
 {
-  const region *reg = m_mgr->create_region_for_alloca (m_current_frame);
+  const cluster_region *reg = m_mgr->create_region_for_alloca (m_current_frame);
   if (compat_types_p (size_in_bytes->get_type (), size_type_node))
     set_dynamic_extents (reg, size_in_bytes, ctxt);
   return reg;
@@ -6910,6 +6891,36 @@ region_model::unset_dynamic_extents (const region *reg)
   m_dynamic_extents.remove (reg);
 }
 
+/* Visitor that counts the number of uninitialized bites seen
+   in bit_vectors.  */
+
+struct uninit_bit_counter : public symbolic::node_visitor
+{
+  uninit_bit_counter (symbolic::scalar_manager<concrete_bit_size> &mgr)
+  : m_num_uninit_bits (&mgr.get_concrete (0_bits))
+  {
+  }
+
+  bool
+  visit_svalue (const svalue &sval) final override
+  {
+    return symbolic::node_visitor::visit_svalue (sval);
+  }
+
+  bool
+  visit_bit_vector (const symbolic::bit_vector &bv) final override
+  {
+    if (!symbolic::node_visitor::visit_bit_vector (bv))
+      return false;
+    if (auto *p = bv.dyn_cast_poisoned_bit_vector ())
+      if (p->get_poison_kind () == poison_kind::uninit)
+	m_num_uninit_bits = &(*m_num_uninit_bits + bv.get_size ());
+    return true;
+  }
+
+  const symbolic_bit_size *m_num_uninit_bits;
+};
+
 /* A subclass of pending_diagnostic for complaining about uninitialized data
    being copied across a trust boundary to an untrusted output
    (e.g. copy_to_user infoleaks in the Linux kernel).  */
@@ -6920,13 +6931,13 @@ class exposure_through_uninit_copy
 public:
   exposure_through_uninit_copy (const region *src_region,
 				const region *dest_region,
-				const svalue *copied_sval)
+				const svalue *copied_sval,
+				symbolic::node_manager &node_mgr)
   : m_src_region (src_region),
     m_dest_region (dest_region),
-    m_copied_sval (copied_sval)
+    m_copied_sval (copied_sval),
+    m_node_mgr (node_mgr)
   {
-    gcc_assert (m_copied_sval->get_kind () == SK_POISONED
-		|| m_copied_sval->get_kind () == SK_COMPOUND);
   }
 
   const char *get_kind () const final override
@@ -6950,7 +6961,7 @@ public:
   {
     /* CWE-200: Exposure of Sensitive Information to an Unauthorized Actor.  */
     ctxt.add_cwe (200);
-    enum memory_space mem_space = get_src_memory_space ();
+    memory_space mem_space = get_src_memory_space ();
     bool warned;
     switch (mem_space)
       {
@@ -6959,12 +6970,12 @@ public:
 			    " by copying uninitialized data"
 			    " across trust boundary");
 	break;
-      case MEMSPACE_STACK:
+      case memory_space::stack:
 	warned = ctxt.warn ("potential exposure of sensitive information"
 			    " by copying uninitialized data from stack"
 			    " across trust boundary");
 	break;
-      case MEMSPACE_HEAP:
+      case memory_space::heap:
 	warned = ctxt.warn ("potential exposure of sensitive information"
 			    " by copying uninitialized data from heap"
 			    " across trust boundary");
@@ -6976,7 +6987,7 @@ public:
 	inform_number_of_uninit_bits (loc);
 	complain_about_uninit_ranges (loc);
 
-	if (mem_space == MEMSPACE_STACK)
+	if (mem_space == memory_space::stack)
 	  maybe_emit_fixit_hint ();
       }
     return warned;
@@ -6986,18 +6997,18 @@ public:
   describe_final_event (pretty_printer &pp,
 			const evdesc::final_event &) final override
   {
-    enum memory_space mem_space = get_src_memory_space ();
+    memory_space mem_space = get_src_memory_space ();
     switch (mem_space)
       {
       default:
 	pp_string (&pp, "uninitialized data copied here");
 	return true;
 
-      case MEMSPACE_STACK:
+      case memory_space::stack:
 	pp_string (&pp, "uninitialized data copied from stack here");
 	return true;
 
-      case MEMSPACE_HEAP:
+      case memory_space::heap:
 	pp_string (&pp, "uninitialized data copied from heap here");
 	return true;
       }
@@ -7022,126 +7033,124 @@ public:
   }
 
 private:
-  enum memory_space get_src_memory_space () const
+  memory_space
+  get_src_memory_space () const
   {
-    return m_src_region ? m_src_region->get_memory_space () : MEMSPACE_UNKNOWN;
+    return (m_src_region
+	    ? m_src_region->get_memory_space ()
+	    : memory_space::unknown);
   }
 
-  bit_size_t calc_num_uninit_bits () const
+  const symbolic_bit_size &
+  calc_num_uninit_bits () const
   {
-    switch (m_copied_sval->get_kind ())
-      {
-      default:
-	gcc_unreachable ();
-	break;
-      case SK_POISONED:
-	{
-	  const poisoned_svalue *poisoned_sval
-	    = as_a <const poisoned_svalue *> (m_copied_sval);
-	  gcc_assert (poisoned_sval->get_poison_kind () == poison_kind::uninit);
-
-	  /* Give up if don't have type information.  */
-	  if (m_copied_sval->get_type () == NULL_TREE)
-	    return 0;
-
-	  bit_size_t size_in_bits;
-	  if (int_size_in_bits (m_copied_sval->get_type (), &size_in_bits))
-	    return size_in_bits;
-
-	  /* Give up if we can't get the size of the type.  */
-	  return 0;
-	}
-	break;
-      case SK_COMPOUND:
-	{
-	  const compound_svalue *compound_sval
-	    = as_a <const compound_svalue *> (m_copied_sval);
-	  bit_size_t result = 0;
-	  /* Find keys for uninit svals.  */
-	  for (auto iter : compound_sval->get_concrete_bindings ())
-	    {
-	      const svalue *sval = iter.second;
-	      if (const poisoned_svalue *psval
-		  = sval->dyn_cast_poisoned_svalue ())
-		if (psval->get_poison_kind () == poison_kind::uninit)
-		  {
-		    const bit_range &bits = iter.first;
-		    result += bits.m_size_in_bits;
-		  }
-	    }
-	  return result;
-	}
-      }
+    auto &bit_mgr = m_node_mgr.get_scalars ().get_bits ();
+    uninit_bit_counter v (bit_mgr);
+    m_copied_sval->accept_node_visitor (v);
+    return *v.m_num_uninit_bits;
   }
 
   void inform_number_of_uninit_bits (location_t loc) const
   {
-    bit_size_t num_uninit_bits = calc_num_uninit_bits ();
-    if (num_uninit_bits <= 0)
+    auto &num_uninit_bits = calc_num_uninit_bits ();
+    concrete_bit_size conc_num_uninit_bits;
+    if (!concrete_from_symbolic (num_uninit_bits, &conc_num_uninit_bits))
       return;
-    if (num_uninit_bits % BITS_PER_UNIT == 0)
+    concrete_byte_size conc_num_uninit_bytes;
+    if (maybe_bytes_from_bits (conc_num_uninit_bits, &conc_num_uninit_bytes))
       {
 	/* Express in bytes.  */
-	byte_size_t num_uninit_bytes = num_uninit_bits / BITS_PER_UNIT;
-	if (num_uninit_bytes == 1)
+	if (conc_num_uninit_bytes == 1_byte)
 	  inform (loc, "1 byte is uninitialized");
 	else
-	  inform (loc,
-		  "%wu bytes are uninitialized", num_uninit_bytes.to_uhwi ());
+	  {
+	    pp_element_integer e_num_bytes
+	      (conc_num_uninit_bytes.get_integer ());
+	    inform (loc,
+		    "%e bytes are uninitialized", &e_num_bytes);
+	  }
       }
     else
       {
 	/* Express in bits.  */
-	if (num_uninit_bits == 1)
+	if (conc_num_uninit_bits == 1_bit)
 	  inform (loc, "1 bit is uninitialized");
 	else
-	  inform (loc,
-		  "%wu bits are uninitialized", num_uninit_bits.to_uhwi ());
+	  {
+	    pp_element_integer e_num_bits
+	      (conc_num_uninit_bits.get_integer ());
+	    inform (loc,
+		    "%e bits are uninitialized", &e_num_bits);
+	  }
       }
+  }
+
+  bool
+  get_uninit_ranges (std::vector<concrete_bit_range> *out) const
+  {
+    auto *sval_from_bv = m_copied_sval->dyn_cast_svalue_from_bit_vector ();
+    if (!sval_from_bv)
+      return false;
+    auto &bv = sval_from_bv->get_bit_vector ();
+    /* Find keys for uninit svals.  */
+    if (auto *p = bv.dyn_cast_poisoned_bit_vector ())
+      {
+	if (p->get_poison_kind () == poison_kind::uninit)
+	  {
+	    concrete_bit_size bit_size;
+	    if (!concrete_from_symbolic (p->get_size (), &bit_size))
+	      return false;
+	    out->push_back (concrete_bit_range (0_bits, bit_size));
+	    return true;
+	  }
+      }
+    else if (auto *concat = bv.dyn_cast_concat_bit_vector ())
+      {
+	concrete_bit_offset start_offset (0_bits);
+	for (auto iter : *concat)
+	  {
+	    concrete_bit_size bit_size;
+	    if (!concrete_from_symbolic (iter->get_size (), &bit_size))
+	      return false;
+	    if (auto *p = iter->dyn_cast_poisoned_bit_vector ())
+	      if (p->get_poison_kind () == poison_kind::uninit)
+		out->push_back (concrete_bit_range (start_offset, bit_size));
+	    start_offset += bit_size;
+	  }
+	return true;
+      }
+    return false;
   }
 
   void complain_about_uninit_ranges (location_t loc) const
   {
-    if (const compound_svalue *compound_sval
-	= m_copied_sval->dyn_cast_compound_svalue ())
+    std::vector<concrete_bit_range> uninit_bit_ranges;
+    if (!get_uninit_ranges (&uninit_bit_ranges))
+      return;
+
+    std::unique_ptr<record_layout> layout;
+
+    tree type = m_copied_sval->get_type ();
+    if (type && TREE_CODE (type) == RECORD_TYPE)
       {
-	/* Find keys for uninit svals.  */
-	auto_vec<bit_range> uninit_bit_ranges;
-	for (auto iter : compound_sval->get_concrete_bindings ())
-	  {
-	    const svalue *sval = iter.second;
-	    if (const poisoned_svalue *psval
-		= sval->dyn_cast_poisoned_svalue ())
-	      if (psval->get_poison_kind () == poison_kind::uninit)
-		uninit_bit_ranges.safe_push (iter.first);
-	  }
+	layout = std::make_unique<record_layout> (type);
 
-	std::unique_ptr<record_layout> layout;
+	if (0)
+	  layout->dump ();
+      }
 
-	tree type = m_copied_sval->get_type ();
-	if (type && TREE_CODE (type) == RECORD_TYPE)
-	  {
-	    layout = std::make_unique<record_layout> (type);
-
-	    if (0)
-	      layout->dump ();
-	  }
-
-	unsigned i;
-	bit_range *bits;
-	FOR_EACH_VEC_ELT (uninit_bit_ranges, i, bits)
-	  {
-	    bit_offset_t start_bit = bits->get_start_bit_offset ();
-	    bit_offset_t next_bit = bits->get_next_bit_offset ();
-	    complain_about_uninit_range (loc, start_bit, next_bit,
-					 layout.get ());
-	  }
+    for (auto &bits : uninit_bit_ranges)
+      {
+	concrete_bit_offset start_bit = bits.get_start_offset ();
+	concrete_bit_offset next_bit = bits.get_next_offset ();
+	complain_about_uninit_range (loc, start_bit, next_bit,
+				     layout.get ());
       }
   }
 
   void complain_about_uninit_range (location_t loc,
-				    bit_offset_t start_bit,
-				    bit_offset_t next_bit,
+				    concrete_bit_offset start_bit,
+				    concrete_bit_offset next_bit,
 				    const record_layout *layout) const
   {
     if (layout)
@@ -7151,14 +7160,14 @@ private:
 	    if (const record_layout::item *item
 		  = layout->get_item_at (start_bit))
 	      {
-		gcc_assert (start_bit >= item->get_start_bit_offset ());
-		gcc_assert (start_bit < item->get_next_bit_offset ());
-		if (item->get_start_bit_offset () == start_bit
-		    && item->get_next_bit_offset () <= next_bit)
+		gcc_assert (start_bit >= item->get_start_offset ());
+		gcc_assert (start_bit < item->get_next_offset ());
+		if (item->get_start_offset () == start_bit
+		    && item->get_next_offset () <= next_bit)
 		  complain_about_fully_uninit_item (*item);
 		else
 		  complain_about_partially_uninit_item (*item);
-		start_bit = item->get_next_bit_offset ();
+		start_bit = item->get_next_offset ();
 		continue;
 	      }
 	    else
@@ -7169,34 +7178,38 @@ private:
     if (start_bit >= next_bit)
       return;
 
-    if (start_bit % 8 == 0 && next_bit % 8 == 0)
+    concrete_byte_offset start_byte;
+    concrete_byte_offset next_byte;
+    if (maybe_bytes_from_bits (start_bit, &start_byte)
+	&& maybe_bytes_from_bits (next_bit, &next_byte))
       {
 	/* Express in bytes.  */
-	byte_offset_t start_byte = start_bit / 8;
-	byte_offset_t last_byte = (next_bit / 8) - 1;
+	concrete_byte_offset last_byte = next_byte - 1_byte;
+	pp_element_integer e_start_byte (start_byte.get_integer ());
+	pp_element_integer e_last_byte (last_byte.get_integer ());
 	if (last_byte == start_byte)
 	  inform (loc,
-		  "byte %wu is uninitialized",
-		  start_byte.to_uhwi ());
+		  "byte %e is uninitialized",
+		  &e_start_byte);
 	else
 	  inform (loc,
-		  "bytes %wu - %wu are uninitialized",
-		  start_byte.to_uhwi (),
-		  last_byte.to_uhwi ());
+		  "bytes %e - %e are uninitialized",
+		  &e_start_byte, &e_last_byte);
       }
     else
       {
 	/* Express in bits.  */
-	bit_offset_t last_bit = next_bit - 1;
+	concrete_bit_offset last_bit = next_bit - 1_bit;
+	pp_element_integer e_start_bit (start_bit.get_integer ());
+	pp_element_integer e_last_bit (last_bit.get_integer ());
 	if (last_bit == start_bit)
 	  inform (loc,
-		  "bit %wu is uninitialized",
-		  start_bit.to_uhwi ());
+		  "bit %e is uninitialized",
+		  &e_start_bit);
 	else
 	  inform (loc,
-		  "bits %wu - %wu are uninitialized",
-		  start_bit.to_uhwi (),
-		  last_bit.to_uhwi ());
+		  "bits %e - %e are uninitialized",
+		  &e_start_bit, &e_last_bit);
       }
   }
 
@@ -7204,59 +7217,71 @@ private:
   complain_about_fully_uninit_item (const record_layout::item &item)
   {
     const_tree field = item.m_field;
-    bit_size_t num_bits = item.m_bit_range.m_size_in_bits;
+    concrete_bit_size num_bits = item.m_bit_range.get_size ();
     if (item.m_is_padding)
       {
-	if (num_bits % 8 == 0)
+	concrete_byte_size num_bytes;
+	if (maybe_bytes_from_bits (num_bits, &num_bytes))
 	  {
 	    /* Express in bytes.  */
-	    byte_size_t num_bytes = num_bits / BITS_PER_UNIT;
-	    if (num_bytes == 1)
+	    if (num_bytes == 1_byte)
 	      inform (DECL_SOURCE_LOCATION (field),
 		      "padding after field %qD is uninitialized (1 byte)",
 		      field);
 	    else
-	      inform (DECL_SOURCE_LOCATION (field),
-		      "padding after field %qD is uninitialized (%wu bytes)",
-		      field, num_bytes.to_uhwi ());
+	      {
+		pp_element_integer e_num_bytes (num_bytes.get_integer ());
+		inform (DECL_SOURCE_LOCATION (field),
+			"padding after field %qD is uninitialized (%e bytes)",
+			field, &e_num_bytes);
+	      }
 	  }
 	else
 	  {
 	    /* Express in bits.  */
-	    if (num_bits == 1)
+	    if (num_bits == 1_bit)
 	      inform (DECL_SOURCE_LOCATION (field),
 		      "padding after field %qD is uninitialized (1 bit)",
 		      field);
 	    else
-	      inform (DECL_SOURCE_LOCATION (field),
-		      "padding after field %qD is uninitialized (%wu bits)",
-		      field, num_bits.to_uhwi ());
+	      {
+		pp_element_integer e_num_bits (num_bits.get_integer ());
+		inform (DECL_SOURCE_LOCATION (field),
+			"padding after field %qD is uninitialized (%e bits)",
+			field, &e_num_bits);
+	      }
 	  }
       }
     else
       {
-	if (num_bits % 8 == 0)
+	concrete_byte_size num_bytes;
+	if (maybe_bytes_from_bits (num_bits, &num_bytes))
 	  {
 	    /* Express in bytes.  */
-	    byte_size_t num_bytes = num_bits / BITS_PER_UNIT;
-	    if (num_bytes == 1)
+	    if (num_bytes == 1_byte)
 	      inform (DECL_SOURCE_LOCATION (field),
 		      "field %qD is uninitialized (1 byte)", field);
 	    else
-	      inform (DECL_SOURCE_LOCATION (field),
-		      "field %qD is uninitialized (%wu bytes)",
-		      field, num_bytes.to_uhwi ());
+	      {
+		pp_element_integer e_num_bytes (num_bytes.get_integer ());
+		inform (DECL_SOURCE_LOCATION (field),
+			"field %qD is uninitialized (%e bytes)",
+			field, &e_num_bytes);
+	      }
 	  }
 	else
 	  {
 	    /* Express in bits.  */
-	    if (num_bits == 1)
+	    if (num_bits == 1_bit)
 	      inform (DECL_SOURCE_LOCATION (field),
 		      "field %qD is uninitialized (1 bit)", field);
 	    else
-	      inform (DECL_SOURCE_LOCATION (field),
-		      "field %qD is uninitialized (%wu bits)",
-		      field, num_bits.to_uhwi ());
+	      {
+		pp_element_integer e_num_bits (num_bits.get_integer ());
+		inform (DECL_SOURCE_LOCATION (field),
+			"field %qD is uninitialized (%e bits)",
+			field, &e_num_bits);
+	      }
 	  }
       }
   }
@@ -7292,6 +7317,7 @@ private:
   const region *m_src_region;
   const region *m_dest_region;
   const svalue *m_copied_sval;
+  symbolic::node_manager &m_node_mgr;
 };
 
 /* Return true if any part of SVAL is uninitialized.  */
@@ -7299,34 +7325,11 @@ private:
 static bool
 contains_uninit_p (const svalue *sval)
 {
-  switch (sval->get_kind ())
-    {
-    default:
-      return false;
-    case SK_POISONED:
-      {
-	const poisoned_svalue *psval
-	  = as_a <const poisoned_svalue *> (sval);
-	return psval->get_poison_kind () == poison_kind::uninit;
-      }
-    case SK_COMPOUND:
-      {
-	const compound_svalue *compound_sval
-	  = as_a <const compound_svalue *> (sval);
-
-	for (auto iter = compound_sval->begin ();
-	     iter != compound_sval->end (); ++iter)
-	  {
-	    const svalue *inner_sval = iter->second;
-	    if (const poisoned_svalue *psval
-		= inner_sval->dyn_cast_poisoned_svalue ())
-	      if (psval->get_poison_kind () == poison_kind::uninit)
-		return true;
-	  }
-
-	return false;
-      }
-    }
+  poison_finder v;
+  sval->accept_node_visitor (v);
+  if (!v.m_found_poison)
+    return false;
+  return v.m_pkind == poison_kind::uninit;
 }
 
 /* Function for use by plugins when simulating writing data through a
@@ -7347,10 +7350,14 @@ region_model::maybe_complain_about_infoleak (const region *dst_reg,
 {
   /* Check for exposure.  */
   if (contains_uninit_p (copied_sval))
-    ctxt->warn
-      (std::make_unique<exposure_through_uninit_copy> (src_reg,
-						       dst_reg,
-						       copied_sval));
+    {
+      auto &node_mgr = get_manager ()->get_node_manager ();
+      ctxt->warn
+	(std::make_unique<exposure_through_uninit_copy> (src_reg,
+							 dst_reg,
+							 copied_sval,
+							 node_mgr));
+    }
 }
 
 /* Set errno to a positive symbolic int, as if some error has occurred.  */
@@ -7415,44 +7422,6 @@ region_model_context_decorator::add_event (std::unique_ptr<checker_event> event)
 
 /* struct model_merger.  */
 
-/* Dump a multiline representation of this merger to PP.  */
-
-void
-model_merger::dump_to_pp (pretty_printer *pp, bool simple) const
-{
-  pp_string (pp, "model A:");
-  pp_newline (pp);
-  m_model_a->dump_to_pp (pp, simple, true);
-  pp_newline (pp);
-
-  pp_string (pp, "model B:");
-  pp_newline (pp);
-  m_model_b->dump_to_pp (pp, simple, true);
-  pp_newline (pp);
-
-  pp_string (pp, "merged model:");
-  pp_newline (pp);
-  m_merged_model->dump_to_pp (pp, simple, true);
-  pp_newline (pp);
-}
-
-/* Dump a multiline representation of this merger to FILE.  */
-
-void
-model_merger::dump (FILE *fp, bool simple) const
-{
-  tree_dump_pretty_printer pp (fp);
-  dump_to_pp (&pp, simple);
-}
-
-/* Dump a multiline representation of this merger to stderr.  */
-
-DEBUG_FUNCTION void
-model_merger::dump (bool simple) const
-{
-  dump (stderr, simple);
-}
-
 /* Return true if it's OK to merge SVAL with other svalues.  */
 
 bool
@@ -7477,6 +7446,17 @@ model_merger::mergeable_svalue_p (const svalue *sval) const
   return true;
 }
 
+/* Return true if it's OK to merge BV with other bit vectors.  */
+
+bool
+model_merger::mergeable_bit_vector_p (const symbolic::bit_vector &bv) const
+{
+  if (auto *from_sval = bv.dyn_cast_bit_vector_from_svalue ())
+    return mergeable_svalue_p (&from_sval->get_svalue ());
+
+  return true;
+}
+
 /* Mark WIDENING_SVAL as changing meaning during the merge.  */
 
 void
@@ -7486,14 +7466,6 @@ model_merger::on_widening_reuse (const widening_svalue *widening_sval)
 }
 
 } // namespace ana
-
-/* Dump RMODEL fully to stderr (i.e. without summarization).  */
-
-DEBUG_FUNCTION void
-debug (const region_model &rmodel)
-{
-  rmodel.dump (false);
-}
 
 // class rejected_constraint
 
@@ -7567,9 +7539,9 @@ rejected_ranges_constraint::to_json () const
 
 /* engine's ctor.  */
 
-engine::engine (region_model_manager &mgr,
+engine::engine (symbolic::node_manager &node_mgr,
 		const supergraph *sg)
-: m_mgr (mgr),
+: m_node_mgr (node_mgr),
   m_sg (sg)
 {
 }
@@ -7579,7 +7551,7 @@ engine::engine (region_model_manager &mgr,
 void
 engine::log_stats (logger *logger) const
 {
-  m_mgr.log_stats (logger, true);
+  m_node_mgr.log_stats (logger, true);
 }
 
 namespace ana {
@@ -7683,108 +7655,23 @@ assert_dump_tree_eq (const location &loc, tree t, const char *expected)
   assert_dump_tree_eq ((SELFTEST_LOCATION), (T), (EXPECTED)); \
   SELFTEST_END_STMT
 
-/* Implementation detail of ASSERT_DUMP_EQ.  */
-
-static void
-assert_dump_eq (const location &loc,
-		const region_model &model,
-		bool summarize,
-		const char *expected)
-{
-  auto_fix_quotes sentinel;
-  pretty_printer pp;
-  pp_format_decoder (&pp) = default_tree_printer;
-
-  model.dump_to_pp (&pp, summarize, true);
-  ASSERT_STREQ_AT (loc, pp_formatted_text (&pp), expected);
-}
-
-/* Assert that MODEL.dump_to_pp (SUMMARIZE) is EXPECTED.  */
-
-#define ASSERT_DUMP_EQ(MODEL, SUMMARIZE, EXPECTED) \
-  SELFTEST_BEGIN_STMT							\
-  assert_dump_eq ((SELFTEST_LOCATION), (MODEL), (SUMMARIZE), (EXPECTED)); \
-  SELFTEST_END_STMT
-
 /* Smoketest for region_model::dump_to_pp.  */
 
 static void
 test_dump ()
 {
-  region_model_manager mgr;
-  region_model model (&mgr);
-
-  ASSERT_DUMP_EQ (model, false,
-		  "stack depth: 0\n"
-		  "m_called_unknown_fn: FALSE\n"
-		  "constraint_manager:\n"
-		  "  equiv classes:\n"
-		  "  constraints:\n");
-  ASSERT_DUMP_EQ (model, true,
-		  "stack depth: 0\n"
-		  "m_called_unknown_fn: FALSE\n"
-		  "constraint_manager:\n"
-		  "  equiv classes:\n"
-		  "  constraints:\n");
+  symbolic::node_manager node_mgr;
+  region_model model (node_mgr);
 
   text_art::ascii_theme theme;
   pretty_printer pp;
-  dump_to_pp (model, &theme, &pp);
+  symbolic::dump_node_tree_to_pp<region_model> (model, &theme, &pp,
+						false, false);
   ASSERT_STREQ ("Region Model\n"
 		"`- Store\n"
 		"   `- m_called_unknown_fn: false\n",
 		pp_formatted_text (&pp));
 }
-
-/* Helper function for selftests.  Create a struct or union type named NAME,
-   with the fields given by the FIELD_DECLS in FIELDS.
-   If IS_STRUCT is true create a RECORD_TYPE (aka a struct), otherwise
-   create a UNION_TYPE.  */
-
-static tree
-make_test_compound_type (const char *name, bool is_struct,
-			 const auto_vec<tree> *fields)
-{
-  tree t = make_node (is_struct ? RECORD_TYPE : UNION_TYPE);
-  TYPE_NAME (t) = get_identifier (name);
-  TYPE_SIZE (t) = 0;
-
-  tree fieldlist = NULL_TREE;
-  int i;
-  tree field;
-  FOR_EACH_VEC_ELT (*fields, i, field)
-    {
-      gcc_assert (TREE_CODE (field) == FIELD_DECL);
-      DECL_CONTEXT (field) = t;
-      fieldlist = chainon (field, fieldlist);
-    }
-  fieldlist = nreverse (fieldlist);
-  TYPE_FIELDS (t) = fieldlist;
-
-  layout_type (t);
-  return t;
-}
-
-/* Selftest fixture for creating the type "struct coord {int x; int y; };".  */
-
-struct coord_test
-{
-  coord_test ()
-  {
-    auto_vec<tree> fields;
-    m_x_field = build_decl (UNKNOWN_LOCATION, FIELD_DECL,
-			       get_identifier ("x"), integer_type_node);
-    fields.safe_push (m_x_field);
-    m_y_field = build_decl (UNKNOWN_LOCATION, FIELD_DECL,
-			       get_identifier ("y"), integer_type_node);
-    fields.safe_push (m_y_field);
-    m_coord_type = make_test_compound_type ("coord", true, &fields);
-  }
-
-  tree m_x_field;
-  tree m_y_field;
-  tree m_coord_type;
-};
 
 /* Verify usage of a struct.  */
 
@@ -7802,47 +7689,94 @@ test_struct ()
   tree int_17 = build_int_cst (integer_type_node, 17);
   tree int_m3 = build_int_cst (integer_type_node, -3);
 
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
+  auto &bit_mgr = node_mgr.get_scalars ().get_bits ();
+  region_model model (node_mgr);
   /* Set fields in order y, then x.  */
   model.set_value (c_y, int_m3, nullptr);
   model.set_value (c_x, int_17, nullptr);
 
-  /* Verify get_offset for "c.x".  */
+  const region *c_reg = model.get_lvalue (c, nullptr);
+
+  diagnostics::markup::lowering_options opts;
+  ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*c_reg, opts, "c");
+
+  auto int_size_bits = concrete_bit_size (INT_TYPE_SIZE);
+  auto int_size_bytes = concrete_byte_size (INT_TYPE_SIZE / BITS_PER_UNIT);
+
+  /* Verify offsets/pointers for "c.x".  */
   {
     const region *c_x_reg = model.get_lvalue (c_x, nullptr);
-    region_offset offset = c_x_reg->get_offset (&mgr);
-    ASSERT_EQ (offset.get_base_region (), model.get_lvalue (c, nullptr));
-    ASSERT_EQ (offset.get_bit_offset (), 0);
+
+    ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*c_x_reg, opts, "c.x");
+
+    ASSERT_SAME_SYMBOLIC_NODE
+      (c_x_reg->maybe_get_bit_offset_relative_to_parent (mgr),
+       &node_mgr.get_scalars ().get_bits ().get_concrete (0_bits));
+
+    ASSERT_SAME_SYMBOLIC_NODE
+      (c_x_reg->maybe_get_byte_offset_relative_to_parent (mgr),
+       &node_mgr.get_scalars ().get_bytes ().get_concrete (0_bytes));
+
+    auto sym_ptr = c_x_reg->get_pointer (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE (sym_ptr.get_cluster_region (),
+			*c_reg);
+    ASSERT_SAME_SYMBOLIC_NODE
+      (sym_ptr.get_byte_offset (),
+       node_mgr.get_scalars ().get_bytes ().get_concrete (0_bytes));
+
+    ASSERT_EQ (c_reg->get_pointer (mgr), c_x_reg->get_pointer (mgr));
+
+    auto mem_range = c_x_reg->get_memory_range (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE (mem_range.get_cluster_region (), *c_reg);
+    ASSERT_EQ
+      (mem_range.get_bit_range (),
+       symbolic_from_concrete (concrete_bit_range (0_bits, int_size_bits),
+			       bit_mgr));
+    ASSERT_SAME_SYMBOLIC_NODE
+      (model.maybe_get_region_for_mem_range (mem_range, TREE_TYPE (c_x)),
+       c_x_reg);
   }
 
-  /* Verify get_offset for "c.y".  */
+  /* Verify offsets/pointers for "c.y".  */
   {
     const region *c_y_reg = model.get_lvalue (c_y, nullptr);
-    region_offset offset = c_y_reg->get_offset (&mgr);
-    ASSERT_EQ (offset.get_base_region (), model.get_lvalue (c, nullptr));
-    ASSERT_EQ (offset.get_bit_offset (), INT_TYPE_SIZE);
-  }
 
-  /* Check iteration order of binding_cluster (and thus of binding_map).  */
-  {
-    std::vector<binding_map::binding_pair> vec;
-    auto cluster
-      = model.get_store ()->get_cluster (model.get_lvalue (c, nullptr));
-    for (auto iter : *cluster)
-      vec.push_back (iter);
-    ASSERT_EQ (vec.size (), 2);
-    /* we should get them back in ascending order in memory (x then y).  */
-    /* x */
-    ASSERT_EQ (vec[0].m_key->dyn_cast_concrete_binding ()->get_bit_range (),
-	       bit_range (0, INT_TYPE_SIZE));
-    ASSERT_TRUE (tree_int_cst_equal(vec[0].m_sval->maybe_get_constant (),
-				    int_17));
-    /* y */
-    ASSERT_EQ (vec[1].m_key->dyn_cast_concrete_binding ()->get_bit_range (),
-	       bit_range (INT_TYPE_SIZE, INT_TYPE_SIZE));
-    ASSERT_TRUE (tree_int_cst_equal(vec[1].m_sval->maybe_get_constant (),
-				    int_m3));
+    ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*c_y_reg, opts, "c.y");
+
+    ASSERT_SAME_SYMBOLIC_NODE
+      (c_y_reg->maybe_get_bit_offset_relative_to_parent (mgr),
+       &node_mgr.get_scalars ().get_bits ().get_concrete (int_size_bits));
+
+    ASSERT_SAME_SYMBOLIC_NODE
+      (c_y_reg->maybe_get_byte_offset_relative_to_parent (mgr),
+       &node_mgr.get_scalars ().get_bytes ().get_concrete (int_size_bytes));
+
+    auto sym_ptr = c_y_reg->get_pointer (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE (sym_ptr.get_cluster_region (),
+			       *c_reg);
+    ASSERT_SAME_SYMBOLIC_NODE
+      (sym_ptr.get_byte_offset (),
+       node_mgr.get_scalars ().get_bytes ().get_concrete (int_size_bytes));
+
+    ASSERT_NE (c_reg->get_pointer (mgr), c_y_reg->get_pointer (mgr));
+
+    ASSERT_SAME_SYMBOLIC_NODE
+      (model.maybe_get_region_for_mem_range (c_y_reg->get_memory_range (mgr),
+					     TREE_TYPE (c_x)),
+       c_y_reg);
+
+    auto mem_range = c_y_reg->get_memory_range (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE (mem_range.get_cluster_region (), *c_reg);
+    ASSERT_EQ
+      (mem_range.get_bit_range (),
+       symbolic_from_concrete (concrete_bit_range (int_size_bits,
+						   int_size_bits),
+			       bit_mgr));
+    ASSERT_SAME_SYMBOLIC_NODE
+      (model.maybe_get_region_for_mem_range (mem_range, TREE_TYPE (c_y)),
+       c_y_reg);
   }
 }
 
@@ -7856,13 +7790,18 @@ test_array_1 ()
 
   tree a = build_global_decl ("a", arr_type);
 
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model model (node_mgr);
   tree int_0 = integer_zero_node;
   tree a_0 = build4 (ARRAY_REF, char_type_node,
 		     a, int_0, NULL_TREE, NULL_TREE);
   tree char_A = build_int_cst (char_type_node, 'A');
   model.set_value (a_0, char_A, nullptr);
+
+  diagnostics::markup::lowering_options opts;
+  ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*model.get_lvalue (a_0, nullptr),
+				       opts,
+				       "a[0]");
 }
 
 /* Verify that region_model::get_representative_tree works as expected.  */
@@ -7870,12 +7809,12 @@ test_array_1 ()
 static void
 test_get_representative_tree ()
 {
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
 
   /* STRING_CST.  */
   {
     tree string_cst = build_string (4, "foo");
-    region_model m (&mgr);
+    region_model m (node_mgr);
     const svalue *str_sval = m.get_rvalue (string_cst, nullptr);
     tree rep = m.get_representative_tree (str_sval);
     ASSERT_EQ (rep, string_cst);
@@ -7884,10 +7823,10 @@ test_get_representative_tree ()
   /* String literal.  */
   {
     tree string_cst_ptr = build_string_literal (4, "foo");
-    region_model m (&mgr);
+    region_model m (node_mgr);
     const svalue *str_sval = m.get_rvalue (string_cst_ptr, nullptr);
     tree rep = m.get_representative_tree (str_sval);
-    ASSERT_DUMP_TREE_EQ (rep, "&\"foo\"[0]");
+    ASSERT_DUMP_TREE_EQ (rep, "\"foo\"");
   }
 
   /* Value of an element within an array.  */
@@ -7895,13 +7834,13 @@ test_get_representative_tree ()
     tree tlen = size_int (10);
     tree arr_type = build_array_type (char_type_node, build_index_type (tlen));
     tree a = build_global_decl ("a", arr_type);
-    placeholder_svalue test_sval (mgr.alloc_symbol_id (),
+    placeholder_svalue test_sval (node_mgr.alloc_node_id (),
 				  char_type_node, "test value");
 
     /* Value of a[3].  */
     {
       test_region_model_context ctxt;
-      region_model model (&mgr);
+      region_model model (node_mgr);
       tree int_3 = build_int_cst (integer_type_node, 3);
       tree a_3 = build4 (ARRAY_REF, char_type_node,
 			 a, int_3, NULL_TREE, NULL_TREE);
@@ -7914,7 +7853,7 @@ test_get_representative_tree ()
     /* Value of a[0].  */
     {
       test_region_model_context ctxt;
-      region_model model (&mgr);
+      region_model model (node_mgr);
       tree idx = integer_zero_node;
       tree a_0 = build4 (ARRAY_REF, char_type_node,
 			 a, idx, NULL_TREE, NULL_TREE);
@@ -7939,9 +7878,9 @@ test_get_representative_tree ()
 
     /* Value of initial field.  */
     {
-      region_model m (&mgr);
+      region_model m (node_mgr);
       const region *c_x_reg = m.get_lvalue (c_x, &ctxt);
-      placeholder_svalue test_sval_x (mgr.alloc_symbol_id (),
+      placeholder_svalue test_sval_x (node_mgr.alloc_node_id (),
 				      integer_type_node, "test x val");
       m.set_value (c_x_reg, &test_sval_x, &ctxt);
       tree rep = m.get_representative_tree (&test_sval_x);
@@ -7950,14 +7889,43 @@ test_get_representative_tree ()
 
     /* Value of non-initial field.  */
     {
-      region_model m (&mgr);
+      region_model m (node_mgr);
       const region *c_y_reg = m.get_lvalue (c_y, &ctxt);
-      placeholder_svalue test_sval_y (mgr.alloc_symbol_id (),
+      placeholder_svalue test_sval_y (node_mgr.alloc_node_id (),
 				      integer_type_node, "test y val");
       m.set_value (c_y_reg, &test_sval_y, &ctxt);
       tree rep = m.get_representative_tree (&test_sval_y);
       ASSERT_DUMP_TREE_EQ (rep, "c.y");
     }
+  }
+
+  /* Value of a single field within a struct,
+     so sizeof(field) == sizeof(struct).
+  */
+  {
+    /* Consider:
+       | struct foo {
+       |   void *ptr;
+       | };
+       | c.ptr = VAL;
+    */
+    tree t_field_ptr = build_decl (UNKNOWN_LOCATION, FIELD_DECL,
+				   get_identifier ("ptr"), ptr_type_node);
+    tree t_struct_foo_type = make_test_compound_type ("foo", true, {t_field_ptr});
+    tree c = build_global_decl ("c", t_struct_foo_type);
+    tree c_ptr = build3 (COMPONENT_REF, TREE_TYPE (t_field_ptr),
+			 c, t_field_ptr, NULL_TREE);
+
+    test_region_model_context ctxt;
+
+    /* Value of single field.  */
+    region_model m (node_mgr);
+    const region *c_ptr_reg = m.get_lvalue (c_ptr, &ctxt);
+    placeholder_svalue test_val (node_mgr.alloc_node_id (),
+				 ptr_type_node, "test val");
+    m.set_value (c_ptr_reg, &test_val, &ctxt);
+    tree rep = m.get_representative_tree (&test_val);
+    ASSERT_DUMP_TREE_EQ (rep, "c.ptr");
   }
 }
 
@@ -7971,13 +7939,18 @@ test_unique_constants ()
   tree int_42 = build_int_cst (integer_type_node, 42);
 
   test_region_model_context ctxt;
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model model (node_mgr);
   ASSERT_EQ (model.get_rvalue (int_0, &ctxt), model.get_rvalue (int_0, &ctxt));
   ASSERT_EQ (model.get_rvalue (int_42, &ctxt),
 	     model.get_rvalue (int_42, &ctxt));
   ASSERT_NE (model.get_rvalue (int_0, &ctxt), model.get_rvalue (int_42, &ctxt));
   ASSERT_EQ (ctxt.get_num_diagnostics (), 0);
+
+  diagnostics::markup::lowering_options opts;
+  ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*model.get_rvalue (int_42, &ctxt),
+				       opts,
+				       "42");
 
   /* A "(const int)42" will be a different tree from "(int)42)"...  */
   tree const_int_type_node
@@ -7999,7 +7972,8 @@ test_unique_constants ()
 static void
 test_unique_unknowns ()
 {
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   const svalue *unknown_int
     = mgr.get_or_create_unknown_svalue (integer_type_node);
   /* Repeated calls with the same type should get the same "unknown"
@@ -8017,6 +7991,9 @@ test_unique_unknowns ()
      svalue.  */
   const svalue *unknown_NULL_type_2 = mgr.get_or_create_unknown_svalue (nullptr);
   ASSERT_EQ (unknown_NULL_type, unknown_NULL_type_2);
+
+  diagnostics::markup::lowering_options opts;
+  ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*unknown_int, opts, "unknown");
 }
 
 /* Verify that initial_svalue are handled as expected.  */
@@ -8024,18 +8001,22 @@ test_unique_unknowns ()
 static void
 test_initial_svalue_folding ()
 {
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   tree x = build_global_decl ("x", integer_type_node);
   tree y = build_global_decl ("y", integer_type_node);
 
   test_region_model_context ctxt;
-  region_model model (&mgr);
+  region_model model (node_mgr);
   const svalue *x_init = model.get_rvalue (x, &ctxt);
   const svalue *y_init = model.get_rvalue (y, &ctxt);
   ASSERT_NE (x_init, y_init);
   const region *x_reg = model.get_lvalue (x, &ctxt);
-  ASSERT_EQ (x_init, mgr.get_or_create_initial_value (x_reg));
+  ASSERT_SAME_SYMBOLIC_NODE (x_init,
+			     mgr.get_or_create_initial_value (x_reg));
 
+  diagnostics::markup::lowering_options opts;
+  ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*x_init, opts, "x");
 }
 
 /* Verify that unary ops are folded as expected.  */
@@ -8043,16 +8024,19 @@ test_initial_svalue_folding ()
 static void
 test_unaryop_svalue_folding ()
 {
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
+
   tree x = build_global_decl ("x", integer_type_node);
   tree y = build_global_decl ("y", integer_type_node);
 
   test_region_model_context ctxt;
-  region_model model (&mgr);
+  region_model model (node_mgr);
   const svalue *x_init = model.get_rvalue (x, &ctxt);
   const svalue *y_init = model.get_rvalue (y, &ctxt);
   const region *x_reg = model.get_lvalue (x, &ctxt);
-  ASSERT_EQ (x_init, mgr.get_or_create_initial_value (x_reg));
+  ASSERT_SAME_SYMBOLIC_NODE (x_init,
+			     mgr.get_or_create_initial_value (x_reg));
 
   /* "(int)x" -> "x".  */
   ASSERT_EQ (x_init, mgr.get_or_create_cast (integer_type_node, x_init));
@@ -8083,7 +8067,8 @@ test_binop_svalue_folding ()
 {
 #define NUM_CSTS 10
   tree cst_int[NUM_CSTS];
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   const svalue *cst_sval[NUM_CSTS];
   for (int i = 0; i < NUM_CSTS; i++)
     {
@@ -8131,7 +8116,7 @@ test_binop_svalue_folding ()
   tree x = build_global_decl ("x", integer_type_node);
 
   test_region_model_context ctxt;
-  region_model model (&mgr);
+  region_model model (node_mgr);
   const svalue *x_init = model.get_rvalue (x, &ctxt);
 
   /* PLUS_EXPR folding.  */
@@ -8191,13 +8176,16 @@ test_binop_svalue_folding ()
 			       x_init_plus_one, cst_sval[1]);
   ASSERT_EQ (x_init_plus_one_plus_one, x_init_plus_two);
 
+  diagnostics::markup::lowering_options opts;
+  ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*x_init_plus_one, opts, "x + 1");
+
   /* Verify various binops on booleans.  */
   {
     const svalue *sval_true = mgr.get_or_create_int_cst (boolean_type_node, 1);
     const svalue *sval_false = mgr.get_or_create_int_cst (boolean_type_node, 0);
     const svalue *sval_unknown
       = mgr.get_or_create_unknown_svalue (boolean_type_node);
-    const placeholder_svalue sval_placeholder (mgr.alloc_symbol_id (),
+    const placeholder_svalue sval_placeholder (mgr.alloc_node_id (),
 					       boolean_type_node, "v");
     for (auto op : {BIT_IOR_EXPR, TRUTH_OR_EXPR})
       {
@@ -8213,92 +8201,15 @@ test_binop_svalue_folding ()
       }
     for (auto op : {BIT_AND_EXPR, TRUTH_AND_EXPR})
       {
-	ASSERT_EQ (mgr.get_or_create_binop (boolean_type_node, op,
-					    sval_false, sval_unknown),
-		   sval_false);
-	ASSERT_EQ (mgr.get_or_create_binop (boolean_type_node, op,
-					    sval_true, sval_unknown),
-		   sval_unknown);
-	ASSERT_EQ (mgr.get_or_create_binop (boolean_type_node, op,
-					    sval_true, &sval_placeholder),
-		   &sval_placeholder);
+	ASSERT_SAME_SYMBOLIC_NODE
+	  (mgr.get_or_create_binop (boolean_type_node, op,
+				    sval_false, sval_unknown),
+	   sval_false);
+	ASSERT_SAME_SYMBOLIC_NODE
+	  (mgr.get_or_create_binop (boolean_type_node, op,
+				    sval_true, sval_unknown),
+	   sval_unknown);
       }
-  }
-}
-
-/* Verify that sub_svalues are folded as expected.  */
-
-static void
-test_sub_svalue_folding ()
-{
-  coord_test ct;
-  tree c = build_global_decl ("c", ct.m_coord_type);
-  tree c_x = build3 (COMPONENT_REF, TREE_TYPE (ct.m_x_field),
-		     c, ct.m_x_field, NULL_TREE);
-
-  region_model_manager mgr;
-  region_model model (&mgr);
-  test_region_model_context ctxt;
-  const region *c_x_reg = model.get_lvalue (c_x, &ctxt);
-
-  /* Verify that sub_svalue of "unknown" simply
-     yields an unknown.  */
-
-  const svalue *unknown = mgr.get_or_create_unknown_svalue (ct.m_coord_type);
-  const svalue *sub = mgr.get_or_create_sub_svalue (TREE_TYPE (ct.m_x_field),
-						      unknown, c_x_reg);
-  ASSERT_EQ (sub->get_kind (), SK_UNKNOWN);
-  ASSERT_EQ (sub->get_type (), TREE_TYPE (ct.m_x_field));
-}
-
-/* Get BIT within VAL as a symbolic value within MGR.  */
-
-static const svalue *
-get_bit (region_model_manager *mgr,
-	 bit_offset_t bit,
-	 unsigned HOST_WIDE_INT val)
-{
-  const svalue *inner_svalue
-    = mgr->get_or_create_int_cst (unsigned_type_node, val);
-  return mgr->get_or_create_bits_within (boolean_type_node,
-					 bit_range (bit, 1),
-					 inner_svalue);
-}
-
-/* Verify that bits_within_svalues are folded as expected.  */
-
-static void
-test_bits_within_svalue_folding ()
-{
-  region_model_manager mgr;
-
-  const svalue *zero = mgr.get_or_create_int_cst (boolean_type_node, 0);
-  const svalue *one = mgr.get_or_create_int_cst (boolean_type_node, 1);
-
-  {
-    const unsigned val = 0x0000;
-    for (unsigned bit = 0; bit < 16; bit++)
-      ASSERT_EQ (get_bit (&mgr, bit, val), zero);
-  }
-
-  {
-    const unsigned val = 0x0001;
-    ASSERT_EQ (get_bit (&mgr, 0, val), one);
-    for (unsigned bit = 1; bit < 16; bit++)
-      ASSERT_EQ (get_bit (&mgr, bit, val), zero);
-  }
-
-  {
-    const unsigned val = 0x8000;
-    for (unsigned bit = 0; bit < 15; bit++)
-      ASSERT_EQ (get_bit (&mgr, bit, val), zero);
-    ASSERT_EQ (get_bit (&mgr, 15, val), one);
-  }
-
-  {
-    const unsigned val = 0xFFFF;
-    for (unsigned bit = 0; bit < 16; bit++)
-      ASSERT_EQ (get_bit (&mgr, bit, val), one);
   }
 }
 
@@ -8307,7 +8218,8 @@ test_bits_within_svalue_folding ()
 static void
 test_descendent_of_p ()
 {
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   const region *stack = mgr.get_stack_region ();
   const region *heap = mgr.get_heap_region ();
   const region *code = mgr.get_code_region ();
@@ -8334,15 +8246,22 @@ static void
 test_bit_range_regions ()
 {
   tree x = build_global_decl ("x", integer_type_node);
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   const region *x_reg = mgr.get_region_for_global (x);
   const region *byte0
-    = mgr.get_bit_range (x_reg, char_type_node, bit_range (0, 8));
+    = mgr.get_bit_range (x_reg, char_type_node,
+			 concrete_bit_range (0_bits, 8_bits));
   const region *byte1
-    = mgr.get_bit_range (x_reg, char_type_node, bit_range (8, 8));
+    = mgr.get_bit_range (x_reg, char_type_node,
+			 concrete_bit_range (8_bits, 8_bits));
   ASSERT_TRUE (byte0->descendent_of_p (x_reg));
   ASSERT_TRUE (byte1->descendent_of_p (x_reg));
   ASSERT_NE (byte0, byte1);
+
+  diagnostics::markup::lowering_options opts;
+  ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*byte1, opts,
+				       "bit_range_region (x, bits=[8, 16))");
 }
 
 /* Verify that simple assignments work as expected.  */
@@ -8355,8 +8274,8 @@ test_assignment ()
   tree y = build_global_decl ("y", integer_type_node);
 
   /* "x == 0", then use of y, then "y = 0;".  */
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model model (node_mgr);
   ADD_SAT_CONSTRAINT (model, x, EQ_EXPR, int_0);
   ASSERT_CONDITION_UNKNOWN (model, y, EQ_EXPR, int_0);
   model.set_value (model.get_lvalue (y, nullptr),
@@ -8387,8 +8306,8 @@ test_compound_assignment ()
   tree int_17 = build_int_cst (integer_type_node, 17);
   tree int_m3 = build_int_cst (integer_type_node, -3);
 
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model model (node_mgr);
   model.set_value (c_x, int_17, nullptr);
   model.set_value (c_y, int_m3, nullptr);
 
@@ -8447,9 +8366,10 @@ test_stack_frames ()
   /* "q" global.  */
   tree q = build_global_decl ("q", ptr_type_node);
 
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   test_region_model_context ctxt;
-  region_model model (&mgr);
+  region_model model (node_mgr);
 
   /* Push stack frame for "parent_fn".  */
   const region *parent_frame_reg
@@ -8509,16 +8429,20 @@ test_stack_frames ()
   /* Verify that p (which was pointing at the local "x" in the popped
      frame) has been poisoned.  */
   const svalue *new_p_sval = model.get_rvalue (p, nullptr);
-  ASSERT_EQ (new_p_sval->get_kind (), SK_POISONED);
-  ASSERT_EQ (new_p_sval->dyn_cast_poisoned_svalue ()->get_poison_kind (),
+  ASSERT_EQ (new_p_sval->get_kind (), SK_BIT_VECTOR);
+  auto &new_p_bv
+    = new_p_sval->dyn_cast_svalue_from_bit_vector ()->get_bit_vector ();
+  ASSERT_EQ (new_p_bv.get_kind (), symbolic::bit_vector::kind::poisoned);
+  ASSERT_EQ (new_p_bv.dyn_cast_poisoned_bit_vector ()->get_poison_kind (),
 	     poison_kind::popped_stack);
 
   /* Verify that q still points to p, in spite of the region
      renumbering.  */
   const svalue *new_q_sval = model.get_rvalue (q, &ctxt);
-  ASSERT_EQ (new_q_sval->get_kind (), SK_REGION);
-  ASSERT_EQ (new_q_sval->maybe_get_region (),
-	     model.get_lvalue (p, &ctxt));
+  ASSERT_EQ (new_q_sval->get_kind (), SK_POINTER);
+  ASSERT_SAME_SYMBOLIC_NODE
+    (new_q_sval->maybe_get_symbolic_pointer ()->get_cluster_region (),
+     *model.get_lvalue (p, &ctxt));
 
   /* Verify that top of stack has been updated.  */
   ASSERT_EQ (model.get_current_frame (), parent_frame_reg);
@@ -8553,9 +8477,10 @@ test_get_representative_path_var ()
 		       integer_type_node);
   DECL_CONTEXT (n) = fndecl;
 
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   test_region_model_context ctxt;
-  region_model model (&mgr);
+  region_model model (node_mgr);
 
   /* Push 5 stack frames for "factorial", each with a param  */
   auto_vec<const region *> parm_regs;
@@ -8578,7 +8503,7 @@ test_get_representative_path_var ()
   for (int depth = 0; depth < 5; depth++)
     {
       {
-	svalue_set visited;
+	value_set visited;
 	ASSERT_EQ (model.get_representative_path_var (parm_regs[depth],
 						      &visited,
 						      nullptr),
@@ -8590,7 +8515,7 @@ test_get_representative_path_var ()
 		 parm_regs[depth]);
       /* ...and that we can locate the svalues.  */
       {
-	svalue_set visited;
+	value_set visited;
 	ASSERT_EQ (model.get_representative_path_var (parm_svals[depth],
 						      &visited,
 						      nullptr),
@@ -8608,9 +8533,9 @@ test_equality_1 ()
   tree int_17 = build_int_cst (integer_type_node, 17);
 
 /* Verify that "empty" region_model instances are equal to each other.  */
-  region_model_manager mgr;
-  region_model model0 (&mgr);
-  region_model model1 (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model model0 (node_mgr);
+  region_model model1 (node_mgr);
   ASSERT_EQ (model0, model1);
 
   /* Verify that setting state in model1 makes the models non-equal.  */
@@ -8647,8 +8572,8 @@ test_canonicalization_2 ()
   tree x = build_global_decl ("x", integer_type_node);
   tree y = build_global_decl ("y", integer_type_node);
 
-  region_model_manager mgr;
-  region_model model0 (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model model0 (node_mgr);
   model0.set_value (model0.get_lvalue (x, nullptr),
 		    model0.get_rvalue (int_42, nullptr),
 		    nullptr);
@@ -8656,7 +8581,7 @@ test_canonicalization_2 ()
 		    model0.get_rvalue (int_113, nullptr),
 		    nullptr);
 
-  region_model model1 (&mgr);
+  region_model model1 (node_mgr);
   model1.set_value (model1.get_lvalue (y, nullptr),
 		    model1.get_rvalue (int_113, nullptr),
 		    nullptr);
@@ -8681,12 +8606,12 @@ test_canonicalization_3 ()
   tree x = build_global_decl ("x", integer_type_node);
   tree y = build_global_decl ("y", integer_type_node);
 
-  region_model_manager mgr;
-  region_model model0 (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model model0 (node_mgr);
   model0.add_constraint (x, GT_EXPR, int_3, nullptr);
   model0.add_constraint (y, GT_EXPR, int_42, nullptr);
 
-  region_model model1 (&mgr);
+  region_model model1 (node_mgr);
   model1.add_constraint (y, GT_EXPR, int_42, nullptr);
   model1.add_constraint (x, GT_EXPR, int_3, nullptr);
 
@@ -8704,8 +8629,8 @@ test_canonicalization_4 ()
   auto_vec<tree> csts;
   append_interesting_constants (&csts);
 
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model model (node_mgr);
 
   for (tree cst : csts)
     model.get_rvalue (cst, nullptr);
@@ -8722,14 +8647,15 @@ test_canonicalization_4 ()
 
 static void
 assert_region_models_merge (tree expr, tree val_a, tree val_b,
-			     region_model *out_merged_model,
-			     const svalue **out_merged_svalue)
+			    region_model *out_merged_model,
+			    const svalue **out_merged_svalue)
 {
   region_model_manager *mgr = out_merged_model->get_manager ();
+  auto &node_mgr = mgr->get_node_manager ();
   program_point point (program_point::origin (*mgr));
   test_region_model_context ctxt;
-  region_model model0 (mgr);
-  region_model model1 (mgr);
+  region_model model0 (node_mgr);
+  region_model model1 (node_mgr);
   if (val_a)
     model0.set_value (model0.get_lvalue (expr, &ctxt),
 		      model0.get_rvalue (val_a, &ctxt),
@@ -8776,13 +8702,14 @@ test_state_merging ()
 		       ptr_type_node);
   DECL_CONTEXT (q) = test_fndecl;
 
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   program_point point (program_point::origin (mgr));
 
   {
-    region_model model0 (&mgr);
-    region_model model1 (&mgr);
-    region_model merged (&mgr);
+    region_model model0 (node_mgr);
+    region_model model1 (node_mgr);
+    region_model merged (node_mgr);
     /* Verify empty models can be merged.  */
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
     ASSERT_EQ (model0, merged);
@@ -8793,9 +8720,9 @@ test_state_merging ()
   /* TODO: verify that the merged model doesn't have a value for
      the global  */
   {
-    region_model model0 (&mgr);
-    region_model model1 (&mgr);
-    region_model merged (&mgr);
+    region_model model0 (node_mgr);
+    region_model model1 (node_mgr);
+    region_model merged (node_mgr);
     test_region_model_context ctxt;
     model0.add_constraint (x, EQ_EXPR, int_42, &ctxt);
     model1.add_constraint (x, EQ_EXPR, int_113, &ctxt);
@@ -8807,8 +8734,8 @@ test_state_merging ()
   /* Verify handling of a PARM_DECL.  */
   {
     test_region_model_context ctxt;
-    region_model model0 (&mgr);
-    region_model model1 (&mgr);
+    region_model model0 (node_mgr);
+    region_model model1 (node_mgr);
     ASSERT_EQ (model0.get_stack_depth (), 0);
     model0.push_frame (*DECL_STRUCT_FUNCTION (test_fndecl),
 		       nullptr, nullptr, &ctxt);
@@ -8816,14 +8743,14 @@ test_state_merging ()
     model1.push_frame (*DECL_STRUCT_FUNCTION (test_fndecl),
 		       nullptr, nullptr, &ctxt);
 
-    placeholder_svalue test_sval (mgr.alloc_symbol_id (),
+    placeholder_svalue test_sval (mgr.alloc_node_id (),
 				  integer_type_node, "test sval");
     model0.set_value (model0.get_lvalue (a, &ctxt), &test_sval, &ctxt);
     model1.set_value (model1.get_lvalue (a, &ctxt), &test_sval, &ctxt);
     ASSERT_EQ (model0, model1);
 
     /* They should be mergeable, and the result should be the same.  */
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
     ASSERT_EQ (model0, merged);
     /* In particular, "a" should have the placeholder value.  */
@@ -8833,17 +8760,17 @@ test_state_merging ()
   /* Verify handling of a global.  */
   {
     test_region_model_context ctxt;
-    region_model model0 (&mgr);
-    region_model model1 (&mgr);
+    region_model model0 (node_mgr);
+    region_model model1 (node_mgr);
 
-    placeholder_svalue test_sval (mgr.alloc_symbol_id (),
+    placeholder_svalue test_sval (mgr.alloc_node_id (),
 				  integer_type_node, "test sval");
     model0.set_value (model0.get_lvalue (x, &ctxt), &test_sval, &ctxt);
     model1.set_value (model1.get_lvalue (x, &ctxt), &test_sval, &ctxt);
     ASSERT_EQ (model0, model1);
 
     /* They should be mergeable, and the result should be the same.  */
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
     ASSERT_EQ (model0, merged);
     /* In particular, "x" should have the placeholder value.  */
@@ -8854,7 +8781,7 @@ test_state_merging ()
 
   /* Two equal constant values.  */
   {
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     const svalue *merged_x_sval;
     assert_region_models_merge (x, int_42, int_42, &merged, &merged_x_sval);
 
@@ -8866,7 +8793,7 @@ test_state_merging ()
 
   /* Two non-equal constant values.  */
   {
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     const svalue *merged_x_sval;
     assert_region_models_merge (x, int_42, int_113, &merged, &merged_x_sval);
 
@@ -8876,7 +8803,7 @@ test_state_merging ()
 
   /* Initial and constant.  */
   {
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     const svalue *merged_x_sval;
     assert_region_models_merge (x, NULL_TREE, int_113, &merged, &merged_x_sval);
 
@@ -8886,7 +8813,7 @@ test_state_merging ()
 
   /* Constant and initial.  */
   {
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     const svalue *merged_x_sval;
     assert_region_models_merge (x, int_42, NULL_TREE, &merged, &merged_x_sval);
 
@@ -8905,7 +8832,7 @@ test_state_merging ()
 
   /* Pointers: non-NULL and non-NULL: ptr to a local.  */
   {
-    region_model model0 (&mgr);
+    region_model model0 (node_mgr);
     model0.push_frame (*DECL_STRUCT_FUNCTION (test_fndecl),
 		       nullptr, nullptr, nullptr);
     model0.set_value (model0.get_lvalue (p, nullptr),
@@ -8915,41 +8842,40 @@ test_state_merging ()
     ASSERT_EQ (model0, model1);
 
     /* They should be mergeable, and the result should be the same.  */
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
     ASSERT_EQ (model0, merged);
   }
 
   /* Pointers: non-NULL and non-NULL: ptr to a global.  */
   {
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     /* p == &y in both input models.  */
     const svalue *merged_p_sval;
     assert_region_models_merge (p, addr_of_y, addr_of_y, &merged,
 				&merged_p_sval);
 
     /* We should get p == &y in the merged model.  */
-    ASSERT_EQ (merged_p_sval->get_kind (), SK_REGION);
-    const region_svalue *merged_p_ptr
-      = merged_p_sval->dyn_cast_region_svalue ();
-    const region *merged_p_star_reg = merged_p_ptr->get_pointee ();
-    ASSERT_EQ (merged_p_star_reg, merged.get_lvalue (y, nullptr));
+    auto *sym_ptr = merged_p_sval->maybe_get_symbolic_pointer ();
+    ASSERT_NE (sym_ptr, nullptr);
+    ASSERT_SAME_SYMBOLIC_NODE (sym_ptr->get_cluster_region (),
+			       *merged.get_lvalue (y, nullptr));
+    ASSERT_TRUE (sym_ptr->get_byte_offset ().is_zero_p ());
   }
 
   /* Pointers: non-NULL ptrs to different globals should not merge;
      see e.g. gcc.dg/analyzer/torture/uninit-pr108725.c  */
   {
-    region_model merged_model (&mgr);
+    region_model merged_model (node_mgr);
     program_point point (program_point::origin (mgr));
     test_region_model_context ctxt;
-    /* x == &y vs x == &z in the input models; these are actually casts
-       of the ptrs to "int".  */
-    region_model model0 (&mgr);
-    region_model model1 (&mgr);
-    model0.set_value (model0.get_lvalue (x, &ctxt),
+    /* p == &y vs p == &z in the input models.  */
+    region_model model0 (node_mgr);
+    region_model model1 (node_mgr);
+    model0.set_value (model0.get_lvalue (p, &ctxt),
 		      model0.get_rvalue (addr_of_y, &ctxt),
 		      &ctxt);
-    model1.set_value (model1.get_lvalue (x, &ctxt),
+    model1.set_value (model1.get_lvalue (p, &ctxt),
 		      model1.get_rvalue (addr_of_z, &ctxt),
 		      &ctxt);
     /* They should not be mergeable.  */
@@ -8959,7 +8885,7 @@ test_state_merging ()
   /* Pointers: non-NULL and non-NULL: ptr to a heap region.  */
   {
     test_region_model_context ctxt;
-    region_model model0 (&mgr);
+    region_model model0 (node_mgr);
     tree size = build_int_cst (size_type_node, 1024);
     const svalue *size_sval = mgr.get_or_create_constant_svalue (size);
     const region *new_reg
@@ -8972,7 +8898,7 @@ test_state_merging ()
 
     ASSERT_EQ (model0, model1);
 
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
 
     /* The merged model ought to be identical.  */
@@ -8983,8 +8909,8 @@ test_state_merging ()
      it after self-merger.  */
   {
     test_region_model_context ctxt;
-    region_model model0 (&mgr);
-    placeholder_svalue placeholder_sval (mgr.alloc_symbol_id (),
+    region_model model0 (node_mgr);
+    placeholder_svalue placeholder_sval (mgr.alloc_node_id (),
 					 integer_type_node, "test");
     model0.set_value (model0.get_lvalue (x, &ctxt),
 		      &placeholder_sval, &ctxt);
@@ -8992,7 +8918,7 @@ test_state_merging ()
     region_model model1 (model0);
 
     /* They should be mergeable, and the result should be the same.  */
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
     ASSERT_EQ (model0, merged);
 
@@ -9002,23 +8928,23 @@ test_state_merging ()
   }
 
   {
-    region_model model0 (&mgr);
-    region_model model1 (&mgr);
+    region_model model0 (node_mgr);
+    region_model model1 (node_mgr);
     test_region_model_context ctxt;
     model0.add_constraint (x, EQ_EXPR, int_42, &ctxt);
     model1.add_constraint (x, NE_EXPR, int_42, &ctxt);
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
   }
 
   {
-    region_model model0 (&mgr);
-    region_model model1 (&mgr);
+    region_model model0 (node_mgr);
+    region_model model1 (node_mgr);
     test_region_model_context ctxt;
     model0.add_constraint (x, EQ_EXPR, int_42, &ctxt);
     model1.add_constraint (x, NE_EXPR, int_42, &ctxt);
     model1.add_constraint (x, EQ_EXPR, int_113, &ctxt);
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
   }
 
@@ -9034,7 +8960,7 @@ test_state_merging ()
   /* Views.  */
   {
     test_region_model_context ctxt;
-    region_model model0 (&mgr);
+    region_model model0 (node_mgr);
 
     const region *x_reg = model0.get_lvalue (x, &ctxt);
     const region *x_as_ptr = mgr.get_cast_region (x_reg, ptr_type_node);
@@ -9044,14 +8970,14 @@ test_state_merging ()
     ASSERT_EQ (model1, model0);
 
     /* They should be mergeable, and the result should be the same.  */
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
   }
 
   /* Verify that we can merge a model in which a local in an older stack
      frame points to a local in a more recent stack frame.  */
   {
-    region_model model0 (&mgr);
+    region_model model0 (node_mgr);
     model0.push_frame (*DECL_STRUCT_FUNCTION (test_fndecl),
 		       nullptr, nullptr, nullptr);
     const region *q_in_first_frame = model0.get_lvalue (q, nullptr);
@@ -9067,9 +8993,12 @@ test_state_merging ()
     model0.set_value (q_in_first_frame, sval_ptr, nullptr);
 
     /* Verify that it's pointing at the newer frame.  */
-    const region *reg_pointee = sval_ptr->maybe_get_region ();
-    ASSERT_EQ (reg_pointee->get_parent_region (), reg_2nd_frame);
-
+    auto *sym_ptr = sval_ptr->maybe_get_symbolic_pointer ();
+    ASSERT_NE (sym_ptr, nullptr);
+    ASSERT_SAME_SYMBOLIC_NODE
+      (*sym_ptr->get_cluster_region ().get_parent_region (),
+       *reg_2nd_frame);
+    ASSERT_TRUE (sym_ptr->get_byte_offset ().is_zero_p ());
     model0.canonicalize ();
 
     region_model model1 (model0);
@@ -9077,7 +9006,7 @@ test_state_merging ()
 
     /* They should be mergeable, and the result should be the same
        (after canonicalization, at least).  */
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
     merged.canonicalize ();
     ASSERT_EQ (model0, merged);
@@ -9085,7 +9014,7 @@ test_state_merging ()
 
   /* Verify that we can merge a model in which a local points to a global.  */
   {
-    region_model model0 (&mgr);
+    region_model model0 (node_mgr);
     model0.push_frame (*DECL_STRUCT_FUNCTION (test_fndecl),
 		       nullptr, nullptr, nullptr);
     model0.set_value (model0.get_lvalue (q, nullptr),
@@ -9096,7 +9025,7 @@ test_state_merging ()
 
     /* They should be mergeable, and the result should be the same
        (after canonicalization, at least).  */
-    region_model merged (&mgr);
+    region_model merged (node_mgr);
     ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
     ASSERT_EQ (model0, merged);
   }
@@ -9115,17 +9044,18 @@ test_constraint_merging ()
   tree z = build_global_decl ("z", integer_type_node);
   tree n = build_global_decl ("n", integer_type_node);
 
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   test_region_model_context ctxt;
 
   /* model0: 0 <= (x == y) < n.  */
-  region_model model0 (&mgr);
+  region_model model0 (node_mgr);
   model0.add_constraint (x, EQ_EXPR, y, &ctxt);
   model0.add_constraint (x, GE_EXPR, int_0, nullptr);
   model0.add_constraint (x, LT_EXPR, n, nullptr);
 
   /* model1: z != 5 && (0 <= x < n).  */
-  region_model model1 (&mgr);
+  region_model model1 (node_mgr);
   model1.add_constraint (z, NE_EXPR, int_5, nullptr);
   model1.add_constraint (x, GE_EXPR, int_0, nullptr);
   model1.add_constraint (x, LT_EXPR, n, nullptr);
@@ -9133,7 +9063,7 @@ test_constraint_merging ()
   /* They should be mergeable; the merged constraints should
      be: (0 <= x < n).  */
   program_point point (program_point::origin (mgr));
-  region_model merged (&mgr);
+  region_model merged (node_mgr);
   ASSERT_TRUE (model0.can_merge_with_p (model1, point, &merged));
 
   ASSERT_EQ (merged.eval_condition (x, GE_EXPR, int_0, &ctxt),
@@ -9153,7 +9083,8 @@ test_constraint_merging ()
 static void
 test_widening_constraints ()
 {
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   const supernode *snode = nullptr;
   tree int_0 = integer_zero_node;
   tree int_m1 = build_int_cst (integer_type_node, -1);
@@ -9268,7 +9199,8 @@ test_widening_constraints ()
 static void
 test_iteration_1 ()
 {
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   program_point point (program_point::origin (mgr));
 
   tree int_0 = integer_zero_node;
@@ -9279,15 +9211,15 @@ test_iteration_1 ()
   test_region_model_context ctxt;
 
   /* model0: i: 0.  */
-  region_model model0 (&mgr);
+  region_model model0 (node_mgr);
   model0.set_value (i, int_0, &ctxt);
 
   /* model1: i: 1.  */
-  region_model model1 (&mgr);
+  region_model model1 (node_mgr);
   model1.set_value (i, int_1, &ctxt);
 
   /* Should merge "i" to a widened value.  */
-  region_model model2 (&mgr);
+  region_model model2 (node_mgr);
   ASSERT_TRUE (model1.can_merge_with_p (model0, point, &model2));
   const svalue *merged_i = model2.get_rvalue (i, &ctxt);
   ASSERT_EQ (merged_i->get_kind (), SK_WIDENING);
@@ -9302,7 +9234,7 @@ test_iteration_1 ()
 	     tristate (tristate::TS_TRUE));
 
   /* Try merging with the initial state.  */
-  region_model model3 (&mgr);
+  region_model model3 (node_mgr);
   ASSERT_TRUE (model2.can_merge_with_p (model0, point, &model3));
   /* Merging the merged value with the initial value should be idempotent,
      so that the analysis converges.  */
@@ -9323,7 +9255,7 @@ test_iteration_1 ()
   ASSERT_EQ (plus_one->get_kind (), SK_BINOP);
 
   /* Try merging with the "i: 1" state.  */
-  region_model model5 (&mgr);
+  region_model model5 (node_mgr);
   ASSERT_TRUE (model4.can_merge_with_p (model1, point, &model5));
   ASSERT_EQ (model5.get_rvalue (i, &ctxt), plus_one);
   ASSERT_EQ (model5, model4);
@@ -9331,7 +9263,7 @@ test_iteration_1 ()
   /* "i_11 = PHI();" merge with state at phi above.
      For i, we should have a merger of WIDENING with WIDENING + 1,
      and this should be WIDENING again.  */
-  region_model model6 (&mgr);
+  region_model model6 (node_mgr);
   ASSERT_TRUE (model5.can_merge_with_p (model2, point, &model6));
   const svalue *merged_widening = model6.get_rvalue (i, &ctxt);
   ASSERT_EQ (merged_widening->get_kind (), SK_WIDENING);
@@ -9343,8 +9275,9 @@ test_iteration_1 ()
 static void
 test_malloc_constraints ()
 {
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
+  region_model model (node_mgr);
   tree p = build_global_decl ("p", ptr_type_node);
   tree char_star = build_pointer_type (char_type_node);
   tree q = build_global_decl ("q", char_star);
@@ -9382,8 +9315,9 @@ test_var ()
   tree int_17 = build_int_cst (integer_type_node, 17);
   tree int_m3 = build_int_cst (integer_type_node, -3);
 
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
+  region_model model (node_mgr);
 
   const region *i_reg = model.get_lvalue (i, nullptr);
   ASSERT_EQ (i_reg->get_kind (), RK_DECL);
@@ -9405,11 +9339,15 @@ test_var ()
   ASSERT_EQ (model.get_rvalue (i, nullptr),
 	     model.get_rvalue (int_m3, nullptr));
 
-  /* Verify get_offset for "i".  */
+  /* Verify get_memory_range for "i".  */
   {
-    region_offset offset = i_reg->get_offset (&mgr);
-    ASSERT_EQ (offset.get_base_region (), i_reg);
-    ASSERT_EQ (offset.get_bit_offset (), 0);
+    auto mem_range = i_reg->get_memory_range (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE
+      (mem_range.get_cluster_region (),
+       *i_reg);
+    ASSERT_SAME_SYMBOLIC_NODE
+      (mem_range.get_start_offset (),
+       node_mgr.get_scalars ().get_bits ().get_concrete (0_bits));
   }
 }
 
@@ -9439,8 +9377,11 @@ test_array_2 ()
   tree int_42 = build_int_cst (integer_type_node, 42);
   tree int_m3 = build_int_cst (integer_type_node, -3);
 
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
+  auto &bit_mgr = node_mgr.get_scalars ().get_bits ();
+  auto int_size_bits = concrete_bit_size (INT_TYPE_SIZE);
+  region_model model (node_mgr);
   /* "arr[0] = 17;".  */
   model.set_value (arr_0, int_17, nullptr);
   /* "arr[1] = -3;".  */
@@ -9456,31 +9397,55 @@ test_array_2 ()
   ASSERT_EQ (model.get_rvalue (arr_1, nullptr),
 	     model.get_rvalue (int_42, nullptr));
 
-  /* Verify get_offset for "arr[0]".  */
+  /* Verify get_memory_offset for "arr[0]".  */
   {
     const region *arr_0_reg = model.get_lvalue (arr_0, nullptr);
-    region_offset offset = arr_0_reg->get_offset (&mgr);
-    ASSERT_EQ (offset.get_base_region (), model.get_lvalue (arr, nullptr));
-    ASSERT_EQ (offset.get_bit_offset (), 0);
+    auto mem_offset = arr_0_reg->get_memory_offset (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE (mem_offset.get_cluster_region (),
+			       *model.get_lvalue (arr, nullptr));
+    ASSERT_SAME_SYMBOLIC_NODE (mem_offset.get_bit_offset (),
+			       bit_mgr.get_concrete (0_bits));
+    auto mem_range = arr_0_reg->get_memory_range (mgr);
+    ASSERT_EQ
+      (mem_range.get_bit_range (),
+       symbolic_from_concrete (concrete_bit_range (0_bits, int_size_bits),
+			       bit_mgr));
+    ASSERT_SAME_SYMBOLIC_NODE
+      (model.maybe_get_region_for_mem_range (mem_range, integer_type_node),
+       arr_0_reg);
   }
 
-  /* Verify get_offset for "arr[1]".  */
+  /* Verify get_memory_offset for "arr[1]".  */
   {
     const region *arr_1_reg = model.get_lvalue (arr_1, nullptr);
-    region_offset offset = arr_1_reg->get_offset (&mgr);
-    ASSERT_EQ (offset.get_base_region (), model.get_lvalue (arr, nullptr));
-    ASSERT_EQ (offset.get_bit_offset (), INT_TYPE_SIZE);
+    auto mem_offset = arr_1_reg->get_memory_offset (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE
+      (mem_offset.get_cluster_region (),
+       *model.get_lvalue (arr, nullptr));
+    auto mem_range = arr_1_reg->get_memory_range (mgr);
+    ASSERT_EQ
+      (mem_range.get_bit_range (),
+       symbolic_from_concrete (concrete_bit_range (int_size_bits, int_size_bits),
+			       bit_mgr));
+    ASSERT_SAME_SYMBOLIC_NODE
+      (model.maybe_get_region_for_mem_range (mem_range, integer_type_node),
+       arr_1_reg);
   }
 
-  /* Verify get_offset for "arr[i]".  */
+  /* Verify get_memory_offset for "arr[i]".  */
   {
     const region *arr_i_reg = model.get_lvalue (arr_i, nullptr);
-    region_offset offset = arr_i_reg->get_offset (&mgr);
-    ASSERT_EQ (offset.get_base_region (), model.get_lvalue (arr, nullptr));
-    const svalue *offset_sval = offset.get_symbolic_byte_offset ();
-    if (const svalue *cast = offset_sval->maybe_undo_cast ())
-      offset_sval = cast;
-    ASSERT_EQ (offset_sval->get_kind (), SK_BINOP);
+    auto mem_offset = arr_i_reg->get_memory_offset (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE (mem_offset.get_cluster_region (),
+			       *model.get_lvalue (arr, nullptr));
+    auto mem_range = arr_i_reg->get_memory_range (mgr);
+    ASSERT_EQ
+      (mem_range.get_bit_range (),
+       symbolic_bit_range (mem_offset.get_bit_offset (),
+			   bit_mgr.get_concrete (int_size_bits)));
+    ASSERT_SAME_SYMBOLIC_NODE
+      (model.maybe_get_region_for_mem_range (mem_range, integer_type_node),
+       arr_i_reg);
   }
 
   /* "arr[i] = i;" - this should remove the earlier bindings.  */
@@ -9515,8 +9480,8 @@ test_mem_ref ()
   tree offset_0 = build_int_cst (ptype, 0);
   tree star_p = build2 (MEM_REF, integer_type_node, p, offset_0);
 
-  region_model_manager mgr;
-  region_model model (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model model (node_mgr);
 
   /* "x = 17;".  */
   model.set_value (x, int_17, nullptr);
@@ -9566,8 +9531,8 @@ test_POINTER_PLUS_EXPR_then_MEM_REF ()
   tree offset_0 = build_int_cst (ptype, 0);
   tree mem_ref = build2 (MEM_REF, integer_type_node,
 			 pointer_plus_expr, offset_0);
-  region_model_manager mgr;
-  region_model m (&mgr);
+  symbolic::node_manager node_mgr;
+  region_model m (node_mgr);
 
   tree int_42 = build_int_cst (integer_type_node, 42);
   m.set_value (mem_ref, int_42, nullptr);
@@ -9585,14 +9550,15 @@ test_malloc ()
   tree n_times_4 = build2 (MULT_EXPR, size_type_node,
 			   n, build_int_cst (size_type_node, 4));
 
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
   test_region_model_context ctxt;
-  region_model model (&mgr);
+  region_model model (node_mgr);
 
   /* "p = malloc (n * 4);".  */
   const svalue *size_sval = model.get_rvalue (n_times_4, &ctxt);
   const region *reg
     = model.get_or_create_region_for_heap_alloc (size_sval, &ctxt);
+  auto &mgr = node_mgr.get_region_model_manager ();
   const svalue *ptr = mgr.get_ptr_svalue (int_star, reg);
   model.set_value (model.get_lvalue (p, &ctxt), ptr, &ctxt);
   ASSERT_EQ (model.get_capacity (reg), size_sval);
@@ -9616,9 +9582,10 @@ test_alloca ()
   tree n_times_4 = build2 (MULT_EXPR, size_type_node,
 			   n, build_int_cst (size_type_node, 4));
 
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
   test_region_model_context ctxt;
-  region_model model (&mgr);
+  region_model model (node_mgr);
 
   /* Push stack frame.  */
   const region *frame_reg
@@ -9635,7 +9602,13 @@ test_alloca ()
   /* Verify that the pointers to the alloca region are replaced by
      poisoned values when the frame is popped.  */
   model.pop_frame (nullptr, nullptr, &ctxt, nullptr);
-  ASSERT_EQ (model.get_rvalue (p, nullptr)->get_kind (), SK_POISONED);
+  auto *sval = model.get_rvalue (p, nullptr);
+  auto *sval_from_bv = sval->dyn_cast_svalue_from_bit_vector ();
+  ASSERT_NE (sval_from_bv, nullptr);
+  auto *poisoned_bv
+    = sval_from_bv->get_bit_vector ().dyn_cast_poisoned_bit_vector ();
+  ASSERT_NE (poisoned_bv, nullptr);
+  ASSERT_EQ (poisoned_bv->get_poison_kind (), poison_kind::popped_stack);
 }
 
 /* Verify that svalue::involves_p works.  */
@@ -9643,18 +9616,20 @@ test_alloca ()
 static void
 test_involves_p ()
 {
-  region_model_manager mgr;
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
+
   tree int_star = build_pointer_type (integer_type_node);
   tree p = build_global_decl ("p", int_star);
   tree q = build_global_decl ("q", int_star);
 
   test_region_model_context ctxt;
-  region_model model (&mgr);
+  region_model model (node_mgr);
   const svalue *p_init = model.get_rvalue (p, &ctxt);
   const svalue *q_init = model.get_rvalue (q, &ctxt);
 
-  ASSERT_TRUE (p_init->involves_p (p_init));
-  ASSERT_FALSE (p_init->involves_p (q_init));
+  ASSERT_TRUE (p_init->involves_p (*p_init));
+  ASSERT_FALSE (p_init->involves_p (*q_init));
 
   const region *star_p_reg = mgr.get_symbolic_region (p_init);
   const region *star_q_reg = mgr.get_symbolic_region (q_init);
@@ -9662,11 +9637,146 @@ test_involves_p ()
   const svalue *init_star_p = mgr.get_or_create_initial_value (star_p_reg);
   const svalue *init_star_q = mgr.get_or_create_initial_value (star_q_reg);
 
-  ASSERT_TRUE (init_star_p->involves_p (p_init));
-  ASSERT_FALSE (p_init->involves_p (init_star_p));
-  ASSERT_FALSE (init_star_p->involves_p (q_init));
-  ASSERT_TRUE (init_star_q->involves_p (q_init));
-  ASSERT_FALSE (init_star_q->involves_p (p_init));
+  ASSERT_TRUE (init_star_p->involves_p (*p_init));
+  ASSERT_FALSE (p_init->involves_p (*init_star_p));
+  ASSERT_FALSE (init_star_p->involves_p (*q_init));
+  ASSERT_TRUE (init_star_q->involves_p (*q_init));
+  ASSERT_FALSE (init_star_q->involves_p (*p_init));
+}
+
+/* Simulate:
+
+   | struct quad {
+   |   int m_i;
+   |   // padding, potentially //
+   |   struct coord m_vertex[4];
+   | } q;
+
+   Verify that we can roundtrip between regions and memory_range
+   for "q.m_coord[q.m_i].m_x" and "q.m_coord[q.m_i].m_y"
+   (which have symbolic start offsets).  */
+
+static void
+test_array_in_struct ()
+{
+  coord_test ct;
+
+  tree quad_i_field = build_decl (UNKNOWN_LOCATION, FIELD_DECL,
+			       get_identifier ("m_i"), integer_type_node);
+  tree vert_arr_type = build_array_type_nelts (ct.m_coord_type, 3);
+  tree quad_vertex_field
+    = build_decl (UNKNOWN_LOCATION, FIELD_DECL,
+		  get_identifier ("m_vertex"), vert_arr_type);
+  tree quad_type = make_test_compound_type ("quad", true,
+					    {quad_i_field, quad_vertex_field});
+
+  tree q = build_global_decl ("q", quad_type);
+  // "q.m_i":
+  tree q_i = build3 (COMPONENT_REF, TREE_TYPE (quad_i_field),
+		     q, quad_i_field, NULL_TREE);
+  // "q.m_vertex":
+  tree q_vertex = build3 (COMPONENT_REF, TREE_TYPE (quad_vertex_field),
+			  q, quad_vertex_field, NULL_TREE);
+
+  // "q.m_vertex[q.m_i]":
+  tree q_vertex_q_i = build4 (ARRAY_REF, TREE_TYPE (ct.m_coord_type),
+			      q_vertex, q_i, NULL_TREE, NULL_TREE);
+  // "q.m_vertex[q.m_i].m_x":
+  tree q_vertex_q_i_x = build3 (COMPONENT_REF, TREE_TYPE (ct.m_y_field),
+				q_vertex_q_i, ct.m_x_field, NULL_TREE);
+  // "q.m_vertex[q.m_i].m_y":
+  tree q_vertex_q_i_y = build3 (COMPONENT_REF, TREE_TYPE (ct.m_y_field),
+				q_vertex_q_i, ct.m_y_field, NULL_TREE);
+
+  symbolic::node_manager node_mgr;
+  auto &mgr = node_mgr.get_region_model_manager ();
+  auto &bit_mgr = node_mgr.get_scalars ().get_bits ();
+  region_model model (node_mgr);
+
+  auto int_size_bits = concrete_bit_size (INT_TYPE_SIZE);
+
+  const region *q_reg = model.get_lvalue (q, nullptr);
+  diagnostics::markup::lowering_options opts;
+  ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*q_reg, opts, "q");
+
+  const region *vertex_reg = model.get_lvalue (q_vertex, nullptr);
+  ASSERT_SYMBOLIC_NODE_MARKUP_TEXT_EQ (*vertex_reg, opts, "q.m_vertex");
+
+  const region *x_reg = model.get_lvalue (q_vertex_q_i_x, nullptr);
+  const region *y_reg = model.get_lvalue (q_vertex_q_i_y, nullptr);
+
+  /* Verify memory range for the access of "q.m_vertex[q.m_i].m_x".  */
+  {
+    auto mem_range = x_reg->get_memory_range (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE (&mem_range.get_cluster_region (), q_reg);
+
+    ASSERT_SAME_SYMBOLIC_NODE (mem_range.get_size (),
+			       bit_mgr.get_concrete (int_size_bits));
+
+    ASSERT_SAME_SYMBOLIC_NODE
+      (model.maybe_get_region_for_mem_range (mem_range, NULL_TREE),
+       x_reg);
+  }
+
+  /* Verify memory range for the access of "q.m_vertex[q.m_i].m_y".  */
+  {
+    auto mem_range = y_reg->get_memory_range (mgr);
+    ASSERT_SAME_SYMBOLIC_NODE (&mem_range.get_cluster_region (), q_reg);
+
+    ASSERT_SAME_SYMBOLIC_NODE (mem_range.get_size (),
+			       bit_mgr.get_concrete (int_size_bits));
+
+    /* Verify that we can get the region back from the symbolic
+       memory range, even without a type.  */
+    ASSERT_SAME_SYMBOLIC_NODE
+      (model.maybe_get_region_for_mem_range (mem_range, NULL_TREE),
+       y_reg);
+  }
+}
+
+/* Check that we can construct a region from an awkward memory_range.  */
+
+static void
+test_maybe_get_region_for_mem_range ()
+{
+  coord_test ct;
+  tree c = build_global_decl ("c", ct.m_coord_type);
+
+  symbolic::node_manager node_mgr;
+  auto &rmm = node_mgr.get_region_model_manager ();
+  auto &bit_mgr = node_mgr.get_scalars ().get_bits ();
+  auto &byte_mgr = node_mgr.get_scalars ().get_bytes ();
+  region_model model (node_mgr);
+
+  const region *reg = model.get_lvalue (c, nullptr);
+  const cluster_region *cluster_reg = reg->get_cluster_region ();
+  ASSERT_SAME_SYMBOLIC_NODE (reg, cluster_reg);
+
+  // Fully concrete case
+  {
+    symbolic::memory_range mem_range
+      (*cluster_reg,
+       symbolic_from_concrete (concrete_bit_range (16_bits, 8_bits),
+			       bit_mgr));
+    auto *subreg = model.maybe_get_region_for_mem_range (mem_range, NULL_TREE);
+    ASSERT_NE (subreg, nullptr);
+    /* Check that the memory range roundtrips.  */
+    ASSERT_EQ (subreg->get_memory_range (rmm),
+	       mem_range);
+  }
+
+  // Symbolic start offset
+  {
+    placeholder_svalue sval
+      (node_mgr.alloc_node_id (), size_type_node, "sval");
+    auto &num_bytes = byte_mgr.get_scalar_from_svalue (sval);
+    symbolic::memory_range mem_range
+      (*cluster_reg,
+       symbolic_bit_range (bits_from_bytes (num_bytes),
+			   bit_mgr.get_concrete (8_bits)));
+    auto *subreg = model.maybe_get_region_for_mem_range (mem_range, NULL_TREE);
+    ASSERT_NE (subreg, nullptr);
+  }
 }
 
 /* Run all of the selftests within this file.  */
@@ -9684,8 +9794,6 @@ analyzer_region_model_cc_tests ()
   test_initial_svalue_folding ();
   test_unaryop_svalue_folding ();
   test_binop_svalue_folding ();
-  test_sub_svalue_folding ();
-  test_bits_within_svalue_folding ();
   test_descendent_of_p ();
   test_bit_range_regions ();
   test_assignment ();
@@ -9708,6 +9816,8 @@ analyzer_region_model_cc_tests ()
   test_malloc ();
   test_alloca ();
   test_involves_p ();
+  test_array_in_struct ();
+  test_maybe_get_region_for_mem_range ();
 }
 
 } // namespace selftest

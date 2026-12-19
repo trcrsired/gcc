@@ -58,6 +58,7 @@ gomp_get_numa_distance (int node1, int node2)
   static int *numa_distances = NULL;
   static unsigned num_remap = 0;
   static unsigned *remap = NULL;
+  unsigned constexpr UNSET_REMAP = (unsigned) -1;
 
 retry:
   int num = __atomic_load_n (&num_numa_nodes, MEMMODEL_RELAXED);
@@ -65,7 +66,7 @@ retry:
     return -1;
   if (num > 0)
     {
-      if (node1 > num_remap || node2 > num_remap)
+      if ((unsigned) node1 > num_remap || (unsigned) node2 > num_remap)
 	return -1;
       node1 = remap[node1];
       node2 = remap[node2];
@@ -101,15 +102,13 @@ retry:
 
   /* Create mapping array between the node number and contiguous
      n-th online node count. */
-  unsigned constexpr UNSET_REMAP = (unsigned) -1;
   num_remap = 8;
-  remap = malloc (sizeof (*remap) * num_remap);
+  remap = (unsigned *) malloc (sizeof (*remap) * num_remap);
   if (!remap)
     goto fail;
-  for (int i = 0; i < num_remap; i++)
+  for (unsigned i = 0; i < num_remap; i++)
     remap[i] = UNSET_REMAP;
-  char *q = lineptr;
-  while (*q && *q != '\n')
+  for (char *q = lineptr; *q && *q != '\n';)
     {
       unsigned nfirst, nlast;
       char *end;
@@ -130,11 +129,11 @@ retry:
 	}
       if (num_remap <= nlast)
 	{
-	  int n = nlast > 2 * num_remap ? nlast + 1 : num_remap * 2;
-	  remap = realloc (remap, sizeof (*remap) * n);
+	  unsigned n = nlast > 2 * num_remap ? nlast + 1 : num_remap * 2;
+	  remap = (unsigned *) realloc (remap, sizeof (*remap) * n);
 	  if (!remap || n <= nlast)
 	    goto fail;
-	  for (int i = num_remap; i < n; i++)
+	  for (unsigned i = num_remap; i < n; i++)
 	    remap[i] = UNSET_REMAP;
 	  num_remap = n;
 	}
@@ -149,7 +148,7 @@ retry:
   /* Fill distance data.  */
   numa_distances = (int *) gomp_malloc (sizeof (*numa_distances) * num * num);
 
-  for (int i = 0; i < num_remap; i++)
+  for (unsigned i = 0; i < num_remap; i++)
     if (remap[i] == UNSET_REMAP)
       continue;
     else
@@ -161,7 +160,7 @@ retry:
 	if (node < 0)
 	  goto fail;
 	if (len < snprintf (filename, sizeof (filename),
-			    "/sys/devices/system/node/node%d/distance", i))
+			    "/sys/devices/system/node/node%u/distance", i))
 	  goto fail;
 	FILE *in = fopen (filename, "r");
 	if (!in)

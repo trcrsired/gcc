@@ -378,7 +378,6 @@ vtbl_map_get_node (tree class_type)
 
   tree class_type_decl;
   tree class_name;
-  unsigned int type_quals;
 
   if (!vtbl_map_hash)
     return NULL;
@@ -390,7 +389,7 @@ vtbl_map_get_node (tree class_type)
   class_type_decl = TYPE_NAME (class_type);
 
   /* Verify that there aren't any qualifiers on the type.  */
-  type_quals = TYPE_QUALS (TREE_TYPE (class_type_decl));
+  auto type_quals = TYPE_QUALS (TREE_TYPE (class_type_decl));
   gcc_assert (type_quals == TYPE_UNQUALIFIED);
 
   /* Get the mangled name for the unqualified type.  */
@@ -417,7 +416,6 @@ find_or_create_vtbl_map_node (tree base_class_type)
   struct vtbl_map_node *node;
   struct vtbl_map_node **slot;
   tree class_type_decl;
-  unsigned int type_quals;
 
   if (!vtbl_map_hash)
     vtbl_map_hash = new vtbl_map_table_type (10);
@@ -426,7 +424,7 @@ find_or_create_vtbl_map_node (tree base_class_type)
   class_type_decl = TYPE_NAME (base_class_type);
 
   /* Verify that there aren't any type qualifiers on type.  */
-  type_quals = TYPE_QUALS (TREE_TYPE (class_type_decl));
+  auto type_quals = TYPE_QUALS (TREE_TYPE (class_type_decl));
   gcc_assert (type_quals == TYPE_UNQUALIFIED);
 
   gcc_assert (HAS_DECL_ASSEMBLER_NAME_P (class_type_decl));
@@ -475,13 +473,13 @@ find_or_create_vtbl_map_node (tree base_class_type)
 static bool
 is_vtable_assignment_stmt (gimple *stmt)
 {
-
-  if (gimple_code (stmt) != GIMPLE_ASSIGN)
+  auto assign = dyn_cast<gassign *> (stmt);
+  if (!assign)
     return false;
   else
     {
-      tree lhs = gimple_assign_lhs (stmt);
-      tree rhs = gimple_assign_rhs1 (stmt);
+      tree lhs = gimple_assign_lhs (assign);
+      tree rhs = gimple_assign_rhs1 (assign);
 
       if (TREE_CODE (lhs) != SSA_NAME)
         return false;
@@ -593,9 +591,9 @@ var_is_used_for_virtual_call_p (tree lhs, int *mem_ref_depth,
 	                                             mem_ref_depth,
 						     recursion_depth);
         }
-      else if (is_gimple_assign (stmt2))
+      else if (auto assign = dyn_cast<gassign *> (stmt2))
         {
-	  tree rhs = gimple_assign_rhs1 (stmt2);
+	  tree rhs = gimple_assign_rhs1 (assign);
 	  if (TREE_CODE (rhs) == ADDR_EXPR
 	      || TREE_CODE (rhs) == MEM_REF)
 	    *mem_ref_depth = *mem_ref_depth + 1;

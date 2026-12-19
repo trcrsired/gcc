@@ -1,13 +1,13 @@
 ------------------------------------------------------------------------------
 --                                                                          --
---                        GNAT RUN-TIME COMPONENTS                          --
+--                         GNAT RUN-TIME COMPONENTS                         --
 --                                                                          --
 --                               S Y S T E M                                --
 --                                                                          --
 --                                 S p e c                                  --
 --                         (LynxOS-178 X86 Version)                         --
 --                                                                          --
---          Copyright (C) 2009-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 2009-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- This specification is derived from the Ada Reference Manual for use with --
 -- GNAT. The copyright notice above, and the license provisions that follow --

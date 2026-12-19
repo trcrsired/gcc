@@ -2,11 +2,11 @@
 --                                                                          --
 --                         GNAT RUN-TIME COMPONENTS                         --
 --                                                                          --
---              S Y S T E M . M M A P . O S _ I N T E R F A C E             --
+--             S Y S T E M . M M A P . O S _ I N T E R F A C E              --
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---                     Copyright (C) 2007-2026, AdaCore                     --
+--         Copyright (C) 2007-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- This library is free software;  you can redistribute it and/or modify it --
 -- under terms of the  GNU General Public License  as published by the Free --
@@ -303,7 +303,9 @@ package body System.Mmap.OS_Interface is
             Win.MapViewOfFile
               (File.Mapping_Handle, Flags,
                0, DWORD (Offset), SIZE_T (Length));
-         Mapping.Length := Length;
+         if Mapping.Address /= Invalid_System_Mapping.Address then
+            Mapping.Length := Length;
+         end if;
       end if;
    end Create_Mapping;
 

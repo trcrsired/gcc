@@ -275,10 +275,6 @@
   (and (match_code "const_int")
        (match_test "UINTVAL (op) < 64")))
 
-(define_predicate "aarch64_shift_imm64_di"
-  (and (match_code "const_int")
-       (match_test "UINTVAL (op) <= 64")))
-
 (define_predicate "aarch64_reg_or_shift_imm_si"
   (ior (match_operand 0 "register_operand")
        (match_operand 0 "aarch64_shift_imm_si")))
@@ -799,6 +795,9 @@
 
 (define_predicate "aarch64_constant_vector_operand"
   (match_code "const,const_vector"))
+
+(define_predicate "aarch64_nonnegative_constant_operand"
+  (match_test "aarch64_nonnegative_constant_p (op, GET_MODE (op))"))
 
 (define_predicate "aarch64_sve_ld1r_operand"
   (and (match_operand 0 "memory_operand")

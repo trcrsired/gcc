@@ -1,3 +1,121 @@
+2026-12-17  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/129629
+	* gm2-libs-log/InOut.mod (ReadS): Exit the loop if nul
+	is seen.
+	(ReadString): Add early return if nul is seen.
+	Set Done according to the result of a successful read.
+	Authored-by: Pavel Jurečka <jurecka.pavel@gmail.com>
+
+2026-12-16  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	* Make-lang.in (m2/gm2-libs/gm2-libs-host.aci): New rule.
+	(m2/gm2-libs/gm2-libs-host.h): Rewrite and strip out PACKAGE_
+	defines using grep -v.
+	(m2.clean): Add remove m2/gm2-libs/gm2-libs-host.aci,
+	m2/gm2-libs/gm2-libs-host.h.tmp and m2/gm2config.aci.
+	* gm2-libs/config-host: Rebuild.
+	* gm2-libs/config-host.ac (AC_CONFIG_HEADERS): Build
+	gm2-libs-host.aci from gm2-libs-host.h.in.
+
+2026-12-02  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127794
+	* gm2-libs/LongSysStorage.def (Available): Correct comment.
+	* gm2-libs/LongSysStorage.mod (Available): Replace variable a with addr.
+	* gm2-libs/SysStorage.def (ALLOCATE): Rename parameter
+	a to addr.
+	(DEALLOCATE): Ditto.
+	(REALLOCATE): Ditto.
+	(Available): Correct comment.
+	* gm2-libs/SysStorage.mod: Rewrite.
+
+2026-12-02  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	* gm2-libs/config-host: Regenerate.
+	* gm2-libs/config-host.ac: Add guards to the generated header.
+	* gm2-libs/gm2-libs-host.h.in: Regenerate.
+
+2026-12-02  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/127794
+	* gm2-libs/LongSysStorage.def (ALLOCATE): Rename parameter
+	a to addr.
+	(DEALLOCATE): Ditto.
+	(REALLOCATE): Ditto.
+	* gm2-libs/LongSysStorage.mod: Rewrite to check for size
+	overflowing CSIZE_T.
+
+2026-11-27  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/128891
+	* gm2-compiler/M2Base.def (IsRealGCC): New procedure function.
+	* gm2-compiler/M2Base.mod (IsRealGCC): Implement new procedure
+	function.
+	* gm2-compiler/M2ALU.mod (PushTypeOfTree): Replace IsRealType with
+	IsRealGCC.
+	* gm2-compiler/M2GCCDeclare.mod (TryDeclareConst): Ditto.
+	(DeclareConst): Ditto.
+	* gm2-compiler/M2GenGCC.mod (IsCoerceableParameter): Ditto.
+	(CheckConvertCoerceParameter): Ditto.
+	(BinaryOperandRealFamily): Ditto.
+	(FoldUnary): Ditto.
+	(PopKindTree): Ditto.
+	(FoldConvert): Ditto.
+	* gm2-compiler/M2Quads.mod (BuildTruncFunction): Ditto.
+	* gm2-compiler/M2Range.mod (GetMinMax): Ditto.
+	(DoCodeAssignmentExprType): Ditto.
+	* gm2-compiler/PCSymBuild.mod (TypeToMeta): Ditto.
+
+2026-11-25  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	* Make-lang.in (GM2_1): Add -B./.
+	(GM2_1_WHOLE_PROGRAM_DEBUG): Added.
+	(GM2_LIBS_C_OBJS): Added.
+	(m2/debug/cc1gm2.o): New rule.
+	(m2-debug): Ditto.
+	(m2/debug/cc1gm2$(exeext)): Ditto.
+	(m2/gm2-libs/UnixArgs.o): Ditto.
+	(m2/gm2-libs/dtoa.o): Ditto.
+	(m2/gm2-libs/ldtoa.o): Ditto.
+	(m2/gm2-libs/choosetemp.o): Ditto.
+	(m2/gm2-libs/termios.o): Ditto.
+	(m2/gm2-compiler/%.o): Rewrite.
+	(m2/gm2-compiler/m2flex.o): Rewrite.
+	(m2/gm2-libs/choosetemp.o): Remove.
+	(check-gm2-debug): New rule.
+	* gm2-compiler/M2Comp.mod (M2Defaults): Import.
+	(Environment): Import.
+	(Args): Import.
+	(TimeString): Import.
+	(FpuIO): Import.
+	(M2StateCheck): Import.
+	(P2SymBuild): Import.
+	(P3SymBuild): Import.
+	* gm2-compiler/PCBuild.bnf (CreateQualident): Remove sym.
+	* gm2-libs/gm2-libs-host.h.in (PACKAGE_BUGREPORT): Remove.
+	(PACKAGE_NAME): Ditto.
+	(PACKAGE_STRING): Ditto.
+	(PACKAGE_TARNAME): Ditto.
+	(PACKAGE_URL): Ditto.
+	(PACKAGE_VERSION): Ditto.
+
+2026-11-18  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	PR modula2/128683
+	* Make-maintainer.in (gm2.maintainer-reconfigure): Rewrite
+	referencing source file config-host.ac.
+	* gm2-libs/config-host: Regenerate.
+	* gm2-libs/gm2-libs-host.h.in: Regenerate.
+	* gm2-libs/config-host.in: Move to...
+	* gm2-libs/config-host.ac: ...here.
+
+2026-11-09  Gaius Mulley  <gaiusmod2@gmail.com>
+
+	* gm2-ici/M2Emit.mod: Removed.
+	* gm2-ici/README: Removed.
+	* gm2-ici/m2linemap.c: Removed.
+
 2026-11-04  Pietro Monteiro  <pietro@sociotechnical.xyz>
 
 	PR bootstrap/103459

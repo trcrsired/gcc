@@ -944,7 +944,7 @@ emit_to_new_bb_before (rtx_insn *seq, rtx_insn *insn)
   while (next && !NONDEBUG_INSN_P (next))
     next = NEXT_INSN (next);
   if (next)
-    last = emit_insn_before_setloc (seq, insn, INSN_LOCATION (next));
+    last = emit_insn_before_setloc (seq, insn, next->location ());
   else
     last = emit_insn_before (seq, insn);
   if (BARRIER_P (last))
@@ -1152,8 +1152,8 @@ sjlj_mark_call_sites (void)
 
       /* Don't separate a call from it's argument loads.  */
       before = insn;
-      if (CALL_P (insn))
-	before = find_first_parameter_load (insn, NULL);
+      if (auto call = dyn_cast<rtx_call_insn *> (insn))
+	before = find_first_parameter_load (call, NULL);
 
       start_sequence ();
       mem = adjust_address (crtl->eh.sjlj_fc, TYPE_MODE (integer_type_node),
@@ -1679,7 +1679,7 @@ remove_unreachable_eh_regions (sbitmap r_reachable)
    Only used by reload hackery; should not be used by new code.  */
 
 void
-for_each_eh_label (void (*callback) (rtx))
+for_each_eh_label (void (*callback) (rtx_code_label *))
 {
   eh_landing_pad lp;
   int i;
@@ -1763,7 +1763,17 @@ insn_could_throw_p (const rtx_insn *insn)
   return false;
 }
 
-/* Copy an REG_EH_REGION note to each insn that might throw beginning
+/* Return true if a REG_EH_REGION note should be copied to INSN.  Every
+   call needs it, even one that cannot throw: an INT_MIN note also says
+   the call cannot perform a nonlocal goto.  */
+
+static bool
+copy_reg_eh_region_note_p (const rtx_insn *insn)
+{
+  return CALL_P (insn) || insn_could_throw_p (insn);
+}
+
+/* Copy an REG_EH_REGION note to each insn that needs it, beginning
    at FIRST and ending at LAST.  NOTE_OR_INSN is either the source insn
    to look for a note, or the note itself.  */
 
@@ -1786,7 +1796,7 @@ copy_reg_eh_region_note_forward (rtx note_or_insn, rtx_insn *first,
 
   for (rtx_insn *insn = first; insn != last ; insn = NEXT_INSN (insn))
     if (!find_reg_note (insn, REG_EH_REGION, NULL_RTX)
-        && insn_could_throw_p (insn))
+	&& copy_reg_eh_region_note_p (insn))
       add_reg_note (insn, REG_EH_REGION, note);
 }
 
@@ -1810,7 +1820,8 @@ copy_reg_eh_region_note_backward (rtx note_or_insn, rtx_insn *last,
   note = XEXP (note, 0);
 
   for (rtx_insn *insn = last; insn != first; insn = PREV_INSN (insn))
-    if (insn_could_throw_p (insn))
+    if (!find_reg_note (insn, REG_EH_REGION, NULL_RTX)
+	&& copy_reg_eh_region_note_p (insn))
       add_reg_note (insn, REG_EH_REGION, note);
 }
 
@@ -2003,7 +2014,8 @@ set_nothrow_function_flags (void)
       {
         crtl->nothrow = 0;
 
-	if (!CALL_P (insn) || !SIBLING_CALL_P (insn))
+	auto call = dyn_cast<rtx_call_insn *> (insn);
+	if (!call || !SIBLING_CALL_P (call))
 	  {
 	    crtl->all_throwers_are_sibcalls = 0;
 	    return 0;

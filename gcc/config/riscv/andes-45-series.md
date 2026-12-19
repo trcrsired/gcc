@@ -157,7 +157,7 @@
 
 (define_insn_reservation "andes_45_fpu_move" 1
   (and (eq_attr "tune" "andes_45_series")
-       (eq_attr "type" "fmove,mtc,mfc"))
+       (eq_attr "type" "fmove,fminmax,mtc,mfc"))
   "andes_45_pipe0 + andes_45_fpu_fmv | andes_45_pipe1 + andes_45_fpu_fmv")
 
 (define_insn_reservation "andes_45_fpu_cmp" 2
@@ -376,5 +376,6 @@
 			vsm3me,vbrev,vctz,vgmul,vsha2ms,vaesz,vrev8,
 			vaeskf2,vsha2cl,vwsll,vaesdf,vaesem,vfwmaccbf16,
 			sf_vqmacc,sf_vc,sf_vc_se,sf_vfnrclip,vlsegde,
-			xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo"))
+			xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo,
+			vidota,vfdota,vibdota,vfbdota"))
   "andes_45_vector_dummies")

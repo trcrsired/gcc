@@ -24,8 +24,19 @@ along with GCC; see the file COPYING3.  If not see
 #include "system.h"
 #include "coretypes.h"
 #include "tm.h"
+#include "tm_p.h"
 #include "c-family/c-common.h"
 #include "cpplib.h"
+
+/* Register the BPF named address spaces with the C family front ends.
+   This function is used in the definition of REGISTER_TARGET_PRAGMAS
+   in bpf.h.  */
+
+void
+bpf_register_pragmas (void)
+{
+  c_register_addr_space ("__arena", ADDR_SPACE_ARENA);
+}
 
 /* Define target-specific CPP macros.  This function in used in the
    definition of TARGET_CPU_CPP_BUILTINS in bpf.h */
@@ -78,6 +89,10 @@ bpf_target_macros (cpp_reader *pfile)
     builtin_define ("__BPF_FEATURE_MOVSX");
   if (bpf_has_callx)
     builtin_define ("__BPF_FEATURE_CALLX");
+
+  /* Only if the assembler can encode addr_space_cast.  */
+  if (bpf_has_arena_p ())
+    builtin_define ("__BPF_FEATURE_ARENA");
 
   /* Other CPU features can only be enabled/disabled generically by
      selecting the corresponding CPU version.  */

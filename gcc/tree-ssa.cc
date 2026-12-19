@@ -1395,11 +1395,12 @@ ssa_undefined_value_p (tree t, bool partial)
   _1 = REALPART_EXPR <f>;
 
     we should treat the definition _1 = REALPART_EXPR <f> as undefined.  */
-  if (partial && is_gimple_assign (def_stmt)
-      && (gimple_assign_rhs_code (def_stmt) == REALPART_EXPR
-	  || gimple_assign_rhs_code (def_stmt) == IMAGPART_EXPR))
+  auto assign = dyn_cast<gassign *> (def_stmt);
+  if (assign && partial && is_gimple_assign (assign)
+      && (gimple_assign_rhs_code (assign) == REALPART_EXPR
+	  || gimple_assign_rhs_code (assign) == IMAGPART_EXPR))
     {
-      tree real_imag_part = TREE_OPERAND (gimple_assign_rhs1 (def_stmt), 0);
+      tree real_imag_part = TREE_OPERAND (gimple_assign_rhs1 (assign), 0);
       if (TREE_CODE (real_imag_part) == SSA_NAME
 	 && gimple_call_internal_p (SSA_NAME_DEF_STMT (real_imag_part),
 				    IFN_DEFERRED_INIT))
@@ -1407,13 +1408,13 @@ ssa_undefined_value_p (tree t, bool partial)
     }
 
   /* Check if the complex was not only partially defined.  */
-  if (partial && is_gimple_assign (def_stmt)
-      && gimple_assign_rhs_code (def_stmt) == COMPLEX_EXPR)
+  if (assign && partial && is_gimple_assign (assign)
+      && gimple_assign_rhs_code (assign) == COMPLEX_EXPR)
     {
       tree rhs1, rhs2;
 
-      rhs1 = gimple_assign_rhs1 (def_stmt);
-      rhs2 = gimple_assign_rhs2 (def_stmt);
+      rhs1 = gimple_assign_rhs1 (assign);
+      rhs2 = gimple_assign_rhs2 (assign);
       return (TREE_CODE (rhs1) == SSA_NAME && ssa_undefined_value_p (rhs1))
 	     || (TREE_CODE (rhs2) == SSA_NAME && ssa_undefined_value_p (rhs2));
     }
@@ -1975,10 +1976,11 @@ execute_update_addresses_taken (void)
 		  for (unsigned i = 1; i < gimple_call_num_args (stmt); ++i)
 		    {
 		      tree arg = gimple_call_arg (stmt, i);
-		      if (TREE_CODE (arg) == ADDR_EXPR)
-			bitmap_set_bit (not_reg_needs,
-					DECL_UID (get_base_address
-						    (TREE_OPERAND (arg, 0))));
+		      if (TREE_CODE (arg) != ADDR_EXPR)
+			continue;
+		      decl = get_base_address (TREE_OPERAND (arg, 0));
+		      if (DECL_P (decl))
+			bitmap_set_bit (not_reg_needs, DECL_UID (decl));
 		    }
 		}
 	      else

@@ -25,6 +25,7 @@
 #undef __STDC_ISO_10646__		// { dg-warning "undefining '__STDC_ISO_10646__'" "" { xfail { ! *-*-linux* } } }
 #undef __STDCPP_THREADS__		// { dg-warning "undefining '__STDCPP_THREADS__'" "" { target c++11 } }
 #undef __STDCPP_STRICT_POINTER_SAFETY__	// { dg-warning "undefining '__STDCPP_STRICT_POINTER_SAFETY__'" "" { target { c++11 && c++20_down } } }
+#undef __cpp_0o_octals			// { dg-warning "undefining '__cpp_0o_octals'" "" { target c++29 } }
 #undef __cpp_aggregate_bases		// { dg-warning "undefining '__cpp_aggregate_bases'" "" { target c++20 } }
 #undef __cpp_aggregate_nsdmi		// { dg-warning "undefining '__cpp_aggregate_nsdmi'" "" { target c++20 } }
 #undef __cpp_aggregate_paren_init	// { dg-warning "undefining '__cpp_aggregate_paren_init'" "" { target c++20 } }
@@ -33,6 +34,7 @@
 #undef __cpp_attributes			// { dg-warning "undefining '__cpp_attributes'" "" { target c++20 } }
 #undef __cpp_auto_cast			// { dg-warning "undefining '__cpp_auto_cast'" "" { target c++23 } }
 #undef __cpp_binary_literals		// { dg-warning "undefining '__cpp_binary_literals'" "" { target c++20 } }
+#undef __cpp_break_label		// { dg-warning "undefining '__cpp_break_label'" "" { target c++29 } }
 #undef __cpp_capture_star_this		// { dg-warning "undefining '__cpp_capture_star_this'" "" { target c++20 } }
 #undef __cpp_char8_t			// { dg-warning "undefining '__cpp_char8_t'" "" { target c++20 } }
 #undef __cpp_concepts			// { dg-warning "undefining '__cpp_concepts'" "" { target c++20 } }

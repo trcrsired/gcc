@@ -122,7 +122,7 @@ goacc_profiling_initialize (void)
 	  if (acc_proflibs_sep != NULL)
 	    {
 	      /* Single out the first library.  */
-	      acc_proflib = gomp_malloc (acc_proflibs_sep - acc_proflibs + 1);
+	      acc_proflib = (char *) gomp_malloc (acc_proflibs_sep - acc_proflibs + 1);
 	      memcpy (acc_proflib, acc_proflibs,
 		      acc_proflibs_sep - acc_proflibs);
 	      acc_proflib[acc_proflibs_sep - acc_proflibs] = '\0';
@@ -137,8 +137,8 @@ goacc_profiling_initialize (void)
 	  void *dl_handle = dlopen (acc_proflib, RTLD_LAZY);
 	  if (dl_handle != NULL)
 	    {
-	      typeof (&acc_register_library) a_r_l
-		= dlsym (dl_handle, "acc_register_library");
+	      __typeof (&acc_register_library) a_r_l
+		= (__typeof (a_r_l)) dlsym (dl_handle, "acc_register_library");
 	      if (a_r_l == NULL)
 		goto dl_fail;
 	      gomp_debug (0, "  %s: calling %s:acc_register_library\n",
@@ -313,7 +313,8 @@ acc_prof_register (acc_event_t ev, acc_prof_callback cb, acc_register_t reg)
       else
 	{
 	  struct goacc_prof_callback_entry *e
-	    = gomp_malloc (sizeof (struct goacc_prof_callback_entry));
+	    = (struct goacc_prof_callback_entry *) gomp_malloc
+	    (sizeof (struct goacc_prof_callback_entry));
 	  e->cb = cb;
 	  e->ref = 1;
 	  e->enabled = true;
@@ -585,7 +586,7 @@ _goacc_profiling_setup_p (struct goacc_thread *thr,
 
   /* Fill in some defaults.  */
 
-  prof_info->event_type = -1; /* Must be set later.  */
+  prof_info->event_type = (acc_event_t) -1; /* Must be set later.  */
   prof_info->valid_bytes = _ACC_PROF_INFO_VALID_BYTES;
   prof_info->version = _ACC_PROF_INFO_VERSION;
   if (thr->dev)
@@ -595,7 +596,7 @@ _goacc_profiling_setup_p (struct goacc_thread *thr,
     }
   else
     {
-      prof_info->device_type = -1;
+      prof_info->device_type = (acc_device_t) -1;
       prof_info->device_number = -1;
     }
   prof_info->thread_id = -1;

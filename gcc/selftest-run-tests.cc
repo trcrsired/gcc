@@ -17,6 +17,7 @@ You should have received a copy of the GNU General Public License
 along with GCC; see the file COPYING3.  If not see
 <http://www.gnu.org/licenses/>.  */
 
+#define INCLUDE_VECTOR
 #include "config.h"
 #include "system.h"
 #include "coretypes.h"
@@ -95,6 +96,7 @@ selftest::run_tests ()
   convert_cc_tests ();
   gimple_cc_tests ();
   rtl_tests_cc_tests ();
+  ifcvt_cc_tests ();
   read_rtl_function_cc_tests ();
   digraph_cc_tests ();
   tristate_cc_tests ();
@@ -106,11 +108,13 @@ selftest::run_tests ()
   /* Higher-level tests, or for components that other selftests don't
      rely on.  */
   fold_const_cc_tests ();
+  final_cc_tests ();
   spellcheck_cc_tests ();
   spellcheck_tree_cc_tests ();
   tree_cfg_cc_tests ();
   simple_diagnostic_path_cc_tests ();
   attribs_cc_tests ();
+  stmt_cc_tests ();
   path_coverage_cc_tests ();
 
   /* This one relies on most of the above.  */

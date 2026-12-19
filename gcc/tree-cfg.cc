@@ -59,6 +59,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "omp-expand.h"
 #include "tree-cfgcleanup.h"
 #include "gimplify.h"
+#include "internal-fn.h"
 #include "attribs.h"
 #include "selftest.h"
 #include "opts.h"
@@ -512,8 +513,9 @@ make_blocks_1 (gimple_seq seq, basic_block bb)
       if (stmt && is_gimple_call (stmt))
 	gimple_call_initialize_ctrl_altering (stmt);
 
-      suppress_coverage_p = in_pragma_suppress_coverage_p (stmt,
-							   suppress_coverage_p);
+      if (!is_gimple_debug (stmt))
+	suppress_coverage_p
+	  = in_pragma_suppress_coverage_p (stmt, suppress_coverage_p);
       if (suppress_coverage_p && !coverage_suppressed_p (bb))
 	start_new_block = true;
       else if (!suppress_coverage_p && coverage_suppressed_p (bb))
@@ -3507,6 +3509,32 @@ verify_gimple_call (gcall *stmt)
 	     "outside of the pass that introduced them");
       return true;
     }
+
+  if (gimple_call_internal_p (stmt))
+    {
+      unsigned nargs = gimple_call_num_args (stmt);
+      tree *args = nargs ? gimple_call_arg_ptr (stmt, 0) : NULL;
+      if (!check_internal_fn_args (gimple_location (stmt),
+				   gimple_call_internal_fn (stmt), nargs, args))
+	return true;
+
+      if (gimple_call_internal_p (stmt, IFN_COND_VEC_CMP)
+	  || gimple_call_internal_p (stmt, IFN_COND_LEN_VEC_CMP))
+	{
+	  tree lhs = gimple_call_lhs (stmt);
+	  if (!lhs
+	      || !VECTOR_BOOLEAN_TYPE_P (TREE_TYPE (lhs))
+	      || TYPE_MODE (TREE_TYPE (lhs))
+		 != TYPE_MODE (TREE_TYPE (args[1]))
+	      || !known_eq (TYPE_VECTOR_SUBPARTS (TREE_TYPE (lhs)),
+			    TYPE_VECTOR_SUBPARTS (TREE_TYPE (args[1]))))
+	    {
+	      error ("conditional vector compare result has the wrong mask mode");
+	      return true;
+	    }
+	}
+    }
+
   /* ???  The C frontend passes unpromoted arguments in case it
      didn't see a function declaration before the call.  So for now
      leave the call arguments mostly unverified.  Once we gimplify

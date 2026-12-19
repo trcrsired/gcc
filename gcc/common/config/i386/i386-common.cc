@@ -146,6 +146,23 @@ along with GCC; see the file COPYING3.  If not see
    | OPTION_MASK_ISA2_ACEV1)
 #define OPTION_MASK_ISA2_AVX10V1AUX_SET \
   (OPTION_MASK_ISA2_AVX10_1_SET | OPTION_MASK_ISA2_AVX10V1AUX)
+#define OPTION_MASK_ISA2_AVX10_3_SET \
+  (OPTION_MASK_ISA2_AVX10_2_SET | OPTION_MASK_ISA2_AVX10V2AUX_SET \
+   | OPTION_MASK_ISA2_AVX10_3)
+#define OPTION_MASK_ISA2_AVX10BMM_SET \
+  (OPTION_MASK_ISA2_AVX10_1_SET | OPTION_MASK_ISA2_AVX512BMM_SET \
+   | OPTION_MASK_ISA2_AVX10BMM)
+#define OPTION_MASK_ISA2_ACEV2_SET \
+  (OPTION_MASK_ISA2_ACEV1_SET | OPTION_MASK_ISA2_ACEV2)
+#define OPTION_MASK_ISA2_ACEOPFP16_SET \
+  (OPTION_MASK_ISA2_ACEV1_SET | OPTION_MASK_ISA2_ACEOPFP16)
+#define OPTION_MASK_ISA2_ACEOPFP32_SET \
+  (OPTION_MASK_ISA2_ACEV1_SET | OPTION_MASK_ISA2_ACEOPFP32)
+#define OPTION_MASK_ISA2_ACEOPFP64_SET \
+  (OPTION_MASK_ISA2_ACEV1_SET | OPTION_MASK_ISA2_ACEOPFP64)
+#define OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ_SET \
+  (OPTION_MASK_ISA2_AVX10_1_SET | OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ)
+#define OPTION_MASK_ISA2_USER_DOITM_SET OPTION_MASK_ISA2_USER_DOITM
 
 /* SSE4 includes both SSE4.1 and SSE4.2. -msse4 should be the same
    as -msse4.2.  */
@@ -334,19 +351,36 @@ along with GCC; see the file COPYING3.  If not see
 #define OPTION_MASK_ISA2_USER_MSR_UNSET OPTION_MASK_ISA2_USER_MSR
 #define OPTION_MASK_ISA2_AVX10_1_UNSET \
   (OPTION_MASK_ISA2_AVX10_1 | OPTION_MASK_ISA2_AVX10_2_UNSET \
-   | OPTION_MASK_ISA2_AVX10V2AUX_UNSET | OPTION_MASK_ISA2_AVX10V1AUX_UNSET)
-#define OPTION_MASK_ISA2_AVX10_2_UNSET OPTION_MASK_ISA2_AVX10_2
+   | OPTION_MASK_ISA2_AVX10V2AUX_UNSET | OPTION_MASK_ISA2_AVX10V1AUX_UNSET \
+   | OPTION_MASK_ISA2_AVX10BMM_UNSET \
+   | OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ_UNSET)
+#define OPTION_MASK_ISA2_AVX10_2_UNSET \
+  (OPTION_MASK_ISA2_AVX10_2 | OPTION_MASK_ISA2_AVX10_3_UNSET)
 #define OPTION_MASK_ISA2_AMX_AVX512_UNSET OPTION_MASK_ISA2_AMX_AVX512
 #define OPTION_MASK_ISA2_AMX_FP8_UNSET OPTION_MASK_ISA2_AMX_FP8
 #define OPTION_MASK_ISA2_MOVRS_UNSET OPTION_MASK_ISA2_MOVRS
 #define OPTION_MASK_ISA2_AMX_MOVRS_UNSET OPTION_MASK_ISA2_AMX_MOVRS
-#define OPTION_MASK_ISA2_AVX512BMM_UNSET OPTION_MASK_ISA2_AVX512BMM
+#define OPTION_MASK_ISA2_AVX512BMM_UNSET \
+  (OPTION_MASK_ISA2_AVX512BMM | OPTION_MASK_ISA2_AVX10BMM_UNSET)
 #define OPTION_MASK_ISA2_AVX10V2AUX_UNSET \
-  (OPTION_MASK_ISA2_AVX10V2AUX | OPTION_MASK_ISA2_ACEV1_UNSET) 
-#define OPTION_MASK_ISA2_ACEV1_UNSET OPTION_MASK_ISA2_ACEV1
+  (OPTION_MASK_ISA2_AVX10V2AUX | OPTION_MASK_ISA2_ACEV1_UNSET \
+   | OPTION_MASK_ISA2_AVX10_3_UNSET) 
+#define OPTION_MASK_ISA2_ACEV1_UNSET \
+  (OPTION_MASK_ISA2_ACEV1 | OPTION_MASK_ISA2_ACEV2_UNSET \
+   | OPTION_MASK_ISA2_ACEOPFP16_UNSET | OPTION_MASK_ISA2_ACEOPFP32_UNSET \
+   | OPTION_MASK_ISA2_ACEOPFP64_UNSET)
 #define OPTION_MASK_ISA2_AVX10V1AUX_UNSET \
   (OPTION_MASK_ISA2_AVX10V1AUX | OPTION_MASK_ISA2_AVX10_2_UNSET \
    | OPTION_MASK_ISA2_ACEV1_UNSET)
+#define OPTION_MASK_ISA2_AVX10_3_UNSET OPTION_MASK_ISA2_AVX10_3
+#define OPTION_MASK_ISA2_AVX10BMM_UNSET OPTION_MASK_ISA2_AVX10BMM
+#define OPTION_MASK_ISA2_ACEV2_UNSET OPTION_MASK_ISA2_ACEV2
+#define OPTION_MASK_ISA2_ACEOPFP16_UNSET OPTION_MASK_ISA2_ACEOPFP16
+#define OPTION_MASK_ISA2_ACEOPFP32_UNSET OPTION_MASK_ISA2_ACEOPFP32
+#define OPTION_MASK_ISA2_ACEOPFP64_UNSET OPTION_MASK_ISA2_ACEOPFP64
+#define OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ_UNSET \
+  OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ
+#define OPTION_MASK_ISA2_USER_DOITM_UNSET OPTION_MASK_ISA2_USER_DOITM
 
 /* SSE4 includes both SSE4.1 and SSE4.2.  -mno-sse4 should the same
    as -mno-sse4.1. */
@@ -1532,6 +1566,127 @@ ix86_handle_option (struct gcc_options *opts,
 	}
       return true;
 
+    case OPT_mavx10_3:
+      if (value)
+	{
+	  opts->x_ix86_isa_flags2 |= OPTION_MASK_ISA2_AVX10_3_SET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_AVX10_3_SET;
+	  opts->x_ix86_isa_flags |= OPTION_MASK_ISA_AVX10_1_SET;
+	  opts->x_ix86_isa_flags_explicit |= OPTION_MASK_ISA_AVX10_1_SET;
+	}
+      else
+	{
+	  opts->x_ix86_isa_flags2 &= ~OPTION_MASK_ISA2_AVX10_3_UNSET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_AVX10_3_UNSET;
+	}
+      return true;
+
+    case OPT_mavx10bmm:
+      if (value)
+	{
+	  opts->x_ix86_isa_flags2 |= OPTION_MASK_ISA2_AVX10BMM_SET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_AVX10BMM_SET;
+	  opts->x_ix86_isa_flags |= OPTION_MASK_ISA_AVX10_1_SET;
+	  opts->x_ix86_isa_flags_explicit |= OPTION_MASK_ISA_AVX10_1_SET;
+	}
+      else
+	{
+	  opts->x_ix86_isa_flags2 &= ~OPTION_MASK_ISA2_AVX10BMM_UNSET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_AVX10BMM_UNSET;
+	}
+      return true;
+
+    case OPT_macev2:
+      if (value)
+	{
+	  opts->x_ix86_isa_flags2 |= OPTION_MASK_ISA2_ACEV2_SET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_ACEV2_SET;
+	  opts->x_ix86_isa_flags |= OPTION_MASK_ISA_AVX10_1_SET;
+	  opts->x_ix86_isa_flags_explicit |= OPTION_MASK_ISA_AVX10_1_SET;
+	}
+      else
+	{
+	  opts->x_ix86_isa_flags2 &= ~OPTION_MASK_ISA2_ACEV2_UNSET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_ACEV2_UNSET;
+	}
+      return true;
+
+    case OPT_maceopfp16:
+      if (value)
+	{
+	  opts->x_ix86_isa_flags2 |= OPTION_MASK_ISA2_ACEOPFP16_SET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_ACEOPFP16_SET;
+	  opts->x_ix86_isa_flags |= OPTION_MASK_ISA_AVX10_1_SET;
+	  opts->x_ix86_isa_flags_explicit |= OPTION_MASK_ISA_AVX10_1_SET;
+	}
+      else
+	{
+	  opts->x_ix86_isa_flags2 &= ~OPTION_MASK_ISA2_ACEOPFP16_UNSET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_ACEOPFP16_UNSET;
+	}
+      return true;
+
+    case OPT_maceopfp32:
+      if (value)
+	{
+	  opts->x_ix86_isa_flags2 |= OPTION_MASK_ISA2_ACEOPFP32_SET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_ACEOPFP32_SET;
+	  opts->x_ix86_isa_flags |= OPTION_MASK_ISA_AVX10_1_SET;
+	  opts->x_ix86_isa_flags_explicit |= OPTION_MASK_ISA_AVX10_1_SET;
+	}
+      else
+	{
+	  opts->x_ix86_isa_flags2 &= ~OPTION_MASK_ISA2_ACEOPFP32_UNSET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_ACEOPFP32_UNSET;
+	}
+      return true;
+
+    case OPT_maceopfp64:
+      if (value)
+	{
+	  opts->x_ix86_isa_flags2 |= OPTION_MASK_ISA2_ACEOPFP64_SET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_ACEOPFP64_SET;
+	  opts->x_ix86_isa_flags |= OPTION_MASK_ISA_AVX10_1_SET;
+	  opts->x_ix86_isa_flags_explicit |= OPTION_MASK_ISA_AVX10_1_SET;
+	}
+      else
+	{
+	  opts->x_ix86_isa_flags2 &= ~OPTION_MASK_ISA2_ACEOPFP64_UNSET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_ACEOPFP64_UNSET;
+	}
+      return true;
+
+    case OPT_mavx10vpmldsabflydq:
+      if (value)
+	{
+	  opts->x_ix86_isa_flags2 |= OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ_SET;
+	  opts->x_ix86_isa_flags2_explicit |=
+	    OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ_SET;
+	  opts->x_ix86_isa_flags |= OPTION_MASK_ISA_AVX10_1_SET;
+	  opts->x_ix86_isa_flags_explicit |= OPTION_MASK_ISA_AVX10_1_SET;
+	}
+      else
+	{
+	  opts->x_ix86_isa_flags2 &=
+	    ~OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ_UNSET;
+	  opts->x_ix86_isa_flags2_explicit |=
+	    OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ_UNSET;
+	}
+      return true;
+
+    case OPT_muserdoitm:
+      if (value)
+	{
+	  opts->x_ix86_isa_flags2 |= OPTION_MASK_ISA2_USER_DOITM_SET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_USER_DOITM_SET;
+	}
+      else
+	{
+	  opts->x_ix86_isa_flags2 &= ~OPTION_MASK_ISA2_USER_DOITM_UNSET;
+	  opts->x_ix86_isa_flags2_explicit |= OPTION_MASK_ISA2_USER_DOITM_UNSET;
+	}
+      return true;
+
     case OPT_mfma:
       if (value)
 	{
@@ -2230,6 +2385,7 @@ const char *const processor_names[] =
   "pantherlake",
   "diamondrapids",
   "novalake",
+  "coralrapids",
   "intel",
   "lujiazui",
   "yongfeng",
@@ -2378,6 +2534,10 @@ const pta processor_alias_table[] =
     M_CPU_SUBTYPE (INTEL_COREI7_PANTHERLAKE), P_PROC_AVX2},
   {"novalake", PROCESSOR_NOVALAKE, CPU_HASWELL, PTA_NOVALAKE,
     M_CPU_SUBTYPE (INTEL_COREI7_NOVALAKE), P_PROC_AVX10_2},
+  {"razorlake", PROCESSOR_NOVALAKE, CPU_HASWELL, PTA_NOVALAKE,
+    M_CPU_SUBTYPE (INTEL_COREI7_NOVALAKE), P_PROC_AVX10_2},
+  {"coralrapids", PROCESSOR_CORALRAPIDS, CPU_HASWELL, PTA_CORALRAPIDS,
+    M_CPU_SUBTYPE (INTEL_COREI7_CORALRAPIDS), P_PROC_AVX10_2},
   {"bonnell", PROCESSOR_BONNELL, CPU_ATOM, PTA_BONNELL,
     M_CPU_TYPE (INTEL_BONNELL), P_PROC_SSSE3},
   {"atom", PROCESSOR_BONNELL, CPU_ATOM, PTA_BONNELL,

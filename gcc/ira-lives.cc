@@ -1155,8 +1155,11 @@ process_register_constraint_filters ()
 
 void
 ira_add_dependent_filter (ira_allocno_t a, int id,
-			  machine_mode mode, ira_allocno_t ref_allocno,
-			  unsigned int ref_hard_regno, machine_mode ref_mode)
+			  machine_mode mode, poly_int64 subreg_byte,
+			  machine_mode subreg_mode, ira_allocno_t ref_allocno,
+			  unsigned int ref_hard_regno, machine_mode ref_mode,
+			  poly_int64 ref_subreg_byte,
+			  machine_mode ref_subreg_mode)
 {
   /* Check if we already have the filter that should be added.
      This is a linear search and the assumption is that we'll never
@@ -1167,7 +1170,11 @@ ira_add_dependent_filter (ira_allocno_t a, int id,
        filter = filter->next)
     if (filter->id == id
 	&& filter->ref_allocno == ref_allocno
+	&& known_eq (filter->subreg_byte, subreg_byte)
+	&& filter->subreg_mode == subreg_mode
 	&& filter->ref_hard_regno == ref_hard_regno
+	&& known_eq (filter->ref_subreg_byte, ref_subreg_byte)
+	&& filter->ref_subreg_mode == ref_subreg_mode
 	&& filter->mode == mode
 	&& filter->ref_mode == ref_mode)
       return;
@@ -1177,6 +1184,10 @@ ira_add_dependent_filter (ira_allocno_t a, int id,
   filter->id = id;
   filter->ref_allocno = ref_allocno;
   filter->ref_hard_regno = ref_hard_regno;
+  filter->subreg_byte = subreg_byte;
+  filter->subreg_mode = subreg_mode;
+  filter->ref_subreg_byte = ref_subreg_byte;
+  filter->ref_subreg_mode = ref_subreg_mode;
   filter->mode = mode;
   filter->ref_mode = ref_mode;
   filter->next = ALLOCNO_DEPENDENT_FILTERS (a);
@@ -1196,6 +1207,15 @@ process_dependent_filters ()
   for (int opno = 0; opno < recog_data.n_operands; ++opno)
     {
       rtx op = recog_data.operand[opno];
+      machine_mode mode = GET_MODE (op);
+      poly_int64 subreg_byte = -1;
+      machine_mode subreg_mode = VOIDmode;
+      if (SUBREG_P (op))
+	{
+	  subreg_byte = SUBREG_BYTE (op);
+	  op = SUBREG_REG (op);
+	  subreg_mode = GET_MODE (op);
+	}
       if (!REG_P (op) || HARD_REGISTER_P (op))
 	continue;
 
@@ -1224,6 +1244,15 @@ process_dependent_filters ()
 	      if (ref_opno < 0 || ref_opno >= recog_data.n_operands)
 		continue;
 	      rtx ref_op = recog_data.operand[ref_opno];
+	      machine_mode ref_mode = GET_MODE (ref_op);
+	      poly_int64 ref_subreg_byte = -1;
+	      machine_mode ref_subreg_mode = VOIDmode;
+	      if (SUBREG_P (ref_op))
+		{
+		  ref_subreg_byte = SUBREG_BYTE (ref_op);
+		  ref_op = SUBREG_REG (ref_op);
+		  ref_subreg_mode = GET_MODE (ref_op);
+		}
 	      if (!REG_P (ref_op))
 		continue;
 
@@ -1234,9 +1263,9 @@ process_dependent_filters ()
 	      else
 		ref_a = ira_curr_regno_allocno_map[REGNO (ref_op)];
 
-	      ira_add_dependent_filter (a, id, GET_MODE (op),
-					ref_a, ref_hard_regno,
-					GET_MODE (ref_op));
+	      ira_add_dependent_filter (a, id, mode, subreg_byte, subreg_mode,
+					ref_a, ref_hard_regno, ref_mode,
+					ref_subreg_byte, ref_subreg_mode);
 	    }
 	}
     }
@@ -1246,7 +1275,7 @@ process_dependent_filters ()
    we find a SET rtx that we can use to deduce that a register can be cheaply
    caller-saved.  Return such a register, or NULL_RTX if none is found.  */
 static rtx
-find_call_crossed_cheap_reg (rtx_insn *insn)
+find_call_crossed_cheap_reg (rtx_call_insn *insn)
 {
   rtx cheap_reg = NULL_RTX;
   rtx exp = CALL_INSN_FUNCTION_USAGE (insn);
@@ -1553,43 +1582,67 @@ process_bb_node_lives (ira_loop_tree_node_t loop_tree_node)
 	  process_dependent_filters ();
 	  process_single_reg_constrained_operands (false, freq);
 
-	  if (call_p)
+	  if (auto call = dyn_cast<rtx_call_insn *> (insn))
 	    {
 	      /* Try to find a SET in the CALL_INSN_FUNCTION_USAGE, and from
 		 there, try to find a pseudo that is live across the call but
 		 can be cheaply reconstructed from the return value.  */
-	      rtx cheap_reg = find_call_crossed_cheap_reg (insn);
+	      rtx cheap_reg = find_call_crossed_cheap_reg (call);
 	      if (cheap_reg != NULL_RTX)
-		add_reg_note (insn, REG_RETURNED, cheap_reg);
+		add_reg_note (call, REG_RETURNED, cheap_reg);
 
 	      last_call_num++;
 	      sparseset_clear (allocnos_processed);
+	      function_abi callee_abi = insn_callee_abi (call);
+	      /* Registers of each class needed by the pseudos living
+		 through this call.  */
+	      int call_pressure[N_REG_CLASSES];
+	      if (ira_flatten_cost_p)
+		memset (call_pressure, 0, sizeof (call_pressure));
 	      /* The current set of live allocnos are live across the call.  */
 	      EXECUTE_IF_SET_IN_SPARSESET (objects_live, i)
 	        {
 		  ira_object_t obj = ira_object_id_map[i];
 		  a = OBJECT_ALLOCNO (obj);
 		  int num = ALLOCNO_NUM (a);
-		  function_abi callee_abi = insn_callee_abi (insn);
 
 		  /* Don't allocate allocnos that cross setjmps or any
 		     call, if this function receives a nonlocal
 		     goto.  */
 		  if (cfun->has_nonlocal_label
 		      || (!targetm.setjmp_preserves_nonvolatile_regs_p ()
-			  && (find_reg_note (insn, REG_SETJMP, NULL_RTX)
+			  && (find_reg_note (call, REG_SETJMP, NULL_RTX)
 			      != NULL_RTX)))
 		    {
 		      SET_HARD_REG_SET (OBJECT_CONFLICT_HARD_REGS (obj));
 		      SET_HARD_REG_SET (OBJECT_TOTAL_CONFLICT_HARD_REGS (obj));
 		    }
 		  eh_region r;
-		  if (can_throw_internal (insn)
-		      && (r = get_eh_region_from_rtx (insn)) != NULL)
+		  if (can_throw_internal (call)
+		      && (r = get_eh_region_from_rtx (call)) != NULL)
 		    add_conflict_from_region_landing_pads (r, obj, callee_abi);
 		  if (sparseset_bit_p (allocnos_processed, num))
 		    continue;
 		  sparseset_set_bit (allocnos_processed, num);
+
+		  if (ira_flatten_cost_p)
+		    {
+		      enum reg_class cl, aclass = ALLOCNO_CLASS (a);
+		      enum reg_class pclass
+			= ira_pressure_class_translate[aclass];
+		      int nregs
+			= ira_reg_class_max_nregs[aclass][ALLOCNO_MODE (a)];
+		      /* A call that clobbers no register of the class
+			 does not need a call-preserved register.  */
+		      if (hard_reg_set_intersect_p
+			  (callee_abi.full_and_partial_reg_clobbers (),
+			   reg_class_contents[pclass] & ~ira_no_alloc_regs))
+			for (int j = 0;
+			     (cl = ira_reg_class_super_classes[pclass][j])
+			     != LIM_REG_CLASSES;
+			     j++)
+			  call_pressure[cl] += nregs;
+		    }
 
 		  if (allocno_saved_at_call[num] != last_call_num)
 		    /* Here we are mimicking caller-save.cc behavior
@@ -1608,6 +1661,15 @@ process_bb_node_lives (ira_loop_tree_node_t loop_tree_node)
 		      && ALLOCNO_REGNO (a) == (int) REGNO (cheap_reg))
 		    ALLOCNO_CHEAP_CALLS_CROSSED_NUM (a)++;
 		}
+	      if (ira_flatten_cost_p)
+		for (int j = 0; j < ira_pressure_classes_num; j++)
+		  {
+		    enum reg_class cl = ira_pressure_classes[j];
+		    if (curr_bb_node->call_crossing_pressure[cl]
+			< call_pressure[cl])
+		      curr_bb_node->call_crossing_pressure[cl]
+			= call_pressure[cl];
+		  }
 	    }
 
 	  /* See which defined values die here.  Note that we include
@@ -1726,6 +1788,13 @@ process_bb_node_lives (ira_loop_tree_node_t loop_tree_node)
 	    > loop_tree_node->parent->reg_pressure[pclass])
 	  loop_tree_node->parent->reg_pressure[pclass]
 	    = loop_tree_node->reg_pressure[pclass];
+	/* A loop gets the calls of its subloops when they are marked for
+	   removal.  */
+	if (loop_tree_node->bb != NULL
+	    && (loop_tree_node->call_crossing_pressure[pclass]
+		> loop_tree_node->parent->call_crossing_pressure[pclass]))
+	  loop_tree_node->parent->call_crossing_pressure[pclass]
+	    = loop_tree_node->call_crossing_pressure[pclass];
       }
 }
 

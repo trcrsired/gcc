@@ -1,3 +1,36 @@
+2026-12-04  jpl  <jpl.algol68@gmail.com>
+
+	* gnu.a68.in (ISNAN): Define.
+	(ISINF): Likewise.
+	(**): Likewise.
+	* standard.a68.in (**): Likewise.
+
+2026-12-01  Jose E. Marchesi  <jemarch@gnu.org>
+
+	* libtool-version: Bump SONAME to 3:0:0.
+
+2026-11-10  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	PR bootstrap/103459
+	* configure: Regenerate.
+	* configure.ac: Use AC_CANONICAL_TARGET instead of
+	AC_CANONICAL_SYSTEM.  Remove unneeded AC_CANONICAL_HOST.
+	Remove unneeded AC_SUBST(target_alias).
+
+2026-11-08  Jose E. Marchesi  <jemarch@gnu.org>
+
+	PR algol68/128378
+	* ga68.map: Fix typo for POSIX_fileodefault.
+
+2026-11-08  Jose E. Marchesi  <jemarch@gnu.org>
+
+	* gnu.a68.in: New file.
+	* Makefile.am (gnu.a68): New rule.
+	(BUILT_SOURCES): Add gnu.a68.
+	(libga68_la_DEPENDENCIES): Add gnu.lo
+	(libga68_la_LIBADD): Likewise.
+	* Makefile.in: Regenerate.
+
 2026-11-04  Pietro Monteiro  <pietro@sociotechnical.xyz>
 
 	PR bootstrap/103459

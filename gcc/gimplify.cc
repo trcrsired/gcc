@@ -1284,11 +1284,19 @@ gimplify_bind_expr (tree *expr_p, gimple_seq *pre_p)
 	      && DECL_CONTEXT (t) == current_function_decl
 	      && TREE_USED (t)
 	      && (attr = lookup_attribute ("omp allocate", DECL_ATTRIBUTES (t)))
-		 != NULL_TREE)
+		 != NULL_TREE
+	      /* In C++, bad attributes are marked instead of removed.  */
+	      && TREE_PURPOSE (TREE_VALUE (attr)) != error_mark_node)
 	    {
 	      gcc_assert (!DECL_HAS_VALUE_EXPR_P (t));
 	      tree alloc = TREE_PURPOSE (TREE_VALUE (attr));
 	      tree align = TREE_VALUE (TREE_VALUE (attr));
+	      /* The C++ front end smuggles a location through the chain field,
+		 this conflicts with Fortran handling, clear it.  */
+	      if (TREE_CHAIN (TREE_VALUE (attr)) != NULL_TREE
+		  && TREE_CODE (TREE_CHAIN (TREE_VALUE (attr))) == NOP_EXPR)
+		TREE_CHAIN (TREE_VALUE (attr)) = NULL_TREE;
+
 	      /* Allocate directives that appear in a target region must specify
 		 an allocator clause unless a requires directive with the
 		 dynamic_allocators clause is present in the same compilation
@@ -3153,12 +3161,19 @@ canonicalize_component_ref (tree *expr_p)
 #ifdef ENABLE_TYPES_CHECKING
       tree old_type = TREE_TYPE (expr);
 #endif
-      int type_quals;
+      auto type_quals = TYPE_QUALS (type);
+      gcc_checking_assert (/* Fields should lack address space
+			      qualification.  */
+			   ADDR_SPACE_GENERIC_P (type_quals.addr_space ()));
 
       /* We need to preserve qualifiers and propagate them from
 	 operand 0.  */
-      type_quals = TYPE_QUALS (type)
-	| TYPE_QUALS (TREE_TYPE (TREE_OPERAND (expr, 0)));
+      addr_space_t op_as;
+      cv_qualifier op_cv;
+      std::tie (op_cv, op_as)
+	= TYPE_QUALS (TREE_TYPE (TREE_OPERAND (expr, 0))).split ();
+      type_quals |= op_cv;
+      type_quals.set_as (op_as);
       if (TYPE_QUALS (type) != type_quals)
 	type = build_qualified_type (TYPE_MAIN_VARIANT (type), type_quals);
 
@@ -5412,7 +5427,7 @@ generic_expr_could_trap_p (tree expr)
    the same UID; 'if (a && b && c) { if (d || e) ... } ...' should yield the
    { a: 1, b: 1, c: 1, d: 2, e: 2 } when gimplification is done.  This is used
    for condition coverage.  */
-static void
+void
 gimple_associate_condition_with_expr (struct function *fn, gcond *stmt,
 				      unsigned uid)
 {
@@ -7942,6 +7957,18 @@ gimplify_asm_expr (tree *expr_p, gimple_seq *pre_p, gimple_seq *post_p)
 	  is_inout = false;
 	}
 
+      if (constraint != oconstraints[i])
+	{
+	  /* The constraint has been canonicalized, e.g., "r=" into "=r" or
+	     "+r" into "=r" in case of an in/out operand.  Use the canonical
+	     form from now on since otherwise we warn about
+	     "output constraint '=' for operand ... is not at the beginning"
+	     multiple times.  */
+	  TREE_PURPOSE (link) = unshare_expr (TREE_PURPOSE (link));
+	  TREE_VALUE (TREE_PURPOSE (link))
+	    = build_string (constraint_len, constraint);
+	}
+
       /* If we can't make copies, we can only accept memory.
 	 Similarly for VLAs.  */
       tree outtype = TREE_TYPE (TREE_VALUE (link));
@@ -8018,12 +8045,7 @@ gimplify_asm_expr (tree *expr_p, gimple_seq *pre_p, gimple_seq *post_p)
 	  tree input;
 	  /* Buffer big enough to format a 32-bit UINT_MAX into.  */
 	  char buf[11];
-
-	  /* Turn the in/out constraint into an output constraint.  */
 	  char *p = xstrdup (constraint);
-	  p[0] = '=';
-	  TREE_PURPOSE (link) = unshare_expr (TREE_PURPOSE (link));
-	  TREE_VALUE (TREE_PURPOSE (link)) = build_string (constraint_len, p);
 
 	  /* And add a matching input constraint.  */
 	  if (allows_reg)
@@ -9273,10 +9295,7 @@ omp_notice_variable (struct gimplify_omp_ctx *ctx, tree decl, bool in_code)
 		    gdmk = GDMK_SCALAR_TARGET;
 		  else if (lang_hooks.decls.omp_scalar_p (decl, false))
 		    gdmk = GDMK_SCALAR;
-		  else if (TREE_CODE (TREE_TYPE (decl)) == POINTER_TYPE
-			   || (TREE_CODE (TREE_TYPE (decl)) == REFERENCE_TYPE
-			       && (TREE_CODE (TREE_TYPE (TREE_TYPE (decl)))
-				   == POINTER_TYPE)))
+		  else if (lang_hooks.decls.omp_pointer_p (decl))
 		    gdmk = GDMK_POINTER;
 		  else
 		    gdmk = GDMK_AGGREGATE;

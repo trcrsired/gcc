@@ -177,6 +177,18 @@ mismatched_contracts_p (tree old_contract, tree new_contract)
       return true;
     }
 
+  /* Both C1 and C2 have assertion-control-specifier s or neither does.  */
+  if (CONTRACT_EXPLICITLY_ENFORCED (old_contract)
+      != CONTRACT_EXPLICITLY_ENFORCED (new_contract))
+    {
+      auto_diagnostic_group d;
+      error_at (EXPR_LOCATION (new_contract),
+		"mismatched contract assertion control specifier in "
+		"declaration");
+      inform (EXPR_LOCATION (old_contract), "previous contract here");
+      return true;
+    }
+
   /* A deferred contract tentatively matches.  */
   if (CONTRACT_CONDITION_DEFERRED_P (new_contract))
     return false;
@@ -365,6 +377,7 @@ lookup_std_type (tree name_id)
       create_implicit_typedef (name_id, res_type);
       DECL_SOURCE_LOCATION (TYPE_NAME (res_type)) = BUILTINS_LOCATION;
       DECL_CONTEXT (TYPE_NAME (res_type)) = current_namespace;
+      TREE_PUBLIC (TYPE_NAME (res_type)) = true;
       pushdecl_namespace_level (TYPE_NAME (res_type), /*hidden*/true);
       pop_nested_namespace (std_node);
     }
@@ -427,7 +440,7 @@ get_evaluation_semantic (const_tree contract)
 
 /* Get location of the last contract in CONTRACTS.  */
 
-static location_t
+location_t
 get_contract_end_loc (tree contracts)
 {
   gcc_checking_assert (contracts && TREE_VEC_LENGTH (contracts) > 0);
@@ -1282,6 +1295,9 @@ copy_contracts (tree fndecl, contract_match_kind remap_kind = cmk_all)
   return copy_contracts_list (contracts, fndecl, remap_kind);
 }
 
+static void remap_dummy_this (tree, tree *);
+static void remap_retval (tree, tree);
+
 /* Add the contract statement CONTRACT to the current block if valid.  */
 
 static bool
@@ -1310,7 +1326,10 @@ apply_preconditions (tree fndecl)
   {
     if (tree contract_copy = copy_contracts (fndecl, cmk_pre))
       for (tree contract : tree_vec_range (contract_copy))
-	emit_contract_statement (contract);
+	{
+	  remap_dummy_this (fndecl, &CONTRACT_CONDITION (contract));
+	  emit_contract_statement (contract);
+	}
   }
 }
 
@@ -1325,7 +1344,11 @@ apply_postconditions (tree fndecl)
     {
       if (tree contract_copy = copy_contracts (fndecl, cmk_post))
 	for (tree contract : tree_vec_range (contract_copy))
-	  emit_contract_statement (contract);
+	  {
+	    remap_dummy_this (fndecl, &CONTRACT_CONDITION (contract));
+	    remap_retval (fndecl, contract);
+	    emit_contract_statement (contract);
+	  }
     }
 }
 
@@ -1360,28 +1383,36 @@ maybe_apply_function_contracts (tree fndecl)
   /* We should not have reached here with nothing to do... */
   gcc_checking_assert (do_pre || do_post);
 
-  /* If the function is noexcept, the user's written body will be wrapped in a
-     MUST_NOT_THROW expression.  In that case we leave the MUST_NOT_THROW in
-     place and do our replacement inside it.  */
+  /* If the function uses an EH spec block, the user's written body will be
+     wrapped in a MUST_NOT_THROW_EXPR or EH_SPEC_BLOCK.  In that case we
+     leave it in place and do our replacement inside it.  */
+  tree eh_spec = NULL_TREE;
   tree fnbody;
-  if (TYPE_NOEXCEPT_P (TREE_TYPE (fndecl)))
+  if (use_eh_spec_block (fndecl))
     {
-      tree m_n_t_expr = expr_first (DECL_SAVED_TREE (fndecl));
-      gcc_checking_assert (TREE_CODE (m_n_t_expr) == MUST_NOT_THROW_EXPR);
-      fnbody = TREE_OPERAND (m_n_t_expr, 0);
-      TREE_OPERAND (m_n_t_expr, 0) = push_stmt_list ();
+      eh_spec = current_eh_spec_block;
+      gcc_checking_assert (eh_spec
+			   && (TREE_CODE (eh_spec) == MUST_NOT_THROW_EXPR
+			       || TREE_CODE (eh_spec) == EH_SPEC_BLOCK));
+      fnbody = TREE_OPERAND (eh_spec, 0);
+      TREE_OPERAND (eh_spec, 0) = push_stmt_list ();
     }
   else
     {
-      fnbody = DECL_SAVED_TREE (fndecl);
+      /* Maintain push/pop parity and strip a STATEMENT_LIST around a BIND_EXPR
+	 so lambda handling below works.  We don't need this in the eh_spec
+	 block above because we just popped in finish_eh_spec_block.  */
+      fnbody = pop_stmt_list (DECL_SAVED_TREE (fndecl));
       DECL_SAVED_TREE (fndecl) = push_stmt_list ();
     }
 
   /* If we have a lambda with captures, ensure that those captures are in-
      scope for pre and post conditions.  */
+  tree lambda_bind = NULL_TREE;
   if (LAMBDA_FUNCTION_P (fndecl)
       && TREE_CODE (fnbody) == BIND_EXPR)
     {
+      lambda_bind = fnbody;
       tree extract = BIND_EXPR_BODY (fnbody);
       BIND_EXPR_BODY (fnbody) = NULL_TREE;
       add_stmt (fnbody);
@@ -1410,37 +1441,41 @@ maybe_apply_function_contracts (tree fndecl)
 
   /* For other cases, we call a function to process the check.  */
 
-  /* If we have a pre, but not a post, then just emit that and we are done.  */
-  if (!do_post)
-    {
-      apply_preconditions (fndecl);
-      add_stmt (fnbody);
-      finish_compound_stmt (compound_stmt);
-      return;
-    }
-
   if (do_pre)
-    /* Add a precondition call, if we have one. */
+    /* Add a precondition call, if we have one.  */
     apply_preconditions (fndecl);
-  tree try_fin = build_stmt (loc, TRY_FINALLY_EXPR, fnbody, NULL_TREE);
-  add_stmt (try_fin);
-  TREE_OPERAND (try_fin, 1) = push_stmt_list ();
-  /* If we have exceptions, and a function that might throw, then add
-     an EH_ELSE clause that allows the exception to propagate upwards
-     without encountering the post-condition checks.  */
-  if (flag_exceptions && !type_noexcept_p (TREE_TYPE (fndecl)))
-    {
-      tree eh_else = build_stmt (loc, EH_ELSE_EXPR, NULL_TREE, NULL_TREE);
-      add_stmt (eh_else);
-      TREE_OPERAND (eh_else, 0) = push_stmt_list ();
-      apply_postconditions (fndecl);
-      TREE_OPERAND (eh_else, 0) = pop_stmt_list (TREE_OPERAND (eh_else, 0));
-      TREE_OPERAND (eh_else, 1) = void_node;
-    }
+
+  /* If there is no postcondition, just emit the body.  */
+  if (!do_post)
+    add_stmt (fnbody);
   else
-    apply_postconditions (fndecl);
-  TREE_OPERAND (try_fin, 1) = pop_stmt_list (TREE_OPERAND (try_fin, 1));
+    {
+      tree try_fin = build_stmt (loc, TRY_FINALLY_EXPR, fnbody, NULL_TREE);
+      add_stmt (try_fin);
+      TREE_OPERAND (try_fin, 1) = push_stmt_list ();
+      /* If we have exceptions, add
+	 an EH_ELSE clause that allows the exception to propagate upwards
+	 without encountering the post-condition checks.  */
+      if (flag_exceptions)
+	{
+	  tree eh_else = build_stmt (loc, EH_ELSE_EXPR, NULL_TREE, NULL_TREE);
+	  add_stmt (eh_else);
+	  TREE_OPERAND (eh_else, 0) = push_stmt_list ();
+	  apply_postconditions (fndecl);
+	  TREE_OPERAND (eh_else, 0) = pop_stmt_list (TREE_OPERAND (eh_else, 0));
+	  TREE_OPERAND (eh_else, 1) = void_node;
+	}
+      else
+	apply_postconditions (fndecl);
+      TREE_OPERAND (try_fin, 1) = pop_stmt_list (TREE_OPERAND (try_fin, 1));
+    }
   finish_compound_stmt (compound_stmt);
+  if (lambda_bind)
+    BIND_EXPR_BODY (lambda_bind)
+      = pop_stmt_list (BIND_EXPR_BODY (lambda_bind));
+  if (eh_spec)
+    TREE_OPERAND (eh_spec, 0)
+      = pop_stmt_list (TREE_OPERAND (eh_spec, 0));
   /* The DECL_SAVED_TREE stmt list will be popped by our caller.  */
 }
 
@@ -2113,16 +2148,66 @@ grok_contract (tree contract_spec, tree mode, tree result, cp_expr condition,
   else
     gcc_unreachable ();
 
+  /* In C++26: The id-expression shall not be type-dependent or value-dependent
+     and shall denote std::contracts::controls::enforced.  */
+  if (mode)
+    {
+      if (mode == error_mark_node)
+	mode = NULL_TREE;
+      else if (TREE_CODE (mode) != VAR_DECL
+	       || !DECL_NAME (mode)
+	       || !id_equal (DECL_NAME (mode), "enforced")
+	       || type_dependent_expression_p (mode)
+	       /* value_dependent_expression_p fails when
+		  std::contracts::controls::enforced is a reference.
+		  As we check that it is a VAR_DECL in the right
+		  namespace and just perform lookup on it if it is
+		  an identifier, even cases like enforced being a variable
+		  template with value dependent initializer are already
+		  rejected earlier, so omit this check.  */
+	       /* || value_dependent_expression_p (mode) */)
+	{
+	  error_at (loc, "assertion control specifier does not denote %qs",
+		    "std::contracts::controls::enforced");
+	  mode = NULL_TREE;
+	}
+      else
+	{
+	  tree ctx = CP_DECL_CONTEXT (mode);
+	  int i = 3;
+	  static const char *names[] = { "std", "contracts", "controls" };
+	  while (ctx && i)
+	    {
+	      if (TREE_CODE (ctx) != NAMESPACE_DECL)
+		break;
+	      if (DECL_NAMESPACE_INLINE_P (ctx))
+		;
+	      else if (DECL_NAME (ctx)
+		       && id_equal (DECL_NAME (ctx), names[i - 1]))
+		--i;
+	      else
+		break;
+	      ctx = CP_DECL_CONTEXT (ctx);
+	    }
+	  if (i || ctx != global_namespace)
+	    {
+	      error_at (loc, "assertion control specifier does not denote %qs",
+			"std::contracts::controls::enforced");
+	      mode = NULL_TREE;
+	    }
+	}
+    }
+
   /* Build the contract. The condition is added later.  In the case that
      the contract is deferred, result an plain identifier, not a result
      variable.  */
   tree contract;
   if (code != POSTCONDITION_STMT)
-    contract = build5_loc (loc, code, void_type_node, mode,
+    contract = build5_loc (loc, code, void_type_node, NULL_TREE,
 			   NULL_TREE, NULL_TREE, NULL_TREE, NULL_TREE);
   else
     {
-      contract = build_nt (code, mode, NULL_TREE, NULL_TREE,
+      contract = build_nt (code, NULL_TREE, NULL_TREE, NULL_TREE,
 			   NULL_TREE, NULL_TREE, result);
       TREE_TYPE (contract) = void_type_node;
       SET_EXPR_LOCATION (contract, loc);
@@ -2131,11 +2216,28 @@ grok_contract (tree contract_spec, tree mode, tree result, cp_expr condition,
   /* Determine the assertion kind.  */
   CONTRACT_ASSERTION_KIND (contract) = build_int_cst (uint16_type_node, kind);
 
-  /* Determine the evaluation semantic.  This is now an override, so that if
-     not set we will get the default (currently enforce).  */
-  CONTRACT_EVALUATION_SEMANTIC (contract)
-    = build_int_cst (uint16_type_node, (uint16_t)
-		     flag_contract_evaluation_semantic);
+  /* Determine the evaluation semantic.  If explicitly enforced, choose
+     a terminating semantics based on the default, otherwise use semantics
+     requested on the command line (which defaults to enforce).  */
+  if (mode)
+    {
+      CONTRACT_EXPLICITLY_ENFORCED (contract) = 1;
+      switch (flag_contract_evaluation_semantic)
+	{
+	case CES_IGNORE:
+	case CES_QUICK:
+	  mode = build_int_cst (uint16_type_node, CES_QUICK);
+	  break;
+	case CES_OBSERVE:
+	case CES_ENFORCE:
+	default:
+	  mode = build_int_cst (uint16_type_node, CES_ENFORCE);
+	  break;
+	}
+    }
+  else
+    mode = build_int_cst (uint16_type_node, flag_contract_evaluation_semantic);
+  CONTRACT_EVALUATION_SEMANTIC (contract) = mode;
 
   /* If the contract is deferred, don't do anything with the condition.  */
   if (TREE_CODE (condition) == DEFERRED_PARSE)
@@ -2226,7 +2328,14 @@ remap_and_emit_conditions (tree fn, tree condfn, tree_code code)
       {
 	contract = copy_node (contract);
 	if (CONTRACT_CONDITION (contract) != error_mark_node)
-	  remap_contract (fn, condfn, contract, /*duplicate_p=*/false);
+	  {
+	    remap_contract (fn, condfn, contract, /*duplicate_p=*/false);
+	    remap_dummy_this (condfn, &CONTRACT_CONDITION (contract));
+	    /* No call to remap_retval, the postcondition identifier is handled
+	       in remap_contract; in an outlined condition the return value is
+	       a parameter rather than in DECL_RESULT.  But remap_dummy_this
+	       works normally, 'this' is still the start of DECL_ARGUMENTS.  */
+	  }
 	emit_contract_statement (contract);
       }
 }
@@ -2441,6 +2550,7 @@ lookup_std_contracts_type (tree name_id)
       create_implicit_typedef (name_id, res_type);
       DECL_SOURCE_LOCATION (TYPE_NAME (res_type)) = BUILTINS_LOCATION;
       DECL_CONTEXT (TYPE_NAME (res_type)) = current_namespace;
+      TREE_PUBLIC (TYPE_NAME (res_type)) = true;
       pushdecl_namespace_level (TYPE_NAME (res_type), /*hidden*/true);
       pop_namespace ();
       pop_nested_namespace (std_node);
@@ -2894,7 +3004,9 @@ remap_dummy_this_1 (tree *tp, int *, void *data)
 static void
 remap_dummy_this (tree fndecl, tree *expr)
 {
-  walk_tree (expr, remap_dummy_this_1, fndecl, NULL);
+  if (!DECL_IOBJ_MEMBER_FUNCTION_P (fndecl))
+    return;
+  cp_walk_tree (expr, remap_dummy_this_1, fndecl, NULL);
 }
 
 /* Replace uses of user's placeholder var with the actual return value.  */
@@ -2922,11 +3034,17 @@ remap_retval_1 (tree *here, int *do_subtree, void *d)
 static void
 remap_retval (tree fndecl, tree contract)
 {
+  tree var = POSTCONDITION_IDENTIFIER (contract);
+  if (!var || var == error_mark_node)
+    return;
+  if (CONTRACT_CONDITION (contract) == error_mark_node)
+    return;
   struct replace_tree data;
-  data.from = POSTCONDITION_IDENTIFIER (contract);
+  data.from = var;
   gcc_checking_assert (DECL_RESULT (fndecl));
   data.to = DECL_RESULT (fndecl);
-  walk_tree (&CONTRACT_CONDITION (contract), remap_retval_1, &data, NULL);
+  cp_walk_tree (&CONTRACT_CONDITION (contract), remap_retval_1, &data, NULL);
+  POSTCONDITION_IDENTIFIER (contract) = NULL_TREE;
 }
 
 

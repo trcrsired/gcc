@@ -466,14 +466,6 @@
     }
 })
 
-;; Return true if size of VALUE can be stored in a sign
-;; extended immediate field.
-(define_predicate "x86_64_immediate_size_operand"
-  (and (match_code "symbol_ref")
-       (ior (not (match_test "TARGET_64BIT"))
-	    (match_test "ix86_cmodel == CM_SMALL")
-	    (match_test "ix86_cmodel == CM_KERNEL"))))
-
 ;; Return true if OP is general operand representable on x86_64.
 (define_predicate "x86_64_general_operand"
   (if_then_else (match_test "TARGET_64BIT")
@@ -822,6 +814,12 @@
        (match_code "unspec" "0")
        (match_test "XINT (XEXP (op, 0), 1) == UNSPEC_GOT")))
 
+;; Return true if OP is a PLTOFF symbol operand.
+(define_predicate "pltoff_symbol_operand"
+  (and (match_code "const")
+       (match_code "unspec" "0")
+       (match_test "XINT (XEXP (op, 0), 1) == UNSPEC_PLTOFF")))
+
 ;; Match exactly zero.
 (define_predicate "const0_operand"
   (match_code "const_int,const_double,const_vector")
@@ -882,14 +880,6 @@
   return i == 1 || i == 2 || i == 3;
 })
 
-;; Match 2, 3, 6, or 7
-(define_predicate "const2367_operand"
-  (match_code "const_int")
-{
-  HOST_WIDE_INT i = INTVAL (op);
-  return i == 2 || i == 3 || i == 6 || i == 7;
-})
-
 ;; Match 1, 2, 4, or 8
 (define_predicate "const1248_operand"
   (match_code "const_int")
@@ -932,16 +922,6 @@
 (define_predicate "const_0_to_3_operand"
   (and (match_code "const_int")
        (match_test "IN_RANGE (INTVAL (op), 0, 3)")))
-
-;; Match 0 to 4.
-(define_predicate "const_0_to_4_operand"
-  (and (match_code "const_int")
-       (match_test "IN_RANGE (INTVAL (op), 0, 4)")))
-
-;; Match 0 to 5.
-(define_predicate "const_0_to_5_operand"
-  (and (match_code "const_int")
-       (match_test "IN_RANGE (INTVAL (op), 0, 5)")))
 
 ;; Match 0 to 7.
 (define_predicate "const_0_to_7_operand"
@@ -1120,13 +1100,6 @@
        (and (match_code "const_int")
 	    (ior (match_test "op == const1_rtx")
 		 (match_test "op == constm1_rtx")))))
-
-;; True for registers, or (not: registers).  Used to optimize 3-operand
-;; bitwise operation.
-(define_predicate "regmem_or_bitnot_regmem_operand"
-  (ior (match_operand 0 "nonimmediate_operand")
-       (and (match_code "not")
-	    (match_test "nonimmediate_operand (XEXP (op, 0), mode)"))))
 
 ;; True for expressions valid for 3-operand ternlog instructions.
 (define_predicate "ternlog_operand"

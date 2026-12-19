@@ -14,6 +14,7 @@ typedef union __tile
   unsigned char buf[1024];
   float a[256];
   int b[256];
+  double c[128];
 } __tile;
 
 typedef struct __bsr
@@ -60,7 +61,7 @@ void init_tile_config (__tilecfg *dst, __bsr* bsr)
   for (i = 0; i < 128; i++)
     bsr->buf[i] = 0xff;
   _tile_ace_loadconfig (dst);
-  _bsr0_init ();
+  _bsr_init ();
 }
 
 #define CHECK_TILE_REGISTER(regnum, dst_ref)	\
@@ -70,7 +71,7 @@ void init_tile_config (__tilecfg *dst, __bsr* bsr)
     {						\
       __m512i tmp;				\
       union512i_ub a;				\
-      tmp = _tile_extractrow (regnum, j);	\
+      tmp = _tile_ace_extractrow (regnum, j);	\
       a.x = tmp;				\
       for (int k = 0; k < 64; k++)		\
         if (a.a[k] != dst_ref.buf[j * 64 + k])	\
@@ -99,7 +100,20 @@ int
 main ()
 {
   /* Check cpu support for ACE */
-  if (__builtin_cpu_supports ("acev1"))
+  if (__builtin_cpu_supports ("acev1")
+#ifdef ACEV2
+      && __builtin_cpu_supports ("acev2")
+#endif
+#ifdef ACEOPFP16
+      && __builtin_cpu_supports ("aceopfp16")
+#endif
+#ifdef ACEOPFP32
+      && __builtin_cpu_supports ("aceopfp32")
+#endif
+#ifdef ACEOPFP64
+      && __builtin_cpu_supports ("aceopfp64")
+#endif
+      )
     {
       DO_TEST ();
 #ifdef DEBUG

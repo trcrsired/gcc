@@ -41,7 +41,8 @@ struct cselib_val
   struct elt_loc_list *locs;
 
   /* If this value is used as an address, points to a list of values that
-     use it as an address in a MEM.  */
+     use it as an address in a MEM.  The MEMs can be in any address space.
+     Each MEM, with its address space, is in the locs of its value.  */
   struct elt_list *addr_list;
 
   struct cselib_val *next_containing_mem;
@@ -80,6 +81,7 @@ extern cselib_val *cselib_lookup (rtx, machine_mode,
 				  int, machine_mode);
 extern cselib_val *cselib_lookup_from_insn (rtx, machine_mode,
 					    int, machine_mode, rtx_insn *);
+extern void cselib_lookup_mem_other_modes (rtx, vec<cselib_val *> &);
 extern void cselib_init (int);
 extern void cselib_clear_table (void);
 extern void cselib_finish (void);

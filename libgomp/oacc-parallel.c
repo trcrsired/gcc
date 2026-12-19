@@ -54,9 +54,7 @@ static void
 handle_ftn_pointers (size_t mapnum, void **hostaddrs, size_t *sizes,
 		     unsigned short *kinds)
 {
-  int i;
-
-  for (i = 0; i < mapnum; i++)
+  for (size_t i = 0; i < mapnum; i++)
     {
       unsigned short kind1 = kinds[i] & 0xff;
 
@@ -65,7 +63,7 @@ handle_ftn_pointers (size_t mapnum, void **hostaddrs, size_t *sizes,
 	{
 	  unsigned short kind2;
 
-	  if (i < (signed)mapnum - 1)
+	  if (i + 1 < mapnum)
 	    kind2 = kinds[i + 1] & 0xff;
 	  else
 	    kind2 = 0xffff;
@@ -111,7 +109,7 @@ GOACC_parallel_keyed (int flags_m, void (*fn) (void *),
   unsigned int i;
   struct splay_tree_key_s k;
   splay_tree_key tgt_fn_key;
-  void (*tgt_fn);
+  __typeof (fn) tgt_fn;
   int async = GOMP_ASYNC_SYNC;
   unsigned dims[GOMP_DIM_MAX];
   unsigned tag;
@@ -268,10 +266,10 @@ GOACC_parallel_keyed (int flags_m, void (*fn) (void *),
       if (tgt_fn_key == NULL)
 	gomp_fatal ("target function wasn't mapped");
 
-      tgt_fn = (void (*)) tgt_fn_key->tgt_offset;
+      tgt_fn = (__typeof (fn)) tgt_fn_key->tgt_offset;
     }
   else
-    tgt_fn = (void (*)) fn;
+    tgt_fn = fn;
 
   acc_event_info enter_exit_data_event_info;
   if (profiling_p)
@@ -289,16 +287,17 @@ GOACC_parallel_keyed (int flags_m, void (*fn) (void *),
 				&api_info);
     }
 
-  goacc_aq aq = get_goacc_asyncqueue (async);
+  goacc_aq aq;
+  aq = get_goacc_asyncqueue (async);
 
   /* Prepare an offload session.  */
-  struct gomp_offload_session *session
-    = (aq ? gomp_offload_session_new (acc_dev, gomp_malloc)
-       : gomp_offload_session_new (acc_dev, gomp_alloca));
+  struct gomp_offload_session *session;
+  session = (aq ? gomp_offload_session_new (acc_dev, gomp_malloc)
+	     : gomp_offload_session_new (acc_dev, gomp_alloca));
 
-  struct target_mem_desc *tgt
-    = goacc_map_vars (acc_dev, aq, mapnum, hostaddrs, NULL, sizes, kinds, true,
-		      GOMP_MAP_VARS_TARGET, session);
+  struct target_mem_desc *tgt;
+  tgt = goacc_map_vars (acc_dev, aq, mapnum, hostaddrs, NULL, sizes, kinds,
+			true, GOMP_MAP_VARS_TARGET, session);
 
   if (profiling_p)
     {
@@ -419,7 +418,7 @@ GOACC_data_start (int flags_m, size_t mapnum,
       enter_data_event_info.other_event.valid_bytes
 	= _ACC_OTHER_EVENT_INFO_VALID_BYTES;
       enter_data_event_info.other_event.parent_construct = acc_construct_data;
-      for (int i = 0; i < mapnum; ++i)
+      for (size_t i = 0; i < mapnum; ++i)
 	if ((kinds[i] & 0xff) == GOMP_MAP_USE_DEVICE_PTR
 	    || (kinds[i] & 0xff) == GOMP_MAP_USE_DEVICE_PTR_IF_PRESENT)
 	  {
@@ -462,7 +461,8 @@ GOACC_data_start (int flags_m, size_t mapnum,
     {
       prof_info.device_type = acc_device_host;
       api_info.device_type = prof_info.device_type;
-      tgt = goacc_map_vars (NULL, NULL, 0, NULL, NULL, NULL, NULL, true, 0, NULL);
+      tgt = goacc_map_vars (NULL, NULL, 0, NULL, NULL, NULL, NULL, true,
+			    GOMP_MAP_VARS_DATA, NULL);
       tgt->prev = thr->mapped_data;
       thr->mapped_data = tgt;
 
@@ -471,7 +471,7 @@ GOACC_data_start (int flags_m, size_t mapnum,
 
   gomp_debug (0, "  %s: prepare mappings\n", __FUNCTION__);
   tgt = goacc_map_vars (acc_dev, NULL, mapnum, hostaddrs, NULL, sizes, kinds,
-			true, 0, NULL);
+			true, GOMP_MAP_VARS_DATA, NULL);
   gomp_debug (0, "  %s: mappings prepared\n", __FUNCTION__);
   tgt->prev = thr->mapped_data;
   thr->mapped_data = tgt;
@@ -643,7 +643,8 @@ GOACC_update (int flags_m, size_t mapnum,
       va_end (ap);
     }
 
-  bool update_device = false;
+  bool update_device;
+  update_device = false;
   for (i = 0; i < mapnum; ++i)
     {
       unsigned char kind = kinds[i] & 0xff;

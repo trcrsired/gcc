@@ -57,6 +57,7 @@
 			  vror,vwsll,vclmul,vclmulh,vghsh,vgmul,vaesef,vaesem,vaesdf,vaesdm,\
 			  vaeskf1,vaeskf2,vaesz,vsha2ms,vsha2ch,vsha2cl,vsm4k,vsm4r,vsm3me,vsm3c,\
 			  vfncvtbf16,vfwcvtbf16,vfwmaccbf16,sf_vqmacc,sf_vfnrclip,sf_vc,sf_vc_se,\
+			  vidota,vfdota,vibdota,vfbdota,\
 			  xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo")
 	 (const_string "true")]
 	(const_string "false")))
@@ -89,6 +90,7 @@
 			  vror,vwsll,vclmul,vclmulh,vghsh,vgmul,vaesef,vaesem,vaesdf,vaesdm,\
 			  vaeskf1,vaeskf2,vaesz,vsha2ms,vsha2ch,vsha2cl,vsm4k,vsm4r,vsm3me,vsm3c,\
 			  vfncvtbf16,vfwcvtbf16,vfwmaccbf16,\
+			  vidota,vfdota,vibdota,vfbdota,\
 			  xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo")
 	 (const_string "true")]
 	(const_string "false")))
@@ -510,6 +512,7 @@
 			  vclmul,vclmulh,vghsh,vgmul,vaesef,vaesem,vaesdf,vaesdm,\
 			  vaeskf1,vaeskf2,vaesz,vsha2ms,vsha2ch,vsha2cl,vsm4k,vsm4r,\
 			  vsm3me,vsm3c,vfncvtbf16,vfwcvtbf16,vfwmaccbf16,\
+			  vidota,vfdota,vibdota,vfbdota,\
 			  xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo")
 	   (const_int INVALID_ATTRIBUTE)
 	(and (eq_attr "type" "vlde,vste,vlds,vsts,vlsegde,vssegte,vlsegds,\
@@ -839,7 +842,8 @@
                                 xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo")
 	       (const_int 1)
 
-	       (eq_attr "type" "vimuladd,vfmuladd")
+	       (eq_attr "type" "vimuladd,vfmuladd,\
+				vidota,vfdota,vibdota,vfbdota")
 	       (const_int 2)]
 	(const_int INVALID_ATTRIBUTE)))
 
@@ -853,7 +857,7 @@
 				vfcvtitof,vfncvtitof,vfncvtftoi,vfncvtftof,vmalu,vmiota,vmidx,\
 				vimovxv,vfmovfv,vslideup,vslidedown,vislide1up,vislide1down,vfslide1up,vfslide1down,\
 				vgather,vcompress,vmov,vnclip,vnshift,vandn,vcpop,vclz,vctz,vrol,vror,\
-				xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo")
+				vbrev,vbrev8,vrev8,xt_vgmulxor,xt_vcrcfold,xt_vile,xt_vilo")
 	       (const_int 0)
 
 	       (eq_attr "type" "vimovvx,vfmovvf")
@@ -863,10 +867,14 @@
 	       (const_int 2)
 
 	       (eq_attr "type" "vstux,vstox,vssegts,vssegtux,vssegtox,vfcvtftoi,vfwcvtitof,vfwcvtftoi,
-				vfwcvtftof,vmsfs,vired,viwred,vfredu,vfredo,vfwredu,vfwredo,vwsll,viwalu,vfwalu,viwmul,vfwmul")
+				vfwcvtftof,vmsfs,vired,viwred,vfredu,vfredo,\
+				vfwredu,vfwredo,vwsll,viwalu,vfwalu,viwmul,\
+				vfwmul,\
+				vidota,vfdota")
 	       (const_int 3)
 
-	       (eq_attr "type" "viwmuladd,vfwmuladd")
+	       (eq_attr "type" "viwmuladd,vfwmuladd,\
+				vibdota,vfbdota")
 	       (const_int 4)]
 	(const_int INVALID_ATTRIBUTE)))
 
@@ -895,10 +903,12 @@
 			  vfsgnj,vfmerge,vired,viwred,vfredu,vfredo,vfwredu,vfwredo,\
 			  vslideup,vslidedown,vislide1up,vislide1down,vfslide1up,vfslide1down,\
 			  vgather,viwmuladd,vfwmuladd,vlsegds,vlsegdux,vlsegdox,vandn,vrol,\
-                          vror,vwsll,vclmul,vclmulh,vfwmaccbf16")
+			  vror,vwsll,vclmul,vclmulh,vfwmaccbf16,\
+			  vidota,vfdota")
 	   (const_int 5)
 
-	 (eq_attr "type" "vicmp,vimuladd,vfcmp,vfmuladd")
+	 (eq_attr "type" "vicmp,vimuladd,vfcmp,vfmuladd,\
+			  vibdota,vfbdota")
 	   (const_int 6)
 
 	 (eq_attr "type" "vmpop,vmffs,vmidx,vssegte,vcpop,vclz,vctz,vgmul,vaesef,vaesem,vaesdf,\
@@ -931,10 +941,12 @@
 			  vfredo,vfwredu,vfwredo,vslideup,vslidedown,vislide1up,\
 			  vislide1down,vfslide1up,vfslide1down,vgather,viwmuladd,vfwmuladd,\
 			  vlsegds,vlsegdux,vlsegdox,vandn,vrol,vror,vwsll,vclmul,vclmulh,\
-			  vfwmaccbf16,sf_vqmacc,sf_vfnrclip")
+			  vfwmaccbf16,sf_vqmacc,sf_vfnrclip,\
+			  vidota,vfdota")
 	   (symbol_ref "riscv_vector::get_ta(operands[6])")
 
-	 (eq_attr "type" "vimuladd,vfmuladd")
+	 (eq_attr "type" "vimuladd,vfmuladd,\
+			  vibdota,vfbdota")
 	   (symbol_ref "riscv_vector::get_ta(operands[7])")
 
 	 (eq_attr "type" "vmidx,vgmul,vaesef,vaesem,vaesdf,vaesdm,vaesz,vsm4r")
@@ -962,10 +974,13 @@
 			  vfwalu,vfwmul,vfsgnj,vfcmp,vslideup,vslidedown,\
 			  vislide1up,vislide1down,vfslide1up,vfslide1down,vgather,\
 			  viwmuladd,vfwmuladd,vlsegds,vlsegdux,vlsegdox,vandn,vrol,\
-			  vror,vwsll,vclmul,vclmulh,vfwmaccbf16,sf_vqmacc,sf_vfnrclip")
+			  vror,vwsll,vclmul,vclmulh,vfwmaccbf16,sf_vqmacc,\
+			  sf_vfnrclip,\
+			  vidota,vfdota")
 	   (symbol_ref "riscv_vector::get_ma(operands[7])")
 
-	 (eq_attr "type" "vimuladd,vfmuladd")
+	 (eq_attr "type" "vimuladd,vfmuladd,\
+			  vibdota,vfbdota")
 	   (symbol_ref "riscv_vector::get_ma(operands[8])")
 
 	 (eq_attr "type" "vmsfs,vmidx")
@@ -998,12 +1013,14 @@
 			  vfsgnj,vfcmp,vslideup,vslidedown,vislide1up,\
 			  vislide1down,vfslide1up,vfslide1down,vgather,viwmuladd,vfwmuladd,\
 			  vlsegds,vlsegdux,vlsegdox,vandn,vrol,vror,vclmul,vclmulh,vwsll,\
-			  vfwmaccbf16")
+			  vfwmaccbf16,\
+			  vidota,vfdota")
 	   (const_int 8)
 	 (eq_attr "type" "vstux,vstox,vssegts,vssegtux,vssegtox")
 	   (const_int 5)
 
-	 (eq_attr "type" "vimuladd,vfmuladd")
+	 (eq_attr "type" "vimuladd,vfmuladd,\
+			  vibdota,vfbdota")
 	   (const_int 9)
 
 	 (eq_attr "type" "vmsfs,vmidx,vcompress,vghsh,vaeskf1,vaeskf2,vsha2ms,vsha2ch,vsha2cl,\
@@ -1357,7 +1374,7 @@
 (define_insn_and_split "*mov<V_FRACT:mode><P:mode>_lra"
   [(set (match_operand:V_FRACT 0 "reg_or_mem_operand" "=vr, m,vr")
 	(match_operand:V_FRACT 1 "reg_or_mem_operand" "  m,vr,vr"))
-   (clobber (match_scratch:P 2 "=&r,&r,r"))]
+   (clobber (match_operand:P 2 "" "=&r,&r,X"))]
   "TARGET_VECTOR && (lra_in_progress || reload_completed)"
   "#"
   "&& reload_completed"
@@ -1379,7 +1396,7 @@
 (define_insn_and_split "*mov<VB:mode><P:mode>_lra"
   [(set (match_operand:VB 0 "reg_or_mem_operand" "=vr, m,vr")
 	(match_operand:VB 1 "reg_or_mem_operand" "  m,vr,vr"))
-   (clobber (match_scratch:P 2 "=&r,&r,r"))]
+   (clobber (match_operand:P 2 "" "=&r,&r,X"))]
   "TARGET_VECTOR && (lra_in_progress || reload_completed)"
   "#"
   "&& reload_completed"
@@ -1507,7 +1524,7 @@
 (define_insn_and_split "*mov<VLS_AVL_REG:mode><P:mode>_lra"
   [(set (match_operand:VLS_AVL_REG 0 "reg_or_mem_operand" "=vr, m,vr")
 	(match_operand:VLS_AVL_REG 1 "reg_or_mem_operand" "  m,vr,vr"))
-   (clobber (match_scratch:P 2 "=&r,&r,r"))]
+   (clobber (match_operand:P 2 "" "=&r,&r,X"))]
   "TARGET_VECTOR && (lra_in_progress || reload_completed)
    && (register_operand (operands[0], <VLS_AVL_REG:MODE>mode)
        || register_operand (operands[1], <VLS_AVL_REG:MODE>mode))"
@@ -2360,7 +2377,7 @@
   [(set_attr "type" "vfmov,vfmov,vfmovfv,vfmovfv")
    (set_attr "mode" "<MODE>")])
 
-(define_insn "*pred_broadcast<mode>_extended_scalar"
+(define_insn "@pred_broadcast<mode>_extended_scalar"
   [(set (match_operand:V_VLSI_D 0 "register_operand"               "=vr, vr, vr, vr")
 	(if_then_else:V_VLSI_D
 	  (unspec:<VM>
@@ -2595,27 +2612,30 @@
 ;; - 7.6. Vector Indexed Instructions
 ;; -------------------------------------------------------------------------------
 
-;; DEST eew is same as SOURCE eew, DEST register can overlap SOURCE.
+;; DEST eew is same as SOURCE eew, DEST register can overlap SOURCE,
+;; except for the last four alternatives, which are for SiFive erratum
+;; MAL-9174 (also MAL-9191).
 (define_insn "@pred_indexed_<order>load<mode>_same_eew"
-  [(set (match_operand:VINDEXED 0 "register_operand"        "=vd, vr,vd, vr")
+  [(set (match_operand:VINDEXED 0 "register_operand"        "=vd, vr,vd, vr,?&vd,?&vr,?&vd,?&vr")
 	(if_then_else:VINDEXED
 	  (unspec:<VM>
-	    [(match_operand:<VM> 1 "vector_mask_operand"    " vm,Wc1,vm,Wc1")
-	     (match_operand 5 "vector_length_operand"       "rvl,rvl,rvl,rvl")
-	     (match_operand 6 "const_int_operand"           "  i,  i, i,  i")
-	     (match_operand 7 "const_int_operand"           "  i,  i, i,  i")
-	     (match_operand 8 "const_int_operand"           "  i,  i, i,  i")
+	    [(match_operand:<VM> 1 "vector_mask_operand"    " vm,Wc1,vm,Wc1, vm,Wc1, vm,Wc1")
+	     (match_operand 5 "vector_length_operand"       "rvl,rvl,rvl,rvl,rvl,rvl,rvl,rvl")
+	     (match_operand 6 "const_int_operand"           "  i,  i, i,  i,  i,  i,  i,  i")
+	     (match_operand 7 "const_int_operand"           "  i,  i, i,  i,  i,  i,  i,  i")
+	     (match_operand 8 "const_int_operand"           "  i,  i, i,  i,  i,  i,  i,  i")
 	     (reg:SI VL_REGNUM)
 	     (reg:SI VTYPE_REGNUM)] UNSPEC_VPREDICATE)
 	  (unspec:VINDEXED
-	    [(match_operand 3 "pmode_reg_or_0_operand"      " rJ, rJ,rJ, rJ")
+	    [(match_operand 3 "pmode_reg_or_0_operand"      " rJ, rJ,rJ, rJ, rJ, rJ, rJ, rJ")
 	     (mem:BLK (scratch))
-	     (match_operand:<VINDEX> 4 "register_operand"   " vr, vr,vr, vr")] ORDER)
-	  (match_operand:VINDEXED 2 "vector_merge_operand"  " vu, vu, 0,  0")))]
+	     (match_operand:<VINDEX> 4 "register_operand"   " vr, vr,vr, vr, vr, vr, vr, vr")] ORDER)
+	  (match_operand:VINDEXED 2 "vector_merge_operand"  " vu, vu, 0,  0, vu, vu,  0,  0")))]
   "TARGET_VECTOR"
   "vl<order>xei<sew>.v\t%0,(%z3),%4%p1"
   [(set_attr "type" "vld<order>x")
-   (set_attr "mode" "<MODE>")])
+   (set_attr "mode" "<MODE>")
+   (set_attr "index_load_overlap" "yes,yes,yes,yes,no,no,no,no")])
 
 ;; DEST eew is greater than SOURCE eew.
 (define_insn "@pred_indexed_<order>load<mode>_x2_greater_eew"
@@ -2701,7 +2721,8 @@
   "TARGET_VECTOR"
   "vl<order>xei<double_ext_sew>.v\t%0,(%z3),%4%p1"
   [(set_attr "type" "vld<order>x")
-   (set_attr "mode" "<MODE>")])
+   (set_attr "mode" "<MODE>")
+   (set_attr "index_load_overlap" "yes,yes,yes,yes,no,no")])
 
 (define_insn "@pred_indexed_<order>load<mode>_x4_smaller_eew"
   [(set (match_operand:VEEWTRUNC4 0 "register_operand"             "=vd, vd, vr, vr,  &vr,  &vr")
@@ -2722,7 +2743,8 @@
   "TARGET_VECTOR"
   "vl<order>xei<quad_ext_sew>.v\t%0,(%z3),%4%p1"
   [(set_attr "type" "vld<order>x")
-   (set_attr "mode" "<MODE>")])
+   (set_attr "mode" "<MODE>")
+   (set_attr "index_load_overlap" "yes,yes,yes,yes,no,no")])
 
 (define_insn "@pred_indexed_<order>load<mode>_x8_smaller_eew"
   [(set (match_operand:VEEWTRUNC8 0 "register_operand"            "=vd, vd, vr, vr,  &vr,  &vr")
@@ -2743,7 +2765,8 @@
   "TARGET_VECTOR"
   "vl<order>xei<oct_ext_sew>.v\t%0,(%z3),%4%p1"
   [(set_attr "type" "vld<order>x")
-   (set_attr "mode" "<MODE>")])
+   (set_attr "mode" "<MODE>")
+   (set_attr "index_load_overlap" "yes,yes,yes,yes,no,no")])
 
 (define_insn "@pred_indexed_<order>store<mode>_same_eew"
   [(set (mem:BLK (scratch))
@@ -4214,7 +4237,7 @@
 	     (reg:SI VL_REGNUM)
 	     (reg:SI VTYPE_REGNUM)] UNSPEC_VPREDICATE)
 	  (minus:VWEXTI
-	    (match_operand:VWEXTI 3 "register_operand"             " vr, vr, vr, vr")
+	    (match_operand:VWEXTI 3 "register_operand"             "Wn4,Wn4,Wn4,Wn4")
 	    (any_extend:VWEXTI
 	      (match_operand:<V_DOUBLE_TRUNC> 4 "register_operand" "Wvr,Wvr,Wvr,Wvr")))
 	  (match_operand:VWEXTI 2 "vector_merge_operand"           " vu,  0, vu,  0")))]
@@ -4237,7 +4260,7 @@
 	  (plus:VWEXTI
 	    (any_extend:VWEXTI
 	      (match_operand:<V_DOUBLE_TRUNC> 4 "register_operand" "Wvr,Wvr,Wvr,Wvr"))
-	    (match_operand:VWEXTI 3 "register_operand"             " vr, vr, vr, vr"))
+	    (match_operand:VWEXTI 3 "register_operand"             "Wn4,Wn4,Wn4,Wn4"))
 	  (match_operand:VWEXTI 2 "vector_merge_operand"           " vu,  0, vu,  0")))]
   "TARGET_VECTOR"
   "vwadd<any_extend:u>.wv\t%0,%3,%4%p1"
@@ -9267,7 +9290,7 @@
 ;; ----------------------------------------------------------------
 ;; Includes:
 ;; - vabs: Vector Single-Width Signed Integer Absolute
-;; - vabd/vabdu: Vector Single-Width Signed Integer Absolute Difference
+;; - vabd/vabdu: Vector Single-Width Integer Absolute Difference
 ;; - vwabda/vwabdau: Vector Widening Signed Integer Absolute
 ;;   Difference and Accumulate
 ;; ------------------------------------
@@ -9296,8 +9319,8 @@
    (set (attr "avl_type_idx") (const_int 7))])
 
 (define_insn "@pred_vabd<su><mode>"
-  [(set (match_operand:VI_QH 0 "register_operand"	    "=vd, vd, vr, vr")
-	(if_then_else:VI_QH
+  [(set (match_operand:V_VLSI 0 "register_operand"    "=vd, vd, vr, vr")
+	(if_then_else:V_VLSI
 	  (unspec:<VM>
 	    [(match_operand:<VM> 1 "vector_mask_operand" " vm, vm, Wc1, Wc1")
 	     (match_operand 5 "vector_length_operand"	 " rK, rK, rK, rK")
@@ -9306,13 +9329,112 @@
 	     (match_operand 8 "const_int_operand"	 " i, i, i, i")
 	     (reg:SI VL_REGNUM)
 	     (reg:SI VTYPE_REGNUM)] UNSPEC_VPREDICATE)
-	  (unspec:VI_QH
-	    [(match_operand:VI_QH 3 "register_operand" "vr,vr,vr,vr")
-	     (match_operand:VI_QH 4 "register_operand" "vr,vr,vr,vr")]
+	  (unspec:V_VLSI
+	    [(match_operand:V_VLSI 3 "register_operand" "vr,vr,vr,vr")
+	     (match_operand:V_VLSI 4 "register_operand" "vr,vr,vr,vr")]
 	    UNSPEC_VABD)
-	  (match_operand:VI_QH 2 "vector_merge_operand" "vu,0,vu,0")))]
+	  (match_operand:V_VLSI 2 "vector_merge_operand" "vu,0,vu,0")))]
   "TARGET_ZVABD"
   "vabd<u>.vv\t%0,%3,%4%p1"
+  [(set_attr "type" "vialu")
+   (set_attr "mode" "<MODE>")])
+
+(define_insn "@pred_vabd<su><mode>_scalar"
+  [(set (match_operand:V_VLSI_QHS 0 "register_operand" "=vd,vd, vr, vr")
+	(if_then_else:V_VLSI_QHS
+	  (unspec:<VM>
+	    [(match_operand:<VM> 1 "vector_mask_operand" " vm, vm,Wc1,Wc1")
+	     (match_operand 5 "vector_length_operand"   "rvl,rvl,rvl,rvl")
+	     (match_operand 6 "const_int_operand"       "  i,  i,  i,  i")
+	     (match_operand 7 "const_int_operand"       "  i,  i,  i,  i")
+	     (match_operand 8 "const_int_operand"       "  i,  i,  i,  i")
+	     (reg:SI VL_REGNUM)
+	     (reg:SI VTYPE_REGNUM)] UNSPEC_VPREDICATE)
+	  (unspec:V_VLSI_QHS
+	    [(match_operand:V_VLSI_QHS 3 "register_operand" "vr,vr,vr,vr")
+	     (vec_duplicate:V_VLSI_QHS
+	       (match_operand:<VEL> 4 "reg_or_0_operand" "rJ,rJ,rJ,rJ"))]
+	    UNSPEC_VABD)
+	  (match_operand:V_VLSI_QHS 2 "vector_merge_operand" "vu,0,vu,0")))]
+  "TARGET_ZVABD"
+  "vabd<u>.vx\t%0,%3,%z4%p1"
+  [(set_attr "type" "vialu")
+   (set_attr "mode" "<MODE>")])
+
+;; Zvabd has no immediate form.  On RV32, a SEW64 scalar that cannot be
+;; supplied by a sign-extended general-purpose register must be broadcast.
+(define_expand "@pred_vabd<su><mode>_scalar"
+  [(set (match_operand:V_VLSI_D 0 "register_operand")
+	(if_then_else:V_VLSI_D
+	  (unspec:<VM>
+	    [(match_operand:<VM> 1 "vector_mask_operand")
+	     (match_operand 5 "vector_length_operand")
+	     (match_operand 6 "const_int_operand")
+	     (match_operand 7 "const_int_operand")
+	     (match_operand 8 "const_int_operand")
+	     (reg:SI VL_REGNUM)
+	     (reg:SI VTYPE_REGNUM)] UNSPEC_VPREDICATE)
+	  (unspec:V_VLSI_D
+	    [(match_operand:V_VLSI_D 3 "register_operand")
+	     (vec_duplicate:V_VLSI_D
+	       (match_operand:<VEL> 4 "reg_or_int_operand"))]
+	    UNSPEC_VABD)
+	  (match_operand:V_VLSI_D 2 "vector_merge_operand")))]
+  "TARGET_ZVABD"
+{
+  if (riscv_vector::sew64_scalar_helper (
+	operands, &operands[4], operands[5], <MODE>mode, false,
+	[] (rtx *operands, rtx broadcast_scalar) {
+	  emit_insn (gen_pred_vabd<su><mode> (
+	    operands[0], operands[1], operands[2], operands[3],
+	    broadcast_scalar, operands[5], operands[6], operands[7],
+	    operands[8]));
+	}, (riscv_vector::avl_type) INTVAL (operands[8])))
+    DONE;
+})
+
+(define_insn "*pred_vabd<su><mode>_scalar"
+  [(set (match_operand:V_VLSI_D 0 "register_operand" "=vd,vd, vr, vr")
+	(if_then_else:V_VLSI_D
+	  (unspec:<VM>
+	    [(match_operand:<VM> 1 "vector_mask_operand" " vm, vm,Wc1,Wc1")
+	     (match_operand 5 "vector_length_operand"   "rvl,rvl,rvl,rvl")
+	     (match_operand 6 "const_int_operand"       "  i,  i,  i,  i")
+	     (match_operand 7 "const_int_operand"       "  i,  i,  i,  i")
+	     (match_operand 8 "const_int_operand"       "  i,  i,  i,  i")
+	     (reg:SI VL_REGNUM)
+	     (reg:SI VTYPE_REGNUM)] UNSPEC_VPREDICATE)
+	  (unspec:V_VLSI_D
+	    [(match_operand:V_VLSI_D 3 "register_operand" "vr,vr,vr,vr")
+	     (vec_duplicate:V_VLSI_D
+	       (match_operand:<VEL> 4 "reg_or_0_operand" "rJ,rJ,rJ,rJ"))]
+	    UNSPEC_VABD)
+	  (match_operand:V_VLSI_D 2 "vector_merge_operand" "vu,0,vu,0")))]
+  "TARGET_ZVABD"
+  "vabd<u>.vx\t%0,%3,%z4%p1"
+  [(set_attr "type" "vialu")
+   (set_attr "mode" "<MODE>")])
+
+(define_insn "*pred_vabd<su><mode>_extended_scalar"
+  [(set (match_operand:V_VLSI_D 0 "register_operand" "=vd,vd, vr, vr")
+	(if_then_else:V_VLSI_D
+	  (unspec:<VM>
+	    [(match_operand:<VM> 1 "vector_mask_operand" " vm, vm,Wc1,Wc1")
+	     (match_operand 5 "vector_length_operand"   "rvl,rvl,rvl,rvl")
+	     (match_operand 6 "const_int_operand"       "  i,  i,  i,  i")
+	     (match_operand 7 "const_int_operand"       "  i,  i,  i,  i")
+	     (match_operand 8 "const_int_operand"       "  i,  i,  i,  i")
+	     (reg:SI VL_REGNUM)
+	     (reg:SI VTYPE_REGNUM)] UNSPEC_VPREDICATE)
+	  (unspec:V_VLSI_D
+	    [(match_operand:V_VLSI_D 3 "register_operand" "vr,vr,vr,vr")
+	     (vec_duplicate:V_VLSI_D
+	       (sign_extend:<VEL>
+		 (match_operand:<VSUBEL> 4 "reg_or_0_operand" "rJ,rJ,rJ,rJ")))]
+	    UNSPEC_VABD)
+	  (match_operand:V_VLSI_D 2 "vector_merge_operand" "vu,0,vu,0")))]
+  "TARGET_ZVABD && !TARGET_64BIT"
+  "vabd<u>.vx\t%0,%3,%z4%p1"
   [(set_attr "type" "vialu")
    (set_attr "mode" "<MODE>")])
 
@@ -9335,6 +9457,29 @@
 	  (match_dup 2)))]
   "TARGET_ZVABD"
   "vwabda<u>.vv\t%0,%3,%4%p1"
+  [(set_attr "type" "viwalu")
+   (set_attr "mode" "<V_DOUBLE_TRUNC>")])
+
+(define_insn "@pred_widen_abd_plus<su><mode>_scalar"
+  [(set (match_operand:VWEXTI_HS 0 "register_operand" "=&vd,&vr")
+	(if_then_else:VWEXTI_HS
+	  (unspec:<VM>
+	    [(match_operand:<VM> 1 "vector_mask_operand" " vm,Wc1")
+	     (match_operand 5 "vector_length_operand"   "rvl,rvl")
+	     (match_operand 6 "const_int_operand"       "  i,  i")
+	     (match_operand 7 "const_int_operand"       "  i,  i")
+	     (match_operand 8 "const_int_operand"       "  i,  i")
+	     (reg:SI VL_REGNUM)
+	     (reg:SI VTYPE_REGNUM)] UNSPEC_VPREDICATE)
+	  (unspec:VWEXTI_HS
+	    [(match_operand:<V_DOUBLE_TRUNC> 3 "register_operand" "vr,vr")
+	     (vec_duplicate:<V_DOUBLE_TRUNC>
+	       (match_operand:<VSUBEL> 4 "reg_or_0_operand" "rJ,rJ"))
+	     (match_operand:VWEXTI_HS 2 "register_operand" "0,0")]
+	    UNSPEC_VABDA)
+	  (match_dup 2)))]
+  "TARGET_ZVABD"
+  "vwabda<u>.vx\t%0,%3,%z4%p1"
   [(set_attr "type" "viwalu")
    (set_attr "mode" "<V_DOUBLE_TRUNC>")])
 

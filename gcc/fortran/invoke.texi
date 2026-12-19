@@ -150,7 +150,8 @@ by type.  Explanations are in the following sections.
 and warnings}.
 @gccoptlist{-Waliasing -Wall -Wampersand -Warray-bounds
 -Wc-binding-type -Wcharacter-truncation -Wconversion
--Wno-deprecated-openmp -Wdo-subscript -Wfunction-elimination
+-Wno-deprecated-openmp -Wdo-concurrent-to-openmp -Wdo-subscript
+-Wformat-width -Wfunction-elimination
 -Wimplicit-interface -Wimplicit-procedure -Wintrinsic-shadow
 -Wuse-without-only -Wintrinsics-std -Wline-truncation -Wno-align-commons
 -Wno-overwrite-recursive -Wno-tabs -Wreal-q-constant -Wsurprising
@@ -191,7 +192,9 @@ and warnings}.
 -fbounds-check -ftail-call-workaround -ftail-call-workaround=@var{n}
 -fcheck-array-temporaries
 -fcheck=<all|array-temps|bits|bounds|do|mem|pointer|recursion>
--fcoarray=<none|single|shared|lib> -fexternal-blas -fexternal-blas64 -ff2c
+-fcoarray=<none|single|shared|lib>
+-fdo-concurrent-to-openmp=<none|host|device>
+-fexternal-blas -fexternal-blas64 -ff2c
 -ffrontend-loop-interchange -ffrontend-optimize
 -finit-character=@var{n} -finit-integer=@var{n} -finit-local-zero
 -finit-derived -finit-logical=<true|false>
@@ -995,6 +998,7 @@ Enables commonly used warning options pertaining to usage that
 we recommend avoiding and that we believe are easy to avoid.
 This currently includes @option{-Waliasing}, @option{-Wampersand},
 @option{-Wconversion}, @option{-Wsurprising}, @option{-Wc-binding-type},
+@option{-Wformat-width},
 @option{-Wintrinsics-std}, @option{-Wtabs}, @option{-Wintrinsic-shadow},
 @option{-Wline-truncation}, @option{-Wtarget-lifetime},
 @option{-Winteger-division}, @option{-Wreal-q-constant}, @option{-Wunused},
@@ -1099,6 +1103,14 @@ Enables some warning options for usages of language features that
 may be problematic. This currently includes @option{-Wcompare-reals},
 @option{-Wunused-parameter}, @option{-Wdo-subscript},
 @option{-Wunused-intent-out} and @option{-Wunused-read}.
+
+@opindex Wformat-width
+@cindex warnings, format width
+@item -Wformat-width
+Warn when the field width of a @code{D}, @code{E}, @code{EN},
+@code{ES}, @code{F} or @code{G} edit descriptor used for output is too
+small for its digits, so that every value is written as asterisks.  This option is implied by
+@option{-Wall}.
 
 @opindex Wfrontend-loop-interchange
 @cindex warnings, loop interchange
@@ -1346,6 +1358,14 @@ target. This option is implied by @option{-Wall}.
 @item -Wzerotrip
 Warn if a @code{DO} loop is known to execute zero times at compile
 time.  This option is implied by @option{-Wall}.
+
+@opindex Wdo-concurrent-to-openmp
+@item -Wdo-concurrent-to-openmp
+Warn when @option{-fdo-concurrent-to-openmp} translates a @code{DO
+CONCURRENT} construct serially, or, with @samp{device}, runs it on the
+host, and say why.  No warning is given for a construct nested in an
+OpenMP or OpenACC construct or in another @code{DO CONCURRENT}
+construct.
 
 @opindex Wdo-subscript
 @item -Wdo-subscript
@@ -1852,6 +1872,77 @@ albeit it only supports a single image.
 
 @end table
 
+
+@opindex fdo-concurrent-to-openmp
+@cindex DO CONCURRENT, parallelization
+@cindex parallelization, DO CONCURRENT
+@item -fdo-concurrent-to-openmp=@var{<keyword>}
+Select whether @code{DO CONCURRENT} constructs are translated to OpenMP
+loops.  The option has an effect only together with @option{-fopenmp}.
+
+@table @asis
+@item @samp{none}
+Translate @code{DO CONCURRENT} constructs serially.  (Default)
+
+@item @samp{host}
+Translate @code{DO CONCURRENT} constructs into OpenMP @code{parallel do
+simd} loops that run on multiple host threads.  The number of threads is
+controlled by the usual OpenMP mechanisms, such as the
+@env{OMP_NUM_THREADS} environment variable.  Variables with
+@code{LOCAL} or @code{LOCAL_INIT} locality are local to each iteration,
+@code{SHARED} variables are shared, and @code{REDUCE} specifiers become
+OpenMP reductions.  A scalar variable of intrinsic type with unspecified
+locality that the body defines as a whole gets a private copy in each
+thread, and afterwards has the value from the iteration that defined it
+last.  A construct whose body references such a variable before
+defining it, as an accumulation without a @code{REDUCE} locality spec
+does, is translated serially.  The mask of a construct is evaluated at
+the start of each iteration; a construct whose body defines a variable
+that its mask references, or whose mask references a procedure other
+than an intrinsic one, is translated serially.
+
+@item @samp{device}
+Translate @code{DO CONCURRENT} constructs into OpenMP @code{target teams
+distribute parallel do simd} loops that run on the default device, or on
+the host when no device is available, see @option{-foffload}.  Variables
+are mapped implicitly as OpenMP prescribes, apart from scalars that the
+body defines in place, such as @code{SHARED} variables, which are mapped
+@code{tofrom}, and variables that the body does not define, which are
+mapped @code{to} rather than @code{tofrom}.  Enclosing constructs in an
+@code{!$omp target data} region keeps their arrays on the device between
+them.  A construct with fewer than 32 iterations runs on the host, in
+the encountering thread, unless a variable that it references is present
+on the device, as in such a region, or it references a procedure other
+than an intrinsic one.  A construct in a procedure that may itself run
+on the device is offloaded only when the procedure runs on the host, and
+otherwise runs as with @samp{host}.  Such procedures are @code{PURE},
+@code{ELEMENTAL} and @code{declare target} procedures, and in a file
+with a @code{target} construct that runs code on the device, a
+@code{declare target} procedure or OpenACC directives, any procedure,
+which the compiler may make @code{declare target} implicitly.  A
+construct that cannot be offloaded is translated as with @samp{host};
+this applies to one that references a procedure other than an intrinsic
+or @code{declare target} procedure, an assumed-size array, a pointer, a
+polymorphic variable, a variable of derived type with allocatable or
+pointer components, a @code{declare target} variable other than a
+@code{link} one, or @code{REAL} or @code{COMPLEX} data of kind 10 or 16,
+to one that reduces an @code{INTEGER} or @code{UNSIGNED} scalar of kind
+1 or 2 with @code{+}, @code{IAND}, @code{IOR} or @code{IEOR}, and to one
+in which only some iterations define a variable of unspecified locality.
+@end table
+
+The standard permits the iterations of a @code{DO CONCURRENT} construct
+to be executed in any order, so no dependence analysis is done; a
+construct whose iterations are not in fact independent does not conform,
+and this option may expose that as a data race.  A construct is still
+translated serially when it is nested in another @code{DO CONCURRENT}
+construct translated to OpenMP or in an OpenMP or OpenACC construct
+other than @code{TARGET DATA}, when its body contains input/output
+statements or OpenMP or OpenACC directives, when it references a
+@code{threadprivate} variable, and when its translation is not yet
+supported.  A procedure that the body calls sees the copy of a
+@code{threadprivate} variable that belongs to the thread running the
+iteration.
 
 @opindex fcheck
 @cindex array, bounds checking

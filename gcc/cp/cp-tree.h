@@ -515,6 +515,7 @@ extern GTY(()) tree cp_global_trees[CPTI_MAX];
       MUST_NOT_THROW_CATCH_P (in MUST_NOT_THROW_EXPR)
       MULTIPLE_NAMES_PARM_P (in PARM_DECL)
       SPLICE_EXPR_ADDRESS_P (in SPLICE_EXPR)
+      BASELINK_USING_P (in BASELINK)
    3: IMPLICIT_RVALUE_P (in NON_LVALUE_EXPR or STATIC_CAST_EXPR)
       ICS_BAD_FLAG (in _CONV)
       FN_TRY_BLOCK_P (in TRY_BLOCK)
@@ -539,7 +540,7 @@ extern GTY(()) tree cp_global_trees[CPTI_MAX];
       LOOKUP_FOUND_P (in RECORD_TYPE, UNION_TYPE, ENUMERAL_TYPE, NAMESPACE_DECL)
       FNDECL_MANIFESTLY_CONST_EVALUATED (in FUNCTION_DECL)
       TARGET_EXPR_INTERNAL_P (in TARGET_EXPR)
-      CONTRACT_CONST (in ASSERTION_, PRECONDITION_, POSTCONDITION_STMT)
+      CONTRACT_EXPLICITLY_ENFORCED (in ASSERTION_, PRECONDITION_, POSTCONDITION_STMT)
       DECL_HAS_DEFAULT_ARGUMENT_P (in PARM_DECL)
       SPLICE_EXPR_TARGS_P (in SPLICE_EXPR)
    5: IDENTIFIER_VIRTUAL_P (in IDENTIFIER_NODE)
@@ -586,21 +587,25 @@ extern GTY(()) tree cp_global_trees[CPTI_MAX];
       DECL_CONSTRAINT_VAR_P (in a PARM_DECL)
       DECL_INSTANTIATING_NSDMI_P (in a FIELD_DECL)
       USING_DECL_UNRELATED_P (in USING_DECL)
+      LABEL_DECL_LOOP_NAME (in LABEL_DECL)
    3: DECL_IN_AGGR_P.
+      LABEL_DECL_IN_TEMPLATE_FOR_P (in LABEL_DECL)
    4: DECL_C_BIT_FIELD (in a FIELD_DECL)
       DECL_ANON_UNION_VAR_P (in a VAR_DECL)
       DECL_SELF_REFERENCE_P (in a TYPE_DECL)
       DECL_INVALID_OVERRIDER_P (in a FUNCTION_DECL)
       DECL_UNINSTANIATED_TEMPLATE_FRIEND_P (in TEMPLATE_DECL)
       parm_used_in_post_p (in PARM_DECL)
+      LABEL_DECL_SWITCH_NAME (in LABEL_DECL)
    5: DECL_INTERFACE_KNOWN.
    6: DECL_THIS_STATIC (in VAR_DECL, FUNCTION_DECL or PARM_DECL)
-      DECL_FIELD_IS_BASE (in FIELD_DECL)
       TYPE_DECL_ALIAS_P (in TYPE_DECL)
+      LABEL_DECL_LOOP_SWITCH_NAME_VALID (in LABEL_DECL)
    7: DECL_THUNK_P (in a member FUNCTION_DECL)
       DECL_NORMAL_CAPTURE_P (in FIELD_DECL)
       DECL_DECLARED_CONSTINIT_P (in VAR_DECL)
       TYPE_DECL_FOR_LINKAGE_PURPOSES_P (in TYPE_DECL)
+      LABEL_DECL_LOOP_SWITCH_NAME_USED (in LABEL_DECL)
    8: DECL_DECLARED_CONSTEXPR_P (in VAR_DECL, FUNCTION_DECL)
       DECL_CONTRACT_CAPTURE_P (in FIELD_DECL)
 
@@ -615,7 +620,8 @@ extern GTY(()) tree cp_global_trees[CPTI_MAX];
      For a FUNCTION_TYPE or METHOD_TYPE, this is TYPE_RAISES_EXCEPTIONS.
      For a POINTER_TYPE (to a METHOD_TYPE), this is TYPE_PTRMEMFUNC_TYPE.
      For an ENUMERAL_TYPE, BOUND_TEMPLATE_TEMPLATE_PARM_TYPE,
-     RECORD_TYPE or UNION_TYPE this is TYPE_TEMPLATE_INFO,
+     RECORD_TYPE or UNION_TYPE this is TYPE_TEMPLATE_INFO.
+     For a BITINT_TYPE, this is BITINT_PREC.
 
   BINFO_VIRTUALS
      For a binfo, this is a TREE_LIST.  There is an entry for each
@@ -1194,6 +1200,9 @@ struct GTY(()) tree_template_decl {
    to the lookup being performed from an incomplete-class context.  */
 #define BASELINK_FUNCTIONS_MAYBE_INCOMPLETE_P(NODE) \
   TREE_LANG_FLAG_1 (BASELINK_CHECK (NODE))
+/* Nonzero if created for OVL_USING_P OVERLOAD.  */
+#define BASELINK_USING_P(NODE) \
+  TREE_LANG_FLAG_2 (BASELINK_CHECK (NODE))
 
 struct GTY(()) tree_baselink {
   struct tree_common common;
@@ -4108,6 +4117,32 @@ struct GTY(()) lang_decl {
 #define TYPE_DECL_OPAQUE_ALIAS_P(NODE) \
   TREE_LANG_FLAG_0 (TYPE_DECL_CHECK (NODE))
 
+/* For LABEL_DECLs marks canonical name of a loop.  If both this and
+   LABEL_DECL_SWITCH_NAME flags are set at the same time, it temporarily
+   terminates a list of LABEL_DECLs in parser->loop_names vector which
+   don't name an iteration, expansion or switch statement but are followed
+   or at some point were followed by labels naming soime iteration, expansion
+   or switch statement.  */
+#define LABEL_DECL_LOOP_NAME(EXP) DECL_LANG_FLAG_2 (LABEL_DECL_CHECK (EXP))
+
+/* For LABEL_DECLs marks canonical name of a switch.  If both this and
+   LABEL_DECL_LOOP_NAME flags are set, see above.  */
+#define LABEL_DECL_SWITCH_NAME(EXP) DECL_LANG_FLAG_4 (LABEL_DECL_CHECK (EXP))
+
+/* For LABEL_DECLs marks canonical name of a loop or switch being
+   valid for use in break identifier or continue identifier statements.  */
+#define LABEL_DECL_LOOP_SWITCH_NAME_VALID(EXP) \
+  DECL_LANG_FLAG_6 (LABEL_DECL_CHECK (EXP))
+
+/* For LABEL_DECLs marks canonical loop or switch names which were actually
+   used in one or more break identifier or continue identifier statements.  */
+#define LABEL_DECL_LOOP_SWITCH_NAME_USED(EXP) \
+  DECL_LANG_FLAG_7 (LABEL_DECL_CHECK (EXP))
+
+/* For LABEL_DECLs marks a label defined in template for body.  */
+#define LABEL_DECL_IN_TEMPLATE_FOR_P(EXP) \
+  DECL_LANG_FLAG_3 (LABEL_DECL_CHECK (EXP))
+
 /* If non-NULL for a VAR_DECL, FUNCTION_DECL, TYPE_DECL, TEMPLATE_DECL,
    or CONCEPT_DECL, the entity is either a template specialization (if
    DECL_USE_TEMPLATE is nonzero) or the abstract instance of the
@@ -4954,29 +4989,29 @@ get_vec_init_expr (tree t)
 #define DECL_EXTERNAL_LINKAGE_P(DECL) \
   (decl_linkage (DECL) == lk_external)
 
-/* Keep these codes in ascending code order.  */
-
-#define INTEGRAL_CODE_P(CODE)	\
-  ((CODE) == ENUMERAL_TYPE	\
-   || (CODE) == BOOLEAN_TYPE	\
-   || (CODE) == INTEGER_TYPE)
-
 /* [basic.fundamental]
 
-   Types  bool, char, wchar_t, and the signed and unsigned integer types
+   Types bool, char, wchar_t, and the signed and unsigned integer types
    are collectively called integral types.
 
    Note that INTEGRAL_TYPE_P, as defined in tree.h, allows enumeration
    types as well, which is incorrect in C++.  Keep these checks in
    ascending code order.  */
-#define CP_INTEGRAL_TYPE_P(TYPE)		\
-  (TREE_CODE (TYPE) == BOOLEAN_TYPE		\
-   || TREE_CODE (TYPE) == INTEGER_TYPE)
+#define CP_INTEGRAL_CODE_P(CODE)		\
+  ((CODE) == BOOLEAN_TYPE			\
+   || (CODE) == INTEGER_TYPE			\
+   || (CODE) == BITINT_TYPE)
 
-/* Returns true if TYPE is an integral or enumeration name.  Keep
-   these checks in ascending code order.  */
+#define CP_INTEGRAL_TYPE_P(TYPE)		\
+  CP_INTEGRAL_CODE_P (TREE_CODE (TYPE))
+
+/* Keep these codes in ascending code order.  */
+#define INTEGRAL_CODE_P(CODE)	\
+  ((CODE) == ENUMERAL_TYPE || CP_INTEGRAL_CODE_P (CODE))
+
+/* Returns true if TYPE is an integral or enumeration name.  */
 #define INTEGRAL_OR_ENUMERATION_TYPE_P(TYPE) \
-   (TREE_CODE (TYPE) == ENUMERAL_TYPE || CP_INTEGRAL_TYPE_P (TYPE))
+  INTEGRAL_CODE_P (TREE_CODE (TYPE))
 
 /* Returns true if TYPE is an integral or unscoped enumeration type.  */
 #define INTEGRAL_OR_UNSCOPED_ENUMERATION_TYPE_P(TYPE) \
@@ -5258,6 +5293,10 @@ get_vec_init_expr (tree t)
 #define INDIRECT_TYPE_P(NODE)			\
   (TYPE_PTR_P (NODE) || TYPE_REF_P (NODE))
 
+/* Precision of BITINT_TYPE when dependent.  */
+#define BITINT_PREC(NODE) \
+  TYPE_LANG_SLOT_1 (BITINT_TYPE_CHECK (NODE))
+
 /* Returns true if NODE is an object type:
 
      [basic.types]
@@ -5371,7 +5410,8 @@ get_vec_init_expr (tree t)
   (((ptrmem_cst_t)PTRMEM_CST_CHECK (NODE))->member)
 
 /* For a pointer-to-member constant `X::Y' this is a location where
-   the address of the member has been taken.  */
+   the address of the member has been taken or where the address has
+   been used.  */
 #define PTRMEM_CST_LOCATION(NODE) \
   (((ptrmem_cst_t)PTRMEM_CST_CHECK (NODE))->locus)
 
@@ -5452,11 +5492,6 @@ get_vec_init_expr (tree t)
    instantiated.  */
 #define DECL_INSTANTIATING_NSDMI_P(NODE) \
   DECL_LANG_FLAG_2 (FIELD_DECL_CHECK (NODE))
-
-/* Nonzero for FIELD_DECL node means that this field is a base class
-   of the parent object, as opposed to a member field.  */
-#define DECL_FIELD_IS_BASE(NODE) \
-  DECL_LANG_FLAG_6 (FIELD_DECL_CHECK (NODE))
 
 /* Nonzero for FIELD_DECL node means that this field is a simple (no
    explicit initializer) lambda capture field, making it invisible to
@@ -6028,6 +6063,7 @@ decl_template_parm_check (const_tree t, const char *f, int l, const char *fn)
 #define RANGE_FOR_SCOPE(NODE)	TREE_OPERAND (RANGE_FOR_STMT_CHECK (NODE), 3)
 #define RANGE_FOR_UNROLL(NODE)	TREE_OPERAND (RANGE_FOR_STMT_CHECK (NODE), 4)
 #define RANGE_FOR_INIT_STMT(NODE) TREE_OPERAND (RANGE_FOR_STMT_CHECK (NODE), 5)
+#define RANGE_FOR_NAME(NODE)	TREE_OPERAND (RANGE_FOR_STMT_CHECK (NODE), 6)
 #define RANGE_FOR_IVDEP(NODE)	TREE_LANG_FLAG_6 (RANGE_FOR_STMT_CHECK (NODE))
 #define RANGE_FOR_NOVECTOR(NODE) TREE_LANG_FLAG_5 (RANGE_FOR_STMT_CHECK (NODE))
 
@@ -6043,6 +6079,8 @@ decl_template_parm_check (const_tree t, const char *f, int l, const char *fn)
   TREE_OPERAND (TEMPLATE_FOR_STMT_CHECK (NODE), 3)
 #define TEMPLATE_FOR_INIT_STMT(NODE) \
   TREE_OPERAND (TEMPLATE_FOR_STMT_CHECK (NODE), 4)
+#define TEMPLATE_FOR_NAME(NODE) \
+  TREE_OPERAND (TEMPLATE_FOR_STMT_CHECK (NODE), 5)
 
 /* STMT_EXPR accessor.  */
 #define STMT_EXPR_STMT(NODE)	TREE_OPERAND (STMT_EXPR_CHECK (NODE), 0)
@@ -6123,6 +6161,21 @@ target_expr_needs_replace (tree t)
    or OMP_CLAUSE_DEPEND_LAST for destroy clause.  */
 #define OMP_DEPOBJ_DEPOBJ(NODE)	 TREE_OPERAND (OMP_DEPOBJ_CHECK (NODE), 0)
 #define OMP_DEPOBJ_CLAUSES(NODE) TREE_OPERAND (OMP_DEPOBJ_CHECK (NODE), 1)
+
+/* OMP_ALLOCATE accessors.
+   #pragma omp allocate(var1, var2) allocator(Expr) align(Expr) */
+/* Contains a tree_list containing each variable passed as an argument to the
+   allocate directive.  The purpose holds the var_decl, the value holds an expr
+   containing the location the var was passed as an argument.  */
+#define OMP_ALLOCATE_VARS(NODE) (TREE_OPERAND (OMP_ALLOCATE_CHECK (NODE), 0))
+/* Contains the expression passed in the allocator clause, may be NULL_TREE if
+   no clause was provided, or error_mark_node if errors occurred.  */
+#define OMP_ALLOCATE_ALLOCATOR(NODE) \
+  (TREE_OPERAND (OMP_ALLOCATE_CHECK (NODE), 1))
+/* Contains the expression passed in the align clause, may be NULL_TREE if no
+   clause was provided, or error_mark_node if errors occurred.  */
+#define OMP_ALLOCATE_ALIGN(NODE) \
+  (TREE_OPERAND (OMP_ALLOCATE_CHECK (NODE), 2))
 
 /* An enumeration of the kind of tags that C++ accepts.  */
 enum tag_types {
@@ -6371,8 +6424,6 @@ extern int comparing_dependent_aliases;
 extern bool comparing_contracts;
 
 /* In parser.cc.  */
-
-extern bool cp_preserve_using_decl;
 
 /* Nonzero if we are parsing an unevaluated operand: an operand to
    sizeof, typeof, or alignof.  This is a count since operands to
@@ -6944,7 +6995,7 @@ inline tree ovl_op_identifier (tree_code code) { return ovl_op_identifier (false
 /* A type-qualifier, or bitmask therefore, using the TYPE_QUAL
    constants.  */
 
-typedef int cp_cv_quals;
+typedef cv_qualifier cp_cv_quals;
 
 /* Non-static member functions have an optional virt-specifier-seq.
    There is a VIRT_SPEC value for each virt-specifier.
@@ -7017,6 +7068,7 @@ enum cp_decl_spec {
   ds_complex,
   ds_constinit,
   ds_consteval,
+  ds_bitint,
   ds_this, /* Index of last element of decl_spec_names.  */
   ds_thread,
   ds_type_spec,
@@ -7666,6 +7718,7 @@ extern void merge_decl_arguments		(tree, tree, bool, bool, bool);
 extern tree duplicate_decls			(tree, tree,
 						 bool hiding = false,
 						 bool was_hidden = false);
+extern tree maybe_lookup_label			(tree);
 extern void mark_label_addressed		(tree);
 extern tree declare_local_label			(tree);
 extern tree define_label			(location_t, tree);
@@ -8084,7 +8137,7 @@ extern tree get_copy_ctor			(tree, tsubst_flags_t);
 extern tree get_copy_assign			(tree);
 extern tree get_default_ctor			(tree);
 extern tree get_dtor				(tree, tsubst_flags_t);
-extern tree build_stub_type			(tree, int, bool);
+extern tree build_stub_type			(tree, cv_qualifier, bool);
 extern tree build_stub_object			(tree);
 extern bool is_stub_object			(tree);
 extern tree build_invoke			(tree, const_tree,
@@ -8498,9 +8551,15 @@ extern int accessible_p				(tree, tree, bool);
 extern int accessible_in_template_p		(tree, tree);
 extern tree lookup_field			(tree, tree, int, bool);
 extern tree lookup_fnfields			(tree, tree, int, tsubst_flags_t);
-extern tree lookup_member			(tree, tree, int, bool,
+extern tree lookup_member			(tree, tree, int, LOOK_want,
 						 tsubst_flags_t,
-						 access_failure_info *afi = NULL);
+						 access_failure_info * = nullptr);
+inline tree lookup_member (tree b, tree n, int p, bool want_type,
+			   tsubst_flags_t c, access_failure_info *a = nullptr)
+{
+  LOOK_want want = want_type ? LOOK_want::TYPE : LOOK_want::NORMAL;
+  return lookup_member (b, n, p, want, c, a);
+}
 extern tree lookup_member_fuzzy			(tree, tree, bool);
 extern tree locate_field_accessor		(tree, tree, bool);
 extern int look_for_overrides			(tree, tree);
@@ -8683,6 +8742,7 @@ extern cp_expr finish_id_expression		(tree, tree, tree,
                                                  location_t);
 extern tree finish_typeof			(tree);
 extern tree finish_underlying_type	        (tree);
+extern tree finish_make_signed			(tree, bool, tsubst_flags_t);
 extern tree calculate_bases                     (tree, tsubst_flags_t);
 extern tree finish_bases                        (tree, bool);
 extern tree calculate_direct_bases              (tree, tsubst_flags_t);
@@ -8728,6 +8788,8 @@ extern tree finish_omp_for			(location_t, enum tree_code,
 						 tree, tree, tree, tree, tree,
 						 tree, tree, vec<tree> *, tree);
 extern tree finish_omp_for_block		(tree, tree);
+extern void finish_omp_allocate			(location_t, tree, tree, tree,
+						 tree);
 extern void finish_omp_atomic			(location_t, enum tree_code,
 						 enum tree_code, tree, tree,
 						 tree, tree, tree, tree, tree,
@@ -8903,7 +8965,8 @@ extern tree ovl_skip_hidden			(tree) ATTRIBUTE_PURE;
 extern void lookup_mark				(tree lookup, bool val);
 extern tree lookup_add				(tree fns, tree lookup);
 extern tree lookup_maybe_add			(tree fns, tree lookup,
-						 bool deduping);
+						 bool deduping,
+						 bool keep_using = false);
 extern int is_overloaded_fn			(tree) ATTRIBUTE_PURE;
 extern bool really_overloaded_fn		(tree) ATTRIBUTE_PURE;
 extern tree dependent_name			(tree);
@@ -8949,7 +9012,7 @@ extern tree make_ptrmem_cst			(tree, tree);
 extern tree cp_build_type_attribute_variant     (tree, tree);
 extern tree cp_build_reference_type		(tree, bool);
 extern tree move				(tree);
-extern tree cp_build_qualified_type		(tree, int,
+extern tree cp_build_qualified_type		(tree, cv_qualifier,
 						 tsubst_flags_t = tf_warning_or_error);
 extern tree cp_build_function_type		(tree, tree);
 extern bool cv_qualified_p			(const_tree);
@@ -9112,14 +9175,14 @@ extern bool error_type_p			(const_tree);
 extern bool ptr_reasonably_similar		(const_tree, const_tree);
 extern tree build_ptrmemfunc			(tree, tree, int, bool,
 						 tsubst_flags_t);
-extern int cp_type_quals			(const_tree);
-extern int type_memfn_quals			(const_tree);
+extern cv_qualifier cp_type_quals		(const_tree);
+extern cv_qualifier type_memfn_quals		(const_tree);
 extern cp_ref_qualifier type_memfn_rqual	(const_tree);
 extern tree apply_memfn_quals			(tree, cp_cv_quals,
 						 cp_ref_qualifier = REF_QUAL_NONE);
 extern bool cp_has_mutable_p			(const_tree);
 extern bool at_least_as_qualified_p		(const_tree, const_tree);
-extern void cp_apply_type_quals_to_decl		(int, tree);
+extern void cp_apply_type_quals_to_decl		(cv_qualifier, tree);
 extern tree build_ptrmemfunc1			(tree, tree, tree);
 extern void expand_ptrmemfunc_cst		(tree, tree *, tree *);
 extern tree type_after_usual_arithmetic_conversions (tree, tree);
@@ -9146,6 +9209,9 @@ extern tree build_x_bswapg_bitreverseg		(location_t, internal_fn,
 						 vec<tree, va_gc> *,
 						 tsubst_flags_t);
 extern tree build_x_clmulg			(location_t,
+						 vec<tree, va_gc> *,
+						 tsubst_flags_t);
+extern tree build_x_bitcompressg_bitexpandg	(location_t, internal_fn,
 						 vec<tree, va_gc> *,
 						 tsubst_flags_t);
 #define cxx_sizeof(T)  cxx_sizeof_or_alignof_type (input_location, T, SIZEOF_EXPR, false, true)
@@ -9175,6 +9241,8 @@ extern tree finish_binary_fold_expr          (location_t, tree, tree, int);
 extern tree treat_lvalue_as_rvalue_p	     (tree, bool);
 extern bool decl_in_std_namespace_p	     (tree);
 extern void maybe_warn_pessimizing_move	     (tree, tree, bool);
+extern tree finish_bitint			(location_t, tree, bool,
+						 tsubst_flags_t);
 
 /* in typeck2.cc */
 extern void require_complete_eh_spec_types	(tree, tree);
@@ -9347,7 +9415,7 @@ extern tree cp_fold_maybe_rvalue		(tree, bool);
 extern tree cp_fold_rvalue			(tree);
 extern tree cp_fold_non_odr_use			(tree, bool);
 extern tree cp_fully_fold			(tree);
-extern tree cp_fully_fold_init			(tree);
+extern tree cp_fully_fold_init			(tree, tree = NULL_TREE);
 extern tree predeclare_vla			(tree);
 extern void clear_fold_cache			(void);
 extern tree lookup_hotness_attribute		(tree);
@@ -9364,9 +9432,11 @@ extern tree cp_fold_immediate			(tree *, mce_value,
 						 tree = current_function_decl);
 extern void process_and_check_pending_immediate_escalating_fns ();
 extern bool is_invisiref_parm 			(const_tree);
+extern void taking_address_of_imm_fn_error	(tree, tree,
+						 diagnostics::kind = diagnostics::kind::error);
 
 /* in name-lookup.cc */
-extern tree strip_using_decl                    (tree);
+extern tree strip_using_decl		 (tree, LOOK_want = LOOK_want::NORMAL);
 extern void diagnose_name_conflict		(tree, tree);
 extern bool dependent_local_decl_p		(tree);
 
@@ -9634,12 +9704,13 @@ extern bool metafunction_p (tree) ATTRIBUTE_PURE;
 extern tree direct_base_derived (tree) ATTRIBUTE_PURE;
 extern tree process_metafunction (const constexpr_ctx *, tree, tree,
 				  bool *, bool *, tree *);
-extern tree get_reflection (location_t, tree, reflect_kind = REFLECT_UNDEF);
+extern tree get_reflection (location_t, tree, reflect_kind = REFLECT_UNDEF,
+			    tsubst_flags_t = tf_warning_or_error);
 extern tree get_null_reflection () ATTRIBUTE_PURE;
 extern bool null_reflection_p (const_tree) ATTRIBUTE_PURE;
 extern void rewrite_null_reflection (tree &);
 extern tree splice (tree);
-extern bool check_out_of_consteval_use (tree, bool = true);
+extern bool check_out_of_consteval_use (tree, tree = NULL_TREE);
 extern bool consteval_only_p (tree);
 extern bool compare_reflections (tree, tree) ATTRIBUTE_PURE;
 extern bool valid_splice_type_p (const_tree) ATTRIBUTE_PURE;

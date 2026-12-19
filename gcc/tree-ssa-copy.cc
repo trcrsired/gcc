@@ -88,27 +88,28 @@ stmt_may_generate_copy (gimple *stmt)
   if (gimple_code (stmt) == GIMPLE_PHI)
     return !SSA_NAME_OCCURS_IN_ABNORMAL_PHI (gimple_phi_result (stmt));
 
-  if (gimple_code (stmt) != GIMPLE_ASSIGN)
+  gassign *assign = dyn_cast<gassign *> (stmt);
+  if (!assign)
     return false;
 
   /* If the statement has volatile operands, it won't generate a
      useful copy.  */
-  if (gimple_has_volatile_ops (stmt))
+  if (gimple_has_volatile_ops (assign))
     return false;
 
   /* Statements with loads and/or stores will never generate a useful copy.  */
-  if (gimple_vuse (stmt))
+  if (gimple_vuse (assign))
     return false;
 
   /* If the assignment is from a constant it generates a useful copy.  */
-  if (gimple_assign_single_p (stmt)
-      && is_gimple_min_invariant (gimple_assign_rhs1 (stmt)))
+  if (gimple_assign_single_p (assign)
+      && is_gimple_min_invariant (gimple_assign_rhs1 (assign)))
     return true;
 
   /* Otherwise, the only statements that generate useful copies are
      assignments whose single SSA use doesn't flow through abnormal
      edges.  */
-  tree rhs = single_ssa_tree_operand (stmt, SSA_OP_USE);
+  tree rhs = single_ssa_tree_operand (assign, SSA_OP_USE);
   return (rhs && !SSA_NAME_OCCURS_IN_ABNORMAL_PHI (rhs));
 }
 
@@ -200,7 +201,7 @@ dump_copy_of (FILE *file, tree var)
    value and store the LHS into *RESULT_P.  */
 
 static enum ssa_prop_result
-copy_prop_visit_assignment (gimple *stmt, tree *result_p)
+copy_prop_visit_assignment (gassign *stmt, tree *result_p)
 {
   tree lhs = gimple_assign_lhs (stmt);
   tree rhs = gimple_fold_stmt_to_constant_1 (stmt, valueize_val);
@@ -285,12 +286,13 @@ copy_prop::visit_stmt (gimple *stmt, edge *taken_edge_p, tree *result_p)
       fprintf (dump_file, "\n");
     }
 
-  if (is_gimple_assign (stmt)
-      && TREE_CODE (gimple_assign_lhs (stmt)) == SSA_NAME)
+  gassign *assign = dyn_cast<gassign *> (stmt);
+  if (assign
+      && TREE_CODE (gimple_assign_lhs (assign)) == SSA_NAME)
     {
       /* If the statement is a copy assignment, evaluate its RHS to
 	 see if the lattice value of its output has changed.  */
-      retval = copy_prop_visit_assignment (stmt, result_p);
+      retval = copy_prop_visit_assignment (assign, result_p);
     }
   else if (gimple_code (stmt) == GIMPLE_COND)
     {

@@ -449,7 +449,7 @@ cand_chain_hasher::equal (const cand_chain *chain1, const cand_chain *chain2)
 static hash_table<cand_chain_hasher> *base_cand_map;
 
 /* Pointer map used by tree_to_aff_combination_expand.  */
-static hash_map<tree, name_expansion *> *name_expansions;
+static name_expansion_cache_t name_expansions;
 /* Pointer map embodying a mapping from bases to alternative bases.  */
 static hash_map<tree, tree> *alt_base_map;
 
@@ -1037,7 +1037,7 @@ restructure_reference (tree *pbase, tree *poffset, offset_int *pindex,
    the candidate table and attempt to find a basis.  */
 
 static void
-slsr_process_ref (gimple *gs)
+slsr_process_ref (gassign *gs)
 {
   tree ref_expr, base, offset, type;
   poly_int64 bitsize, bitpos;
@@ -1584,7 +1584,7 @@ legal_cast_p_1 (tree lhs_type, tree rhs_type)
    have different semantics.  */
 
 static bool
-legal_cast_p (gimple *gs, tree rhs)
+legal_cast_p (gassign *gs, tree rhs)
 {
   if (!is_gimple_assign (gs)
       || !CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (gs)))
@@ -1598,7 +1598,7 @@ legal_cast_p (gimple *gs, tree rhs)
    appropriate entry in the candidate table.  */
 
 static void
-slsr_process_cast (gimple *gs, tree rhs1, bool speed)
+slsr_process_cast (gassign *gs, tree rhs1, bool speed)
 {
   tree lhs, ctype;
   slsr_cand_t base_cand, c = NULL, c2;
@@ -1670,7 +1670,7 @@ slsr_process_cast (gimple *gs, tree rhs1, bool speed)
    propagation, such as DOM.  */
 
 static void
-slsr_process_copy (gimple *gs, tree rhs1, bool speed)
+slsr_process_copy (gassign *gs, tree rhs1, bool speed)
 {
   slsr_cand_t base_cand, c = NULL, c2;
   unsigned savings = 0;
@@ -1750,16 +1750,14 @@ find_candidates_dom_walker::before_dom_children (basic_block bb)
   for (gimple_stmt_iterator gsi = gsi_start_bb (bb); !gsi_end_p (gsi);
        gsi_next (&gsi))
     {
-      gimple *gs = gsi_stmt (gsi);
-
-      if (stmt_could_throw_p (cfun, gs))
+      auto *gs = dyn_cast<gassign *> (gsi_stmt (gsi));
+      if (!gs || stmt_could_throw_p (cfun, gs))
 	continue;
 
       if (gimple_vuse (gs) && gimple_assign_single_p (gs))
 	slsr_process_ref (gs);
 
-      else if (is_gimple_assign (gs)
-	       && (INTEGRAL_TYPE_P (TREE_TYPE (gimple_assign_lhs (gs)))
+      else if ((INTEGRAL_TYPE_P (TREE_TYPE (gimple_assign_lhs (gs)))
 		   || POINTER_TYPE_P (TREE_TYPE (gimple_assign_lhs (gs)))))
 	{
 	  tree rhs1 = NULL_TREE, rhs2 = NULL_TREE;

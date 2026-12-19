@@ -1,3 +1,23 @@
+2026-11-17  Zhongteng Gui  <dragon-archer@outlook.com>
+
+	* Makefile.in (CXX_LFLAGS): Add XGCC_FLAGS_FOR_TARGET.
+
+2026-11-12  Alexandre Oliva  <oliva@adacore.com>
+
+	* configure: Rebuild.
+	* Makefile.in (ADAC): Use configured value.
+
+2026-11-10  Pietro Monteiro  <pietro@sociotechnical.xyz>
+
+	* configure: Regenerate.
+
+2026-11-09  Alexandre Oliva  <oliva@adacore.com>
+
+	* Makefile.in (ADAC): New.
+	(TOOLS_FLAGS_TO_PASS_CROSS): Pass it down.
+	(TOOLS_FLAGS_TO_PASS_NATIVE, TOOLS_FLAGS_TO_PASS_RE): Pass
+	xgcc down instead.
+
 2026-10-21  Alexey Pavlov  <alexey.pawlow@gmail.com>
 
 	* Makefile.in: Enable EXTRA_GNATTOOLS for gnattools-native

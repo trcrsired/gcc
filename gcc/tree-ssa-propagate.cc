@@ -1112,8 +1112,8 @@ may_propagate_copy_into_stmt (gimple *dest, tree orig)
       && SSA_NAME_OCCURS_IN_ABNORMAL_PHI (orig))
     return false;
 
-  if (is_gimple_assign (dest))
-    type_d = TREE_TYPE (gimple_assign_lhs (dest));
+  if (auto a_dest = dyn_cast<gassign *> (dest))
+    type_d = TREE_TYPE (gimple_assign_lhs (a_dest));
   else if (gimple_code (dest) == GIMPLE_COND)
     type_d = boolean_type_node;
   else if (is_gimple_call (dest)
@@ -1199,11 +1199,11 @@ propagate_tree_value_into_stmt (gimple_stmt_iterator *gsi, tree val)
 {
   gimple *stmt = gsi_stmt (*gsi);
 
-  if (is_gimple_assign (stmt))
+  if (auto assign = dyn_cast<gassign *> (stmt))
     {
       tree expr = NULL_TREE;
-      if (gimple_assign_single_p (stmt))
-        expr = gimple_assign_rhs1 (stmt);
+      if (gimple_assign_single_p (assign))
+      expr = gimple_assign_rhs1 (assign);
       propagate_tree_value (&expr, val);
       gimple_assign_set_rhs_from_tree (gsi, expr);
     }
@@ -1263,8 +1263,18 @@ clean_up_loop_closed_phi (function *fun)
 	      rhs = gimple_phi_arg_def (phi, 0);
 	      lhs = gimple_phi_result (phi);
 
-	      if (virtual_operand_p (rhs))
+	      if (virtual_operand_p (rhs)
+		  || (e->flags & EDGE_ABNORMAL))
 		{
+		  /* Dump details.  */
+		  if (dump_file && (dump_flags & TDF_DETAILS))
+		    {
+		      fprintf (dump_file, "  Replacing '");
+		      print_generic_expr (dump_file, lhs, dump_flags);
+		      fprintf (dump_file, "' with '");
+		      print_generic_expr (dump_file, rhs, dump_flags);
+		      fprintf (dump_file, "'\n");
+		    }
 		  imm_use_iterator iter;
 		  use_operand_p use_p;
 		  gimple *stmt;

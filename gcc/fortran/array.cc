@@ -1180,12 +1180,12 @@ check_duplicate_iterator (gfc_constructor_base base, gfc_symbol *master)
 
 
 /* Forward declaration because these functions are mutually recursive.  */
-static match match_array_cons_element (gfc_constructor_base *);
+static match match_array_cons_element (gfc_constructor_base *, bool, bt);
 
 /* Match a list of array elements.  */
 
 static match
-match_array_list (gfc_constructor_base *result)
+match_array_list (gfc_constructor_base *result, bool seen_ts, bt type)
 {
   gfc_constructor_base head;
   gfc_constructor *p;
@@ -1203,7 +1203,7 @@ match_array_list (gfc_constructor_base *result)
   memset (&iter, '\0', sizeof (gfc_iterator));
   head = NULL;
 
-  m = match_array_cons_element (&head);
+  m = match_array_cons_element (&head, seen_ts, type);
   if (m != MATCH_YES)
     goto cleanup;
 
@@ -1221,7 +1221,7 @@ match_array_list (gfc_constructor_base *result)
       if (m == MATCH_ERROR)
 	goto cleanup;
 
-      m = match_array_cons_element (&head);
+      m = match_array_cons_element (&head, seen_ts, type);
       if (m == MATCH_ERROR)
 	goto cleanup;
       if (m == MATCH_NO)
@@ -1275,12 +1275,12 @@ cleanup:
    single expression or a list of elements.  */
 
 static match
-match_array_cons_element (gfc_constructor_base *result)
+match_array_cons_element (gfc_constructor_base *result, bool seen_ts, bt type)
 {
   gfc_expr *expr;
   match m;
 
-  m = match_array_list (result);
+  m = match_array_list (result, seen_ts, type);
   if (m != MATCH_NO)
     return m;
 
@@ -1290,9 +1290,24 @@ match_array_cons_element (gfc_constructor_base *result)
 
   if (expr->ts.type == BT_BOZ)
     {
-      gfc_error ("BOZ literal constant at %L cannot appear in an "
-		 "array constructor", &expr->where);
-      goto done;
+      if (!seen_ts)
+	{
+	  gfc_error ("BOZ literal constant at %L in array constructor "
+		     "without type-spec", &expr->where);
+	  goto done;
+	}
+
+      if (!(type == BT_INTEGER || type == BT_REAL))
+	{
+	  gfc_error ("Cannot convert BOZ to %s at %L",
+		     gfc_basic_typename (type), &expr->where);
+	  goto done;
+	}
+
+      if(!gfc_notify_std (GFC_STD_F2023,
+			  "BOZ literal constant at %L in array constructor "
+			  "with type-spec", &expr->where))
+	goto done;
     }
 
   if (expr->expr_type == EXPR_FUNCTION
@@ -1423,7 +1438,7 @@ gfc_match_array_constructor (gfc_expr **result)
 
   for (;;)
     {
-      m = match_array_cons_element (&head);
+      m = match_array_cons_element (&head, seen_ts, ts.type);
       if (m == MATCH_ERROR)
 	goto cleanup;
       if (m == MATCH_NO)
@@ -1516,23 +1531,33 @@ cons_state;
 static int
 check_element_type (gfc_expr *expr, bool convert)
 {
+  gfc_typespec ts;
+
   if (cons_state == CONS_BAD)
     return 0;			/* Suppress further errors */
 
+  /* Without a type-spec, the values have the same declared type, which is
+     the type of the array constructor (F2023:C7120, 7.8 p2, p4).  */
+  ts = expr->ts;
+  if (!convert && ts.type == BT_CLASS && ts.u.derived
+      && ts.u.derived->attr.is_class && ts.u.derived->components
+      && !UNLIMITED_POLY (expr))
+    ts = ts.u.derived->components->ts;
+
   if (cons_state == CONS_START)
     {
-      if (expr->ts.type == BT_UNKNOWN)
+      if (ts.type == BT_UNKNOWN)
 	cons_state = CONS_BAD;
       else
 	{
 	  cons_state = CONS_GOOD;
-	  constructor_ts = expr->ts;
+	  constructor_ts = ts;
 	}
 
       return 0;
     }
 
-  if (gfc_compare_types (&constructor_ts, &expr->ts))
+  if (gfc_compare_types (&constructor_ts, &ts))
     return 0;
 
   if (convert)

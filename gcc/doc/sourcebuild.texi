@@ -1326,6 +1326,13 @@ that the test executable writes to @file{stdout} and @file{stderr}.
 @item @{ dg-output-file @var{file} [@{ target/xfail @var{selector} @}] @}
 Compares the content of @var{file} against the combined output that the
 test executable writes to @file{stdout} and @file{stderr}.
+
+@item @{ dg-output-file-regex @var{file} [@{ target/xfail @var{selector} @}] @}
+Uses individual lines of the content of @var{file} as regular expressions
+to match against the lines of the combined output that the
+test executable writes to @file{stdout} and @file{stderr}.
+@code{^} and @code{$} metacharacters are implicitly added around each line
+and should not be used explicitly.
 @end table
 
 @subsubsection Specify environment variables for a test
@@ -2404,6 +2411,8 @@ for AArch64 small memory model.
 AArch64 target that generates instructions for SME.
 @item aarch64_sme2
 AArch64 target that generates instructions for SME2.
+@item aarch64_lut_hw
+AArch64 target that is able to generate and execute LUT instructions.
 @item aarch64_sve_hw
 AArch64 target that is able to generate and execute SVE code (regardless of
 whether it does so by default).
@@ -2603,8 +2612,8 @@ Test system has an integer register width of 64 bits.
 @item riscv_a
 Test target architecture has support for the A extension.
 
-@item riscv_b_ok
-Test target architecture can execute code with B extension enabled.
+@item riscv_zbb_zbs_ok
+Test target can execute both Zbb and Zbs instructions.
 
 @item riscv_v_ok
 Test target architecture can execute code with V extension enabled.
@@ -2618,8 +2627,14 @@ Test target architecture has support for the zabha extension.
 @item riscv_zacas
 Test target architecture has support for the zacas extension.
 
+@item riscv_zalasr
+Test target architecture has support for the zalasr extension.
+
 @item riscv_zalrsc
 Test target architecture has support for the zalrsc extension.
+
+@item riscv_b_ok
+Test target architecture can execute code with B extension enabled.
 
 @item riscv_zbc
 Test target architecture has support for the zbc extension.
@@ -2639,8 +2654,14 @@ Test target architecture has support for the zbkc extension.
 @item riscv_zbkc_ok
 Test target architecture can execute code with zbkc extension enabled.
 
+@item riscv_zicboz_64b_ok
+The target enables Zicboz and Zic64b and can execute @code{cbo.zero}.
+
 @item riscv_ztso
 Test target architecture has support for the ztso extension.
+
+@item riscv_zvbc_ok
+Test target architecture can execute code with zvbc extension enabled.
 
 @end table
 
@@ -2675,6 +2696,18 @@ Target supports autoincrement/decrement addressing.
 @item acev1
 Target supports the execution of @code{acev1} instructions.
 
+@item acev2
+Target supports the execution of @code{acev2} instructions.
+
+@item aceopfp16
+Target supports the execution of @code{aceopfp16} instructions.
+
+@item aceopfp32
+Target supports the execution of @code{aceopfp32} instructions.
+
+@item aceopfp64
+Target supports the execution of @code{aceopfp64} instructions.
+
 @item amx_avx512
 Target supports the execution of @code{amx-avx512} instructions.
 
@@ -2705,17 +2738,23 @@ Target supports compiling @code{avx} instructions.
 @item avx_runtime
 Target supports the execution of @code{avx} instructions.
 
-@item avx10v2aux
-Target supports the execution of @code{avx10v2aux} instructions.
-
-@item avx10v1aux
-Target supports the execution of @code{avx10v1aux} instructions.
-
 @item avx10.1
 Target supports the execution of @code{avx10.1} instructions.
 
 @item avx10.2
 Target supports the execution of @code{avx10.2} instructions.
+
+@item avx10_3
+Target supports the execution of @code{avx10.3} instructions.
+
+@item avx10v1aux
+Target supports the execution of @code{avx10v1aux} instructions.
+
+@item avx10v2aux
+Target supports the execution of @code{avx10v2aux} instructions.
+
+@item avx10vpmldsabflydq
+Target supports the execution of @code{avx10vpmldsabflydq} instructions.
 
 @item avx2
 Target supports compiling @code{avx2} instructions.
@@ -2723,14 +2762,17 @@ Target supports compiling @code{avx2} instructions.
 @item avx2_runtime
 Target supports the execution of @code{avx2} instructions.
 
-@item avxvnni
-Target supports the execution of @code{avxvnni} instructions.
-
 @item avx512f
 Target supports compiling @code{avx512f} instructions.
 
 @item avx512f_runtime
 Target supports the execution of @code{avx512f} instructions.
+
+@item avx512bw_runtime
+Target supports the execution of @code{avx512bw} instructions.
+
+@item avx512vl_runtime
+Target supports the execution of @code{avx512vl} instructions.
 
 @item avx512vp2intersect
 Target supports the execution of @code{avx512vp2intersect} instructions.
@@ -2740,6 +2782,9 @@ Target supports the execution of @code{avxifma} instructions.
 
 @item avxneconvert
 Target supports the execution of @code{avxneconvert} instructions.
+
+@item avxvnni
+Target supports the execution of @code{avxvnni} instructions.
 
 @item avxvnniint8
 Target supports the execution of @code{avxvnniint8} instructions.
@@ -3127,6 +3172,9 @@ Target supports @option{-fstack-protector}.
 @item gas
 Target uses GNU @command{as}.
 
+@item gas_section_exclude
+Target assembler accepts the SHF_EXCLUDE section flag (@samp{e} or @samp{#exclude}).
+
 @item gc_sections
 Target supports @option{--gc-sections}.
 
@@ -3502,6 +3550,9 @@ Add the zabha extension to the -march string on RISC-V targets.
 @item riscv_zacas
 Add the zacas extension to the -march string on RISC-V targets.
 
+@item riscv_zalasr
+Add the zalasr extension to the -march string on RISC-V targets.
+
 @item riscv_zalrsc
 Add the zalrsc extension to the -march string on RISC-V targets.
 
@@ -3552,6 +3603,9 @@ on RISC-V.
 @item riscv_zacas
 Remove the zacas extension and implied zaamo extension from the -march string
 on RISC-V.
+
+@item riscv_zalasr
+Remove the zalasr extension from the -march string on RISC-V targets.
 
 @item riscv_zalrsc
 Remove the zalrsc extension from the -march string on RISC-V. If the 'A'
@@ -4476,6 +4530,12 @@ include calls to these three procedures if:
 It is not necessary for a @file{.exp} file that calls @code{gcc-dg-runtest}
 to call the torture procedures if the tests should use the list in
 @var{DG_TORTURE_OPTIONS} defined in @file{gcc-dg.exp}.
+@code{gfortran-dg-runtest} uses @var{GFORTRAN_TORTURE_OPTIONS} defined
+in @file{gfortran-dg.exp}, which is @var{DG_TORTURE_OPTIONS} unless the
+@env{GFORTRAN_ABBREVIATED_TEST} environment variable is set to a
+non-empty string; then it is the shorter list @code{-O0}, @code{-O2}
+and @code{-O3} with loop options and @code{-g}, for quicker testing
+during front-end development.
 
 Most uses of torture options can override the default lists by defining
 @var{TORTURE_OPTIONS} or add to the default list by defining

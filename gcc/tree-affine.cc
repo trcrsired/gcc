@@ -123,6 +123,8 @@ aff_combination_scale (aff_tree *comb, const widest_int &scale_in)
       tree type = comb->type;
       if (POINTER_TYPE_P (type))
 	type = sizetype;
+      else
+	type = unsigned_type_for (type);
       if (comb->n < MAX_AFF_ELTS)
 	{
 	  comb->elts[comb->n].coef = scale;
@@ -183,6 +185,8 @@ aff_combination_add_elt (aff_tree *comb, tree elt, const widest_int &scale_in)
   type = comb->type;
   if (POINTER_TYPE_P (type))
     type = sizetype;
+  else
+    type = unsigned_type_for (type);
 
   if (scale == 1)
     elt = fold_convert (type, elt);
@@ -236,8 +240,13 @@ aff_combination_convert (aff_tree *comb, tree type, gimple *at)
     }
 
   comb->type = type;
-  if (comb->rest && !POINTER_TYPE_P (type))
-    comb->rest = fold_convert (type, comb->rest);
+  if (comb->rest)
+    {
+      if (POINTER_TYPE_P (type))
+	comb->rest = fold_convert (sizetype, comb->rest);
+      else
+	comb->rest = fold_convert (unsigned_type_for (type), comb->rest);
+    }
 
   if (TYPE_PRECISION (type) == TYPE_PRECISION (comb_type))
     return;
@@ -668,6 +677,11 @@ aff_combination_to_tree (aff_tree *comb)
 	  ++i;
 	}
     }
+  else
+    /* The affine combination is associated assuming twos-complement
+       behavior, make sure to not introduce signed overflow UB and
+       accumulate using an unsigned type.  */
+    type = unsigned_type_for (type);
 
   for (; i < comb->n; i++)
     expr = add_elt_to_tree (expr, type, comb->elts[i].val, comb->elts[i].coef);
@@ -843,12 +857,11 @@ public:
 
 void
 aff_combination_expand (aff_tree *comb ATTRIBUTE_UNUSED,
-			hash_map<tree, name_expansion *> **cache)
+			name_expansion_cache_t *cache)
 {
   unsigned i;
   aff_tree to_add, current, curre;
   tree e;
-  gimple *def;
   widest_int scale;
   class name_expansion *exp;
 
@@ -868,8 +881,8 @@ aff_combination_expand (aff_tree *comb ATTRIBUTE_UNUSED,
 	name = TREE_OPERAND (e, 0);
       if (TREE_CODE (name) != SSA_NAME)
 	continue;
-      def = SSA_NAME_DEF_STMT (name);
-      if (!is_gimple_assign (def) || gimple_assign_lhs (def) != name)
+      auto def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (name));
+      if (!def || gimple_assign_lhs (def) != name)
 	continue;
 
       code = gimple_assign_rhs_code (def);
@@ -884,9 +897,39 @@ aff_combination_expand (aff_tree *comb ATTRIBUTE_UNUSED,
       if (TREE_CODE_CLASS (code) == tcc_reference)
 	continue;
 
+      /* When widening the result of an operation that cannot overflow
+	 because of undefined behavior distribute the widening into the
+	 operands of the operation.  This is valid for the operation in
+	 the IL but not for the associated affine combination we get
+	 from expanding it, which is why aff_combination_convert has
+	 to treat that as possibly wrapping.  */
+      tree etype = TREE_TYPE (name);
+      tree rhs1 = gimple_assign_rhs1 (def);
+      tree rhs2 = gimple_assign_rhs2 (def);
+      if ((code == PLUS_EXPR || code == MINUS_EXPR || code == NEGATE_EXPR
+	   || (code == MULT_EXPR && TREE_CODE (rhs2) == INTEGER_CST))
+	  && INTEGRAL_TYPE_P (comb->type)
+	  && INTEGRAL_TYPE_P (etype)
+	  && TYPE_OVERFLOW_UNDEFINED (etype)
+	  && TYPE_PRECISION (comb->type) > TYPE_PRECISION (etype))
+	{
+	  /* Elements have the precision of COMB, so E sign-extends NAME.  */
+	  gcc_checking_assert (TYPE_PRECISION (type)
+			       == TYPE_PRECISION (comb->type));
+	  etype = comb->type;
+	  rhs1 = fold_convert (etype, rhs1);
+	  if (rhs2)
+	    rhs2 = fold_convert (etype, rhs2);
+	}
+
+      /* Expansions are cached per name and the precision/sign they are
+	 computed in.  */
+      std::pair<tree, unsigned> key
+	(name, (((unsigned) TYPE_PRECISION (etype) << 1)
+		| TYPE_UNSIGNED (etype)));
       name_expansion **slot = NULL;
       if (*cache)
-	slot = (*cache)->get (name);
+	slot = (*cache)->get (key);
       exp = slot ? *slot : NULL;
       if (!exp)
 	{
@@ -897,15 +940,13 @@ aff_combination_expand (aff_tree *comb ATTRIBUTE_UNUSED,
 	    case PLUS_EXPR:
 	    case MINUS_EXPR:
 	    case MULT_EXPR:
-	      if (!expr_to_aff_combination (&current, code, TREE_TYPE (name),
-					    gimple_assign_rhs1 (def),
-					    gimple_assign_rhs2 (def)))
+	      if (!expr_to_aff_combination (&current, code, etype,
+					    rhs1, rhs2))
 		continue;
 	      break;
 	    case NEGATE_EXPR:
 	    case BIT_NOT_EXPR:
-	      if (!expr_to_aff_combination (&current, code, TREE_TYPE (name),
-					    gimple_assign_rhs1 (def)))
+	      if (!expr_to_aff_combination (&current, code, etype, rhs1))
 		continue;
 	      break;
 	    CASE_CONVERT:
@@ -933,8 +974,8 @@ aff_combination_expand (aff_tree *comb ATTRIBUTE_UNUSED,
 	  ::new (static_cast<void *> (exp)) name_expansion ();
 	  exp->in_progress = 1;
 	  if (!*cache)
-	    *cache = new hash_map<tree, name_expansion *>;
-	  (*cache)->put (name, exp);
+	    *cache = new hash_map<name_expansion_hash_t, name_expansion *>;
+	  (*cache)->put (key, exp);
 	  aff_combination_expand (&current, cache);
 	  exp->expansion = current;
 	  exp->in_progress = 0;
@@ -974,7 +1015,7 @@ aff_combination_expand (aff_tree *comb ATTRIBUTE_UNUSED,
 
 void
 tree_to_aff_combination_expand (tree expr, tree type, aff_tree *comb,
-				hash_map<tree, name_expansion *> **cache)
+				name_expansion_cache_t *cache)
 {
   tree_to_aff_combination (expr, type, comb);
   aff_combination_expand (comb, cache);
@@ -984,7 +1025,8 @@ tree_to_aff_combination_expand (tree expr, tree type, aff_tree *comb,
    hash_map::traverse.  */
 
 bool
-free_name_expansion (tree const &, name_expansion **value, void *)
+free_name_expansion (const std::pair<tree, unsigned> &,
+		     name_expansion **value, void *)
 {
   (*value)->~name_expansion ();
   free (*value);
@@ -995,7 +1037,7 @@ free_name_expansion (tree const &, name_expansion **value, void *)
    tree_to_aff_combination_expand.  */
 
 void
-free_affine_expand_cache (hash_map<tree, name_expansion *> **cache)
+free_affine_expand_cache (name_expansion_cache_t *cache)
 {
   if (!*cache)
     return;
@@ -1090,13 +1132,10 @@ static void
 print_aff (FILE *file, aff_tree *val)
 {
   unsigned i;
-  signop sgn = TYPE_SIGN (val->type);
-  if (POINTER_TYPE_P (val->type))
-    sgn = SIGNED;
   fprintf (file, "{\n  type = ");
   print_generic_expr (file, val->type, TDF_VOPS|TDF_MEMSYMS);
   fprintf (file, "\n  offset = ");
-  print_dec (val->offset, file, sgn);
+  print_dec (val->offset, file, SIGNED);
   if (val->n > 0)
     {
       fprintf (file, "\n  elements = {\n");
@@ -1106,7 +1145,7 @@ print_aff (FILE *file, aff_tree *val)
 	  print_generic_expr (file, val->elts[i].val, TDF_VOPS|TDF_MEMSYMS);
 
 	  fprintf (file, " * ");
-	  print_dec (val->elts[i].coef, file, sgn);
+	  print_dec (val->elts[i].coef, file, SIGNED);
 	  if (i != val->n - 1)
 	    fprintf (file, ", \n");
 	}
@@ -1165,28 +1204,88 @@ get_inner_reference_aff (tree ref, aff_tree *addr, poly_widest_int *size)
 }
 
 /* Returns true if a region of size SIZE1 at position 0 and a region of
-   size SIZE2 at position DIFF cannot overlap.  */
+   size SIZE2 at position DIFF cannot overlap.  If DIFF is not constant,
+   bound it using value ranges of its elements obtained from QUERY,
+   or from the range query of the current function if QUERY is NULL.  */
 
 bool
 aff_comb_cannot_overlap_p (aff_tree *diff, const poly_widest_int &size1,
-			   const poly_widest_int &size2)
+			   const poly_widest_int &size2,
+			   range_query *query)
 {
-  /* Unless the difference is a constant, we fail.  */
-  if (diff->n != 0)
+  /* If the difference is a constant, check directly.  */
+  if (diff->n == 0)
+    {
+      if (!ordered_p (diff->offset, 0))
+	return false;
+
+      if (maybe_lt (diff->offset, 0))
+	{
+	  /* The second object is before the first one, we succeed if the last
+	     element of the second object is before the start of the first one.  */
+	  return known_le (diff->offset + size2, 0);
+	}
+      else
+	{
+	  /* We succeed if the second object starts after the first one ends.  */
+	  return known_le (size1, diff->offset);
+	}
+    }
+
+  if (diff->rest != NULL_TREE)
     return false;
 
-  if (!ordered_p (diff->offset, 0))
+  if (!query)
+    query = get_range_query (cfun);
+
+  poly_widest_int min_pos = diff->offset;
+  poly_widest_int max_pos = diff->offset;
+
+  for (unsigned i = 0; i < diff->n; i++)
+    {
+      tree val = diff->elts[i].val;
+      const widest_int &coef = diff->elts[i].coef;
+      if (coef == 0)
+	continue;
+
+      tree val_type = TREE_TYPE (val);
+      if (!INTEGRAL_TYPE_P (val_type))
+	return false;
+
+      int_range_max vr;
+      if (!query->range_of_expr (vr, val) || vr.undefined_p ())
+	return false;
+
+      widest_int min_val = widest_int::from (vr.lower_bound (),
+					     TYPE_SIGN (val_type));
+      widest_int max_val = widest_int::from (vr.upper_bound (),
+					     TYPE_SIGN (val_type));
+
+      if (coef > 0)
+	{
+	  min_pos += coef * min_val;
+	  max_pos += coef * max_val;
+	}
+      else
+	{
+	  min_pos += coef * max_val;
+	  max_pos += coef * min_val;
+	}
+    }
+
+  unsigned prec = TYPE_PRECISION (diff->type);
+  poly_widest_int min_limit = widest_int::from (wi::min_value (prec, SIGNED),
+						SIGNED);
+  poly_widest_int max_limit = widest_int::from (wi::max_value (prec, SIGNED),
+						SIGNED);
+  if (maybe_lt (min_pos, min_limit)
+      || maybe_gt (max_pos, max_limit))
     return false;
 
-  if (maybe_lt (diff->offset, 0))
-    {
-      /* The second object is before the first one, we succeed if the last
-	 element of the second object is before the start of the first one.  */
-      return known_le (diff->offset + size2, 0);
-    }
-  else
-    {
-      /* We succeed if the second object starts after the first one ends.  */
-      return known_le (size1, diff->offset);
-    }
+  if (known_ge (min_pos, 0))
+    return known_le (size1, min_pos);
+  else if (known_le (max_pos, 0))
+    return known_le (max_pos + size2, 0);
+
+  return false;
 }

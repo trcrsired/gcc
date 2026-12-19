@@ -134,11 +134,12 @@ along with GCC; see the file COPYING3.  If not see
 #define m_PANTHERLAKE (HOST_WIDE_INT_1U<<PROCESSOR_PANTHERLAKE)
 #define m_DIAMONDRAPIDS (HOST_WIDE_INT_1U<<PROCESSOR_DIAMONDRAPIDS)
 #define m_NOVALAKE (HOST_WIDE_INT_1U<<PROCESSOR_NOVALAKE)
+#define m_CORALRAPIDS (HOST_WIDE_INT_1U<<PROCESSOR_CORALRAPIDS)
 #define m_CORE_AVX512 (m_SKYLAKE_AVX512 | m_CANNONLAKE \
 		       | m_ICELAKE_CLIENT | m_ICELAKE_SERVER | m_CASCADELAKE \
 		       | m_TIGERLAKE | m_COOPERLAKE | m_SAPPHIRERAPIDS \
 		       | m_ROCKETLAKE | m_GRANITERAPIDS | m_GRANITERAPIDS_D \
-		       | m_DIAMONDRAPIDS)
+		       | m_DIAMONDRAPIDS | m_CORALRAPIDS)
 #define m_CORE_AVX2 (m_HASWELL | m_SKYLAKE | m_CORE_AVX512)
 #define m_CORE_ALL (m_CORE2 | m_NEHALEM  | m_SANDYBRIDGE | m_CORE_AVX2)
 #define m_CORE_HYBRID (m_ALDERLAKE | m_ARROWLAKE | m_ARROWLAKE_S \
@@ -278,7 +279,15 @@ static struct ix86_target_opts isa2_opts[] =
   { "-mavx512bmm",	OPTION_MASK_ISA2_AVX512BMM },
   { "-mavx10v2aux",	OPTION_MASK_ISA2_AVX10V2AUX },
   { "-macev1",		OPTION_MASK_ISA2_ACEV1 },
-  { "-mavx10v1aux",	OPTION_MASK_ISA2_AVX10V1AUX }
+  { "-mavx10v1aux",	OPTION_MASK_ISA2_AVX10V1AUX },
+  { "-mavx10.3",	OPTION_MASK_ISA2_AVX10_3 },
+  { "-mavx10bmm",	OPTION_MASK_ISA2_AVX10BMM },
+  { "-macev2",		OPTION_MASK_ISA2_ACEV2 },
+  { "-maceopfp16",	OPTION_MASK_ISA2_ACEOPFP16 },
+  { "-maceopfp32",	OPTION_MASK_ISA2_ACEOPFP32 },
+  { "-maceopfp64",	OPTION_MASK_ISA2_ACEOPFP64 },
+  { "-mavx10vpmldsabflydq", OPTION_MASK_ISA2_AVX10VPMLDSABFLYDQ },
+  { "-muserdoitm",	OPTION_MASK_ISA2_USER_DOITM }
 };
 static struct ix86_target_opts isa_opts[] =
 {
@@ -720,14 +729,11 @@ ix86_function_specific_save (struct cl_target_option *ptr,
   ptr->x_ix86_arch_string = opts->x_ix86_arch_string;
   ptr->x_ix86_tune_string = opts->x_ix86_tune_string;
   ptr->x_ix86_asm_dialect = opts->x_ix86_asm_dialect;
-  ptr->x_ix86_branch_cost = opts->x_ix86_branch_cost;
   ptr->x_ix86_dump_tunes = opts->x_ix86_dump_tunes;
-  ptr->x_ix86_force_align_arg_pointer = opts->x_ix86_force_align_arg_pointer;
   ptr->x_ix86_force_drap = opts->x_ix86_force_drap;
   ptr->x_ix86_recip_name = opts->x_ix86_recip_name;
   ptr->x_ix86_section_threshold = opts->x_ix86_section_threshold;
   ptr->x_ix86_sse2avx = opts->x_ix86_sse2avx;
-  ptr->x_ix86_stack_protector_guard = opts->x_ix86_stack_protector_guard;
   ptr->x_ix86_stringop_alg = opts->x_ix86_stringop_alg;
   ptr->x_ix86_tls_dialect = opts->x_ix86_tls_dialect;
   ptr->x_ix86_tune_ctrl_string = opts->x_ix86_tune_ctrl_string;
@@ -803,6 +809,7 @@ static const struct processor_costs *processor_cost_table[] =
   &alderlake_cost,	/* PROCESSOR_PANTHERLAKE.	*/
   &icelake_cost,	/* PROCESSOR_DIAMONDRAPIDS.	*/
   &alderlake_cost,	/* PROCESSOR_NOVALAKE.		*/
+  &icelake_cost,	/* PROCESSOR_CORALRAPIDS.	*/
   &alderlake_cost,	/* PROCESSOR_INTEL.		*/
   &lujiazui_cost,	/* PROCESSOR_LUJIAZUI.		*/
   &yongfeng_cost,	/* PROCESSOR_YONGFENG.		*/
@@ -869,14 +876,11 @@ ix86_function_specific_restore (struct gcc_options *opts,
   opts->x_ix86_arch_string = ptr->x_ix86_arch_string;
   opts->x_ix86_tune_string = ptr->x_ix86_tune_string;
   opts->x_ix86_asm_dialect = ptr->x_ix86_asm_dialect;
-  opts->x_ix86_branch_cost = ptr->x_ix86_branch_cost;
   opts->x_ix86_dump_tunes = ptr->x_ix86_dump_tunes;
-  opts->x_ix86_force_align_arg_pointer = ptr->x_ix86_force_align_arg_pointer;
   opts->x_ix86_force_drap = ptr->x_ix86_force_drap;
   opts->x_ix86_recip_name = ptr->x_ix86_recip_name;
   opts->x_ix86_section_threshold = ptr->x_ix86_section_threshold;
   opts->x_ix86_sse2avx = ptr->x_ix86_sse2avx;
-  opts->x_ix86_stack_protector_guard = ptr->x_ix86_stack_protector_guard;
   opts->x_ix86_stringop_alg = ptr->x_ix86_stringop_alg;
   opts->x_ix86_tls_dialect = ptr->x_ix86_tls_dialect;
   opts->x_ix86_tune_ctrl_string = ptr->x_ix86_tune_ctrl_string;
@@ -1146,6 +1150,14 @@ ix86_valid_target_attribute_inner_p (tree fndecl, tree args, char *p_strings[],
     IX86_ATTR_ISA ("avx10v2aux", OPT_mavx10v2aux),
     IX86_ATTR_ISA ("acev1", OPT_macev1),
     IX86_ATTR_ISA ("avx10v1aux", OPT_mavx10v1aux),
+    IX86_ATTR_ISA ("avx10.3", OPT_mavx10_3),
+    IX86_ATTR_ISA ("avx10bmm", OPT_mavx10bmm),
+    IX86_ATTR_ISA ("acev2", OPT_macev2),
+    IX86_ATTR_ISA ("aceopfp16", OPT_maceopfp16),
+    IX86_ATTR_ISA ("aceopfp32", OPT_maceopfp32),
+    IX86_ATTR_ISA ("aceopfp64", OPT_maceopfp64),
+    IX86_ATTR_ISA ("avx10vpmldsabflydq", OPT_mavx10vpmldsabflydq),
+    IX86_ATTR_ISA ("userdoitm", OPT_muserdoitm),
 
     /* enum options */
     IX86_ATTR_ENUM ("fpmath=",	OPT_mfpmath_),
@@ -4228,7 +4240,7 @@ ix86_handle_call_saved_registers_attribute (tree *node, tree name, tree,
       /* Disallow no_callee_saved_registers and no_caller_saved_registers
 	 attributes.  */
       attr1 = "preserve_none";
-      if (lookup_attribute ("no_callee_saved_registers",
+      if (lookup_attribute ("no_caller_saved_registers",
 			    TYPE_ATTRIBUTES (*node)))
 	attr2 = "no_caller_saved_registers";
       else if (lookup_attribute ("no_callee_saved_registers",

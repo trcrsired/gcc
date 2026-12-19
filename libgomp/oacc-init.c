@@ -148,7 +148,7 @@ resolve_device (acc_device_t d, bool fail_is_error)
 	if (goacc_device_type)
 	  {
 	    /* Lookup the named device.  */
-	    while (known_device_type_p (++d))
+	    while (known_device_type_p (/* ++d */ d = (acc_device_t) (d + 1)))
 	      if (dispatchers[d]
 		  && !strcasecmp (goacc_device_type,
 				  get_openacc_name (dispatchers[d]->name))
@@ -172,7 +172,7 @@ resolve_device (acc_device_t d, bool fail_is_error)
 
     case acc_device_not_host:
       /* Find the first available device after acc_device_not_host.  */
-      while (known_device_type_p (++d))
+      while (known_device_type_p (/* ++d */ d = (acc_device_t) (d + 1)))
 	if (dispatchers[d] && dispatchers[d]->get_num_devices_func () > 0)
 	  goto found;
       if (d_arg == acc_device_default)
@@ -480,7 +480,8 @@ acc_shutdown_1 (acc_device_t d, int dev_num)
 static struct goacc_thread *
 goacc_new_thread (void)
 {
-  struct goacc_thread *thr = gomp_malloc (sizeof (struct goacc_thread));
+  struct goacc_thread *thr
+    = (struct goacc_thread *) gomp_malloc (sizeof (struct goacc_thread));
 
 #if defined HAVE_TLS || defined USE_EMUTLS
   goacc_tls_data = thr;
@@ -501,7 +502,7 @@ goacc_new_thread (void)
 static void
 goacc_destroy_thread (void *data)
 {
-  struct goacc_thread *thr = data, *walk, *prev;
+  struct goacc_thread *thr = (struct goacc_thread *) data, *walk, *prev;
 
   gomp_mutex_lock (&goacc_thread_lock);
 
@@ -937,8 +938,10 @@ acc_set_device_num (int ord, acc_device_t d)
 }
 
 static union goacc_property_value
-get_property_any (int ord, acc_device_t d, acc_device_property_t prop)
+get_property_any (int ord, acc_device_t d, acc_device_property_t prop_)
 {
+  enum goacc_property prop = (enum goacc_property) prop_;
+
   goacc_lazy_initialize ();
   struct goacc_thread *thr = goacc_thread ();
 

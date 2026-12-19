@@ -1,8 +1,7 @@
 // -*- C++ -*-
-// { dg-options "-ltbb" }
 // { dg-do run { target c++17 } }
 // { dg-timeout-factor 4 }
-// { dg-require-effective-target tbb_backend }
+// { dg-add-options pstl }
 
 //===-- find_end.pass.cpp -------------------------------------------------===//
 //
@@ -32,12 +31,12 @@ struct test_find
     defined(_PSTL_ICC_16_VC14_TEST_SIMD_LAMBDA_DEBUG_32_BROKEN) //dummy specialization by policy type, in case of broken configuration
     template <typename Iterator, typename Value>
     void
-    operator()(__pstl::execution::unsequenced_policy, Iterator first, Iterator last, Value value)
+    operator()(std::execution::unsequenced_policy, Iterator first, Iterator last, Value value)
     {
     }
     template <typename Iterator, typename Value>
     void
-    operator()(__pstl::execution::parallel_unsequenced_policy, Iterator first, Iterator last, Value value)
+    operator()(std::execution::parallel_unsequenced_policy, Iterator first, Iterator last, Value value)
     {
     }
 #endif

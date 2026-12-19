@@ -378,11 +378,16 @@ __mulvDI3 (DWtype u, DWtype v)
 
 
 /* Unless shift functions are defined with full ANSI prototypes,
-   parameter b will be promoted to int if shift_count_type is smaller than an int.  */
+   parameter b will be promoted to int if shift_count_type is smaller than an int.
+
+   Always truncate the shift count b to the width of the double-word type,
+   since callers may rely on shift operations truncating it when
+   SHIFT_COUNT_TRUNCATED is nonzero.  */
 #ifdef L_lshrdi3
 DWtype
 __lshrdi3 (DWtype u, shift_count_type b)
 {
+  b &= 2 * W_TYPE_SIZE - 1;
   if (b == 0)
     return u;
 
@@ -411,6 +416,7 @@ __lshrdi3 (DWtype u, shift_count_type b)
 DWtype
 __ashldi3 (DWtype u, shift_count_type b)
 {
+  b &= 2 * W_TYPE_SIZE - 1;
   if (b == 0)
     return u;
 
@@ -439,6 +445,7 @@ __ashldi3 (DWtype u, shift_count_type b)
 DWtype
 __ashrdi3 (DWtype u, shift_count_type b)
 {
+  b &= 2 * W_TYPE_SIZE - 1;
   if (b == 0)
     return u;
 
@@ -2978,7 +2985,90 @@ __eprintf (const char *string, const char *expression,
 
 #endif
 #endif
+
+#if defined (L__gcc_ltoa) || defined (L__gcc_ultoa)
 
+/* Buffer should be able to hold all the digits of the max unsigned long and
+   the null terminator.  Compute buffer's size as follows:
+
+   b = size of long in bits
+
+   ceil(log_10(2^b - 1)) + 1 <=
+   ceil(log_10(2^b)) + 1 =
+   floor(log_10(2^b)) + 2 =
+   floor(b * log_10(2)) + 2 <=
+   floor(b * 0.302) + 2
+
+   For example for b = 32, this evaluates to 11.  For b = 64, this evaluates to
+   21.  Both of those are the optimal buffer sizes.  */
+#define BUF_SIZE (__LONG_WIDTH__ * 302 / 1000 + 2)
+
+/* Helper for __gcc_(u)ltoa.  */
+
+__attribute__ ((always_inline))
+static inline unsigned int
+__gcc_ultoa_1(char *str, long unsigned int val)
+{
+  char buf[BUF_SIZE];
+
+  buf[BUF_SIZE - 1] = '\0';
+  char *p = &buf[BUF_SIZE - 1];
+  do
+    {
+      *--p = '0' + (val % 10);
+      val /= 10;
+    }
+  while (val > 0);
+
+  unsigned int written = (&buf[BUF_SIZE - 1] - p) + 1;
+
+  /* Do not use memcpy.  Let the compiler decide if memcpy can be used on the
+     target.  If it can, the compiler will optimize this.  */
+  for (unsigned int i = 0; i < written; i++)
+    str[i] = p[i];
+
+  return written - 1; /* We're not counting the null terminator.  */
+}
+
+#endif
+
+#ifdef L__gcc_ltoa
+
+/* Convert VAL into a string and write it into STR.  Return the number
+   of written characters.  Null-terminate the string.  */
+
+__attribute__ ((nonnull(1), nothrow))
+unsigned int
+__gcc_ltoa (char *str, long int val)
+{
+  unsigned long int uval;
+  if (val < 0)
+    {
+      uval = -(unsigned long) val;
+      *str = '-';
+      str++;
+    }
+  else
+    uval = val;
+
+  return __gcc_ultoa_1 (str, uval) + (val < 0);
+}
+
+#endif
+
+#ifdef L__gcc_ultoa
+
+/* Convert VAL into a string and write it into STR.  Return the number
+   of written characters.  Null-terminate the string.  */
+
+__attribute__ ((nonnull(1), nothrow))
+unsigned int
+__gcc_ultoa (char *str, unsigned long int val)
+{
+  return __gcc_ultoa_1 (str, val);
+}
+
+#endif
 
 #ifdef L_clear_cache
 /* Clear part of an instruction cache.  */

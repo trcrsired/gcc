@@ -442,18 +442,7 @@ get_initial_register_offset (int from, int to)
 	    }
 	}
 
-  /* If the requested register combination was not found,
-     try a different more simple combination.  */
-  if (from == ARG_POINTER_REGNUM)
-    return get_initial_register_offset (HARD_FRAME_POINTER_REGNUM, to);
-  else if (to == ARG_POINTER_REGNUM)
-    return get_initial_register_offset (from, HARD_FRAME_POINTER_REGNUM);
-  else if (from == HARD_FRAME_POINTER_REGNUM)
-    return get_initial_register_offset (FRAME_POINTER_REGNUM, to);
-  else if (to == HARD_FRAME_POINTER_REGNUM)
-    return get_initial_register_offset (from, FRAME_POINTER_REGNUM);
-  else
-    return 0;
+  return 0;
 }
 
 /* Return true if the use of X+OFFSET as an address in a MEM with SIZE
@@ -1243,10 +1232,12 @@ reg_set_p (const_rtx reg, const_rtx uncast_insn)
 
   /* After delay slot handling, call and branch insns might be in a
      sequence.  Check all the elements there.  */
-  if (INSN_P (insn) && GET_CODE (PATTERN (insn)) == SEQUENCE)
+  rtx_sequence *seq;
+  if (INSN_P (insn)
+      && (seq = dyn_cast <rtx_sequence *> (PATTERN (insn))))
     {
-      for (int i = 0; i < XVECLEN (PATTERN (insn), 0); ++i)
-	if (reg_set_p (reg, XVECEXP (PATTERN (insn), 0, i)))
+      for (int i = 0; i < seq->len (); ++i)
+	if (reg_set_p (reg, seq->element (i)))
 	  return true;
 
       return false;
@@ -1254,12 +1245,13 @@ reg_set_p (const_rtx reg, const_rtx uncast_insn)
 
   /* We can be passed an insn or part of one.  If we are passed an insn,
      check if a side-effect of the insn clobbers REG.  */
+  auto call = dyn_cast<const rtx_call_insn *> (insn);
   if (INSN_P (insn)
       && (FIND_REG_INC_NOTE (insn, reg)
-	  || (CALL_P (insn)
+	  || (call
 	      && ((REG_P (reg)
 		   && REGNO (reg) < FIRST_PSEUDO_REGISTER
-		   && (insn_callee_abi (insn)
+		   && (insn_callee_abi (call)
 		       .clobbers_reg_p (GET_MODE (reg), REGNO (reg))))
 		  || MEM_P (reg)
 		  || find_reg_fusage (insn, CLOBBER, reg)))))
@@ -1371,8 +1363,9 @@ modified_in_p (const_rtx x, const_rtx insn)
 	return true;
       if (MEM_READONLY_P (x))
 	return false;
-      if (memory_modified_in_insn_p (x, insn))
-	return true;
+      if (const rtx_insn *mem_insn = dyn_cast<const rtx_insn *> (insn))
+	if (memory_modified_in_insn_p (x, mem_insn))
+	  return true;
       return false;
 
     case REG:
@@ -1516,8 +1509,9 @@ find_all_hard_reg_sets (const rtx_insn *insn, HARD_REG_SET *pset, bool implicit)
 
   CLEAR_HARD_REG_SET (*pset);
   note_stores (insn, record_hard_reg_sets, pset);
-  if (CALL_P (insn) && implicit)
-    *pset |= insn_callee_abi (insn).full_reg_clobbers ();
+  auto call = dyn_cast<const rtx_call_insn *> (insn);
+  if (call && implicit)
+    *pset |= insn_callee_abi (call).full_reg_clobbers ();
   for (link = REG_NOTES (insn); link; link = XEXP (link, 1))
     if (REG_NOTE_KIND (link) == REG_INC)
       record_hard_reg_sets (XEXP (link, 0), NULL, pset);
@@ -1569,10 +1563,17 @@ single_set_2 (const rtx_insn *insn, const_rtx pat)
 		  return false;
 		if (df_note)
 		  return !!find_reg_note (insn, REG_UNUSED, dest);
-		return (REG_P (dest)
-			&& !HARD_REGISTER_P (dest)
-			&& REGNO (dest) < df->regs_inited
-			&& DF_REG_USE_COUNT (REGNO (dest)) == 0);
+		if (!REG_P (dest)
+		    || HARD_REGISTER_P (dest)
+		    || REGNO (dest) >= df->regs_inited)
+		  return false;
+		/* Uses in debug insns do not make the SET live.  */
+		for (df_ref use = DF_REG_USE_CHAIN (REGNO (dest)); use;
+		     use = DF_REF_NEXT_REG (use))
+		  if (DF_REF_IS_ARTIFICIAL (use)
+		      || !DEBUG_INSN_P (DF_REF_INSN (use)))
+		    return false;
+		return true;
 	      };
 	      if (!set_verified)
 		{
@@ -1989,8 +1990,8 @@ void
 note_stores (const rtx_insn *insn,
 	     void (*fun) (rtx, const_rtx, void *), void *data)
 {
-  if (CALL_P (insn))
-    for (rtx link = CALL_INSN_FUNCTION_USAGE (insn);
+  if (auto call = dyn_cast<const rtx_call_insn *> (insn))
+    for (rtx link = CALL_INSN_FUNCTION_USAGE (call);
 	 link; link = XEXP (link, 1))
       if (GET_CODE (XEXP (link, 0)) == CLOBBER)
 	note_pattern_stores (XEXP (link, 0), fun, data);
@@ -2312,7 +2313,7 @@ rtx_properties::try_to_add_pattern (const_rtx pat)
 void
 rtx_properties::try_to_add_insn (const rtx_insn *insn, bool include_notes)
 {
-  if (CALL_P (insn))
+  if (auto call = dyn_cast<const rtx_call_insn *> (insn))
     {
       /* Non-const functions can read from global registers.  Impure
 	 functions can also set them.
@@ -2321,10 +2322,10 @@ rtx_properties::try_to_add_insn (const rtx_insn *insn, bool include_notes)
 	 a fixed-form clobber of register R could come before a real set
 	 of register R.  */
       if (!hard_reg_set_empty_p (global_reg_set)
-	  && !RTL_CONST_CALL_P (insn))
+	  && !RTL_CONST_CALL_P (call))
 	{
 	  unsigned int flags = rtx_obj_flags::IS_READ;
-	  if (!RTL_PURE_CALL_P (insn))
+	  if (!RTL_PURE_CALL_P (call))
 	    flags |= rtx_obj_flags::IS_WRITE;
 	  for (unsigned int regno = 0; regno < FIRST_PSEUDO_REGISTER; ++regno)
 	    /* As a special case, the stack pointer is invariant across calls
@@ -2339,21 +2340,21 @@ rtx_properties::try_to_add_insn (const rtx_insn *insn, bool include_notes)
       /* Untyped calls implicitly set all function value registers.
 	 Again, we add them first in case the main pattern contains
 	 a fixed-form clobber.  */
-      if (find_reg_note (insn, REG_UNTYPED_CALL, NULL_RTX))
+      if (find_reg_note (call, REG_UNTYPED_CALL, NULL_RTX))
 	for (unsigned int regno = 0; regno < FIRST_PSEUDO_REGISTER; ++regno)
 	  if (targetm.calls.function_value_regno_p (regno)
 	      && ref_iter != ref_end)
 	    *ref_iter++ = rtx_obj_reference (regno, rtx_obj_flags::IS_WRITE,
 					     reg_raw_mode[regno], 0);
-      if (ref_iter != ref_end && !RTL_CONST_CALL_P (insn))
+      if (ref_iter != ref_end && !RTL_CONST_CALL_P (call))
 	{
 	  auto mem_flags = rtx_obj_flags::IS_READ;
-	  if (!RTL_PURE_CALL_P (insn))
+	  if (!RTL_PURE_CALL_P (call))
 	    mem_flags |= rtx_obj_flags::IS_WRITE;
 	  *ref_iter++ = rtx_obj_reference (MEM_REGNO, mem_flags, BLKmode);
 	}
-      try_to_add_pattern (PATTERN (insn));
-      for (rtx link = CALL_INSN_FUNCTION_USAGE (insn); link;
+      try_to_add_pattern (PATTERN (call));
+      for (rtx link = CALL_INSN_FUNCTION_USAGE (call); link;
 	   link = XEXP (link, 1))
 	{
 	  rtx x = XEXP (link, 0);
@@ -2631,7 +2632,8 @@ find_reg_fusage (const rtx_insn *insn, enum rtx_code code, const_rtx datum)
 {
   /* If it's not a CALL_INSN, it can't possibly have a
      CALL_INSN_FUNCTION_USAGE field, so don't bother checking.  */
-  if (!CALL_P (insn))
+  auto call = dyn_cast<const rtx_call_insn *> (insn);
+  if (!call)
     return false;
 
   gcc_assert (datum);
@@ -2640,7 +2642,7 @@ find_reg_fusage (const rtx_insn *insn, enum rtx_code code, const_rtx datum)
     {
       rtx link;
 
-      for (link = CALL_INSN_FUNCTION_USAGE (insn);
+      for (link = CALL_INSN_FUNCTION_USAGE (call);
 	   link;
 	   link = XEXP (link, 1))
 	if (GET_CODE (XEXP (link, 0)) == code
@@ -2660,7 +2662,7 @@ find_reg_fusage (const rtx_insn *insn, enum rtx_code code, const_rtx datum)
 	  unsigned int i;
 
 	  for (i = regno; i < end_regno; i++)
-	    if (find_regno_fusage (insn, code, i))
+	    if (find_regno_fusage (call, code, i))
 	      return true;
 	}
     }
@@ -2679,11 +2681,11 @@ find_regno_fusage (const rtx_insn *insn, enum rtx_code code, unsigned int regno)
   /* CALL_INSN_FUNCTION_USAGE information cannot contain references
      to pseudo registers, so don't bother checking.  */
 
-  if (regno >= FIRST_PSEUDO_REGISTER
-      || !CALL_P (insn) )
+  auto call = dyn_cast<const rtx_call_insn *> (insn);
+  if (regno >= FIRST_PSEUDO_REGISTER || !call)
     return false;
 
-  for (link = CALL_INSN_FUNCTION_USAGE (insn); link; link = XEXP (link, 1))
+  for (link = CALL_INSN_FUNCTION_USAGE (call); link; link = XEXP (link, 1))
     {
       rtx op, reg;
 
@@ -3451,8 +3453,9 @@ replace_label (rtx *loc, rtx_insn *old_label, rtx_insn *new_label,
   /* If this is a JUMP_INSN, then we also need to fix the JUMP_LABEL
      field.  This is not handled by the iterator because it doesn't
      handle unprinted ('0') fields.  */
-  if (JUMP_P (x) && JUMP_LABEL (x) == old_label)
-    JUMP_LABEL (x) = new_label;
+  auto jump = dyn_cast<rtx_jump_insn *> (x);
+  if (jump && JUMP_LABEL (jump) == old_label)
+    JUMP_LABEL (jump) = new_label;
 
   subrtx_ptr_iterator::array_type array;
   FOR_EACH_SUBRTX_PTR (iter, array, loc, ALL)
@@ -3600,13 +3603,14 @@ verify_jump_tables (void)
 	}
       else if (JUMP_P (insn))
 	jumps.safe_push (insn);
-      else if (NONDEBUG_INSN_P (insn) && GET_CODE (PATTERN (insn)) == SEQUENCE)
-	for (int i = 0; i < XVECLEN (PATTERN (insn), 0); ++i)
-	  {
-	    rtx_insn *part = as_a<rtx_insn *> (XVECEXP (PATTERN (insn), 0, i));
-	    if (JUMP_P (part))
-	      jumps.safe_push (part);
-	  }
+      else if (NONDEBUG_INSN_P (insn))
+	if (rtx_sequence *seq = dyn_cast <rtx_sequence *> (PATTERN (insn)))
+	  for (int i = 0; i < seq->len (); ++i)
+	    {
+	      rtx_insn *part = seq->insn (i);
+	      if (JUMP_P (part))
+		jumps.safe_push (part);
+	    }
     }
 
   for (rtx_jump_table_data *table : tables)
@@ -4547,7 +4551,7 @@ parms_set (rtx x, const_rtx pat ATTRIBUTE_UNUSED, void *data)
    to the outer function is passed down as a parameter).
    Do not skip BOUNDARY.  */
 rtx_insn *
-find_first_parameter_load (rtx_insn *call_insn, rtx_insn *boundary)
+find_first_parameter_load (rtx_call_insn *call_insn, rtx_insn *boundary)
 {
   struct parms_set_data parm;
   rtx p;

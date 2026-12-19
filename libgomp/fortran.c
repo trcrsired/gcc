@@ -126,7 +126,7 @@ void
 gomp_init_lock__30 (omp_lock_arg_t lock)
 {
 #ifndef OMP_LOCK_DIRECT
-  omp_lock_arg (lock) = malloc (sizeof (omp_lock_t));
+  omp_lock_arg (lock) = (omp_lock_t *) malloc (sizeof (omp_lock_t));
 #endif
   gomp_init_lock_30 (omp_lock_arg (lock));
 }
@@ -135,7 +135,7 @@ void
 gomp_init_nest_lock__30 (omp_nest_lock_arg_t lock)
 {
 #ifndef OMP_NEST_LOCK_DIRECT
-  omp_nest_lock_arg (lock) = malloc (sizeof (omp_nest_lock_t));
+  omp_nest_lock_arg (lock) = (omp_nest_lock_t *) malloc (sizeof (omp_nest_lock_t));
 #endif
   gomp_init_nest_lock_30 (omp_nest_lock_arg (lock));
 }
@@ -201,7 +201,7 @@ void
 gomp_init_lock__25 (omp_lock_25_arg_t lock)
 {
 #ifndef OMP_LOCK_25_DIRECT
-  omp_lock_25_arg (lock) = malloc (sizeof (omp_lock_25_t));
+  omp_lock_25_arg (lock) = (omp_lock_25_t *) malloc (sizeof (omp_lock_25_t));
 #endif
   gomp_init_lock_25 (omp_lock_25_arg (lock));
 }
@@ -210,7 +210,7 @@ void
 gomp_init_nest_lock__25 (omp_nest_lock_25_arg_t lock)
 {
 #ifndef OMP_NEST_LOCK_25_DIRECT
-  omp_nest_lock_25_arg (lock) = malloc (sizeof (omp_nest_lock_25_t));
+  omp_nest_lock_25_arg (lock) = (omp_nest_lock_25_t *) malloc (sizeof (omp_nest_lock_25_t));
 #endif
   gomp_init_nest_lock_25 (omp_nest_lock_25_arg (lock));
 }
@@ -378,13 +378,13 @@ omp_get_wtime_ (void)
 void
 omp_set_schedule_ (const int32_t *kind, const int32_t *chunk_size)
 {
-  omp_set_schedule (*kind, *chunk_size);
+  omp_set_schedule ((omp_sched_t) *kind, *chunk_size);
 }
 
 void
 omp_set_schedule_8_ (const int32_t *kind, const int64_t *chunk_size)
 {
-  omp_set_schedule (*kind, TO_INT (*chunk_size));
+  omp_set_schedule ((omp_sched_t) *kind, TO_INT (*chunk_size));
 }
 
 void
@@ -695,7 +695,7 @@ omp_display_affinity_ (const char *format, size_t format_len)
   char buf[512];
   if (format_len)
     {
-      fmt = format_len < 256 ? fmt_buf : gomp_malloc (format_len + 1);
+      fmt = format_len < 256 ? fmt_buf : (char *) gomp_malloc (format_len + 1);
       memcpy (fmt, format, format_len);
       fmt[format_len] = '\0';
     }
@@ -711,7 +711,7 @@ omp_display_affinity_ (const char *format, size_t format_len)
     }
   else
     {
-      char *b = gomp_malloc (ret + 1);
+      char *b = (char *) gomp_malloc (ret + 1);
       gomp_display_affinity (buf, sizeof buf,
 			     format_len ? fmt : gomp_affinity_format_var,
 			     gomp_thread_self (), &thr->ts, thr->place);
@@ -730,7 +730,7 @@ omp_capture_affinity_ (char *buffer, const char *format,
   char *fmt = NULL, fmt_buf[256];
   if (format_len)
     {
-      fmt = format_len < 256 ? fmt_buf : gomp_malloc (format_len + 1);
+      fmt = format_len < 256 ? fmt_buf : (char *) gomp_malloc (format_len + 1);
       memcpy (fmt, format, format_len);
       fmt[format_len] = '\0';
     }
@@ -749,13 +749,13 @@ omp_capture_affinity_ (char *buffer, const char *format,
 int32_t
 omp_pause_resource_ (const int32_t *kind, const int32_t *device_num)
 {
-  return omp_pause_resource (*kind, *device_num);
+  return omp_pause_resource ((omp_pause_resource_t) *kind, *device_num);
 }
 
 int32_t
 omp_pause_resource_all_ (const int32_t *kind)
 {
-  return omp_pause_resource_all (*kind);
+  return omp_pause_resource_all ((omp_pause_resource_t) *kind);
 }
 
 intptr_t
@@ -833,7 +833,7 @@ int
 omp_get_device_from_uid_ (const char *uid, size_t uid_len)
 {
 #ifndef LIBGOMP_OFFLOADED_ONLY
-  char *str = __builtin_alloca ((uid_len + 1) * sizeof (char));
+  char *str = (char *) __builtin_alloca ((uid_len + 1) * sizeof (char));
   memcpy (str, uid, uid_len * sizeof (char));
   str[uid_len] = '\0';
   return omp_get_device_from_uid (str);
@@ -877,8 +877,9 @@ omp_get_supported_active_league_dims_ (int *device_num, int *native_support)
 }
 
 size_t
-omp_get_gprivate_limit_ (int device_num, int access_group, bool present_agrp)
+omp_get_gprivate_limit_ (int device_num, int access_group_, bool present_agrp)
 {
+  omp_access_t access_group = (omp_access_t) access_group_;
   if (!present_agrp)
     access_group = omp_access_cgroup;
   return omp_get_gprivate_limit (device_num, access_group);

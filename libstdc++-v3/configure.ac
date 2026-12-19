@@ -24,10 +24,7 @@ AM_ENABLE_MULTILIB(, ..)
 #
 # Also, if v3 is being configured as part of a cross compiler, the top-level
 # configure script will pass the "real" host as $with_cross_host.
-#
-# Do not delete or change the following two lines.  For why, see
-# http://gcc.gnu.org/ml/libstdc++/2003-07/msg00451.html
-AC_CANONICAL_SYSTEM
+AC_CANONICAL_TARGET
 target_alias=${target_alias-$host_alias}
 
 # Handy for debugging:
@@ -67,7 +64,7 @@ if test "x$with_headers" = "xno"; then
 fi
 ])
 
-# Sets up automake.  Must come after AC_CANONICAL_SYSTEM.  Each of the
+# Sets up automake.  Must come after AC_CANONICAL_TARGET.  Each of the
 # following is magically included in AUTOMAKE_OPTIONS in each Makefile.am.
 #  1.x:  minimum required version
 #  no-define:  PACKAGE and VERSION will not be #define'd in config.h (a bunch
@@ -198,6 +195,7 @@ GLIBCXX_ENABLE_EXTERN_TEMPLATE([yes])
 GLIBCXX_ENABLE_PYTHON
 GLIBCXX_ENABLE_WERROR([no])
 GLIBCXX_ENABLE_VTABLE_VERIFY([no])
+GLIBCXX_ENABLE_PBDS([yes])
 
 # Checks for operating systems support that doesn't require linking.
 GLIBCXX_CHECK_STDIO_PROTO
@@ -665,6 +663,9 @@ GLIBCXX_CHECK_DEBUGGING
 
 # For std::print
 GLIBCXX_CHECK_STDIO_LOCKING
+
+# For atomic::compare_exchange
+GLIBCXX_FORCE_ATOMIC_CMPXCHG_COMPAT
 
 # Define documentation rules conditionally.
 

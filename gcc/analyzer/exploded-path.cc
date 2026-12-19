@@ -97,6 +97,32 @@ exploded_path::get_final_enode () const
   return m_elements.back ().m_eedge->m_dest;
 }
 
+/* Walk backwards along this epath, finding the first enode with a
+   useful location that's in the same function/stack depth as the final
+   enode in the path.  */
+
+exploded_node *
+exploded_path::get_final_enode_with_useful_location () const
+{
+  gcc_assert (m_elements.size () > 0);
+  exploded_node *final_enode = get_final_enode ();
+  if (useful_location_p (final_enode->get_location ()))
+    return final_enode;
+  for (int i = m_elements.size () - 1; i >= 0; --i)
+    {
+      const element_t *element = &m_elements[i];
+      const exploded_edge *eedge = element->m_eedge;
+      exploded_node *enode = eedge->m_src;
+      if (enode->get_function () != final_enode->get_function ())
+	return nullptr;
+      if (enode->get_stack_depth () != final_enode->get_stack_depth ())
+	return nullptr;
+      if (useful_location_p (enode->get_location ()))
+	return enode;
+    }
+  return nullptr;
+}
+
 /* Check state along this path, returning true if it is feasible.
    If OUT is non-NULL, and the path is infeasible, write a new
    feasibility_problem to *OUT.  */
@@ -137,9 +163,7 @@ exploded_path::feasible_p (logger *logger,
 		       edge_idx,
 		       eedge->m_src->m_index,
 		       eedge->m_dest->m_index);
-	  logger->start_log_line ();
-	  state.get_model ().dump_to_pp (logger->get_printer (), true, false);
-	  logger->end_log_line ();
+	  state.get_model ().dump_to_logger (*logger);
 	}
     }
 
@@ -170,7 +194,7 @@ exploded_path::dump_to_pp (pretty_printer *pp,
       pp_newline (pp);
 
       if (ext_state)
-	eedge->m_dest->dump_to_pp (pp, *ext_state);
+	eedge->m_dest->dump_to_pp (pp);
     }
 }
 

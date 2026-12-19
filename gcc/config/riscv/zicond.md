@@ -528,6 +528,59 @@
   operands[4] = gen_reg_rtx (<X:MODE>mode);
 })
 
+;; EQ/NE against zero, with the arms in either order.  If -1 is the "else"
+;; arm, test the reversed condition.
+(define_split
+  [(set (match_operand:X 0 "register_operand")
+	(plus:X (if_then_else:X (match_operator:X 4 "equality_operator"
+				  [(match_operand:X 1 "register_operand")
+				   (const_int 0)])
+				(match_operand:X 5 "const_int_operand")
+				(match_operand:X 6 "const_int_operand"))
+		(match_operand:X 2 "register_operand")))
+   (clobber (match_operand:X 3 "register_operand"))]
+  "TARGET_ZICOND
+   && ((operands[5] == CONSTM1_RTX (<MODE>mode)
+	&& operands[6] == CONST0_RTX (<MODE>mode))
+       || (operands[5] == CONST0_RTX (<MODE>mode)
+	   && operands[6] == CONSTM1_RTX (<MODE>mode)))"
+  [(set (match_dup 3) (match_dup 4))
+   (set (match_dup 0) (minus:X (match_dup 2) (match_dup 3)))]
+{
+  enum rtx_code code = GET_CODE (operands[4]);
+  if (operands[5] == CONST0_RTX (<MODE>mode))
+    code = code == EQ ? NE : EQ;
+  operands[4] = gen_rtx_fmt_ee (code, <MODE>mode, operands[1], const0_rtx);
+})
+
+;; A select between 0 and 3, 5 or 9 is a 0/1 from an scc insn, used as both
+;; operands to a shift-add insn.
+(define_split
+  [(set (match_operand:X 0 "register_operand")
+	(if_then_else:X
+	  (match_operator:X 1 "int_cmp_operator"
+	    [(match_operand:X 2 "register_operand")
+	     (match_operand:X 3 "nonmemory_operand")])
+	  (match_operand:X 4 "const_int_operand")
+	  (match_operand:X 5 "const_int_operand")))
+   (clobber (match_operand:X 6 "register_operand"))]
+  "TARGET_ZICOND && TARGET_ZBA
+   && riscv_flag_select_code (operands[1], operands[4], operands[5]) != UNKNOWN"
+  [(set (match_dup 6) (match_dup 7))
+   (set (match_dup 0)
+	(plus:X (ashift:X (match_dup 6) (match_dup 4))
+		(match_dup 6)))]
+{
+  enum rtx_code code
+    = riscv_flag_select_code (operands[1], operands[4], operands[5]);
+  operands[7] = gen_rtx_fmt_ee (code, <MODE>mode, operands[2], operands[3]);
+  /* Make the 0 arm the false one.  */
+  if (operands[4] == const0_rtx)
+    std::swap (operands[4], operands[5]);
+
+  operands[4] = GEN_INT (exact_log2 (INTVAL (operands[4]) - 1));
+})
+
 (define_insn ""
   [(set (match_operand:X 0 "register_operand" "=r")
 	(and:X (neg:X (eq_or_ne (match_operand:X 1 "register_operand" "r")

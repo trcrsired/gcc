@@ -1563,10 +1563,16 @@ CXXFLAGS="$CXXFLAGS -I${srcdir} -I${srcdir}/../include $GMPINC"
 # The declaration checks include system.h, which includes gmp.h.  An
 # in-tree gmp is only configured, not built, when this script runs (see
 # configure-gcc in ../Makefile.def), so gmp.h must come from its
-# configure.  Stop here if gmp.h cannot be used.
+# configure.  Stop here if gmp.h cannot be used.  Like system.h, skip
+# the check when GENERATOR_FILE is defined, as it is in the nested
+# configure for the build machine, which must not use gmp.h.
 AC_MSG_CHECKING([whether gmp.h can be used])
-AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#include <gmp.h>]],
-				   [[mpz_t x; mpz_init (x);]])],
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#ifndef GENERATOR_FILE
+#include <gmp.h>
+#endif]],
+				   [[#ifndef GENERATOR_FILE
+mpz_t x; mpz_init (x);
+#endif]])],
   [AC_MSG_RESULT(yes)],
   [AC_MSG_RESULT(no)
    AC_MSG_ERROR([cannot compile with gmp.h using GMPINC ($GMPINC).
@@ -1827,7 +1833,6 @@ AS_HELP_STRING([--enable-win32-utf8-manifest],
 if test "x$enable_win32_utf8_manifest" != xno; then
   host_xmake_mingw=i386/x-mingw32-utf8
   host_extra_gcc_objs_mingw=utf8rc-mingw32.o
-  host_extra_objs_mingw=utf8-mingw32.o
 fi
 
 # --------------------------------------------------------
@@ -2317,11 +2322,12 @@ esac
 AC_ARG_ENABLE(win32-registry,
 [AS_HELP_STRING([--disable-win32-registry],
                 [disable lookup of installation paths in the
-                 Registry on Windows hosts])
-AS_HELP_STRING([--enable-win32-registry], [enable registry lookup (default)])
+                 Registry on Windows hosts (default)])
+AS_HELP_STRING([--enable-win32-registry], [enable registry lookup])
 AS_HELP_STRING([--enable-win32-registry=KEY],
                [use KEY instead of GCC version as the last portion
-                of the registry key])],,)
+                of the registry key])],,
+[enable_win32_registry=no])
 
 case $host_os in
   win32 | pe | cygwin* | mingw32*)
@@ -4699,6 +4705,17 @@ AS_HELP_STRING([--disable-fix-cortex-a53-843419],
   [Define if your assembler supports the lituse_jsrdirect relocation.])])
     ;;
 
+  bpf-*-*)
+    # The arena address space is implemented with the addr_space_cast
+    # instruction, so it can only be offered if gas can assemble one.
+    gcc_GAS_CHECK_FEATURE([addr_space_cast instruction],
+      gcc_cv_as_bpf_addr_space_cast,
+      [-mdialect=pseudoc], [r1 = addr_space_cast(r1, 0, 1)],,
+      [AC_DEFINE(HAVE_AS_BPF_ADDR_SPACE_CAST, 1,
+		[Define if your bpf assembler supports the addr_space_cast
+		 instruction, which the arena address space needs.])])
+    ;;
+
   avr-*-*)
     gcc_GAS_CHECK_FEATURE([--mlink-relax option], gcc_cv_as_avr_mlink_relax,
       [--mlink-relax], [.text],,
@@ -6267,6 +6284,19 @@ EOF
   rm -f conftest.s conftest.o conftest
 fi
 case "$target" in
+  arm*-*-netbsd*)
+    # EABI variants of netbsd use Dwarf-based unwinding.  Use the
+    # default detected above.
+    ;;
+  arm*-*-*eabi* | arm-wrs-vxworks7* | arm*-*-freebsd* | arm*-*-phoenix* \
+  | arm*-*-symbianelf* | arm*-*-rtems* | arm*-*-fuchsia* \
+  | tic6x*-*-* )
+    # Most other Arm EABI targets do not use dwarf-based unwinding
+    # tables, and require language-specific data to be emitted in the
+    # unwind table itself, not in a separate section.  Tic6x also uses
+    # this format.
+    gcc_cv_ld_eh_gc_sections=no
+    ;;
   hppa*-*-linux*)
     # ??? This apparently exposes a binutils bug with PC-relative relocations.
     gcc_cv_ld_eh_gc_sections=no

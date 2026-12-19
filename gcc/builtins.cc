@@ -455,7 +455,7 @@ get_pointer_alignment_1 (tree exp, unsigned int *alignp,
     {
       unsigned int ptr_align, ptr_misalign;
 
-      if (get_ptr_info_alignment (exp, &ptr_align, &ptr_misalign))
+      if (get_ssa_name_alignment (exp, &ptr_align, &ptr_misalign))
 	{
 	  *bitposp = ptr_misalign * BITS_PER_UNIT;
 	  *alignp = ptr_align * BITS_PER_UNIT;
@@ -2221,7 +2221,16 @@ associated_internal_fn (built_in_function fn, tree return_type)
     CASE_FLT_FN_FLOATN_NX (BUILT_IN_##NAME): return IFN_##NAME;
 #define DEF_INTERNAL_INT_FN(NAME, FLAGS, OPTAB, TYPE) \
     CASE_INT_FN (BUILT_IN_##NAME): return IFN_##NAME;
+#define DEF_INTERNAL_INTSZ_EXT_FN(NAME, FLAGS, OPTAB, TYPE) \
+    CASE_INTSZ_FN (BUILT_IN_##NAME): return IFN_##NAME;
 #include "internal-fn.def"
+#undef DEF_INTERNAL_INTSZ_EXT_FN
+
+    /* CASE_INTSZ_FN does not cover the 8-bit builtin: there is no
+       BUILT_IN_BSWAP8 (a one byte swap is the identity), but
+       BUILT_IN_BITREVERSE8 exists and must map to IFN_BITREVERSE.  */
+    case BUILT_IN_BITREVERSE8:
+      return IFN_BITREVERSE;
 
     CASE_FLT_FN (BUILT_IN_POW10):
       return IFN_EXP10;
@@ -6997,7 +7006,7 @@ expand_builtin_atomic_fetch_op (machine_mode mode, tree exp, rtx target,
     CALL_EXPR_TAILCALL (exp) = 0;
 
   /* Expand the call here so we can emit trailing code.  */
-  ret = expand_call (exp, target, ignore);
+  ret = expand_call (exp, NULL_RTX, ignore);
 
   /* Replace the original function just in case it matters.  */
   TREE_OPERAND (addr, 0) = fndecl;
@@ -7851,11 +7860,12 @@ expand_builtin_crc_table_based (internal_fn fn, scalar_mode crc_mode,
     op2 = convert_to_mode (crc_mode, op2, 0);
 
   if (fn == IFN_CRC)
-    expand_crc_table_based (target, op1, op2, op3, data_mode);
+    expand_crc_table_based (target, op1, op2, op3,
+			    GET_MODE_BITSIZE (data_mode));
   else
     /* If it's IFN_CRC_REV generate bit-reversed CRC.  */
     expand_reversed_crc_table_based (target, op1, op2, op3,
-				     data_mode);
+				     GET_MODE_BITSIZE (data_mode));
   return target;
 }
 
@@ -8213,20 +8223,15 @@ expand_builtin (tree exp, rtx target, rtx subtarget, machine_mode mode,
       expand_stack_restore (CALL_EXPR_ARG (exp, 0));
       return const0_rtx;
 
-    case BUILT_IN_BSWAP16:
-    case BUILT_IN_BSWAP32:
-    case BUILT_IN_BSWAP64:
-    case BUILT_IN_BSWAP128:
+    CASE_INTSZ_FN (BUILT_IN_BSWAP):
       target = expand_builtin_bswap (target_mode, exp, target, subtarget);
       if (target)
 	return target;
       break;
 
+    CASE_INTSZ_FN (BUILT_IN_BITREVERSE):
+    /* Not part of CASE_INTSZ_FN: there is no BUILT_IN_BSWAP8.  */
     case BUILT_IN_BITREVERSE8:
-    case BUILT_IN_BITREVERSE16:
-    case BUILT_IN_BITREVERSE32:
-    case BUILT_IN_BITREVERSE64:
-    case BUILT_IN_BITREVERSE128:
       target = expand_builtin_unop (target_mode, exp, target, subtarget,
 				    bitreverse_optab);
       if (target)
@@ -9602,13 +9607,14 @@ fold_builtin_abs (location_t loc, tree arg, tree type)
   return fold_build1_loc (loc, ABS_EXPR, type, arg);
 }
 
-/* Fold a call to builtin carg(a+bi) -> atan2(b,a).  */
+/* Fold a call to builtin carg(a+bi) -> atan2(b,a) iff we don't need errno.  */
 
 static tree
 fold_builtin_carg (location_t loc, tree arg, tree type)
 {
   if (validate_arg (arg, COMPLEX_TYPE)
-      && SCALAR_FLOAT_TYPE_P (TREE_TYPE (TREE_TYPE (arg))))
+      && SCALAR_FLOAT_TYPE_P (TREE_TYPE (TREE_TYPE (arg)))
+      && !flag_errno_math)
     {
       tree atan2_fn = mathfn_built_in (type, BUILT_IN_ATAN2);
 
@@ -9634,7 +9640,8 @@ fold_builtin_frexp (location_t loc, tree arg0, tree arg1, tree rettype)
 
   STRIP_NOPS (arg0);
 
-  if (!(TREE_CODE (arg0) == REAL_CST && ! TREE_OVERFLOW (arg0)))
+  if (!(TREE_CODE (arg0) == REAL_CST && ! TREE_OVERFLOW (arg0))
+      || tree_expr_signaling_nan_p (arg0))
     return NULL_TREE;
 
   arg1 = build_fold_indirect_ref_loc (loc, arg1);
@@ -9694,7 +9701,8 @@ fold_builtin_modf (location_t loc, tree arg0, tree arg1, tree rettype)
 
   STRIP_NOPS (arg0);
 
-  if (!(TREE_CODE (arg0) == REAL_CST && ! TREE_OVERFLOW (arg0)))
+  if (!(TREE_CODE (arg0) == REAL_CST && ! TREE_OVERFLOW (arg0))
+      || tree_expr_signaling_nan_p (arg0))
     return NULL_TREE;
 
   arg1 = build_fold_indirect_ref_loc (loc, arg1);
@@ -10776,6 +10784,31 @@ fold_build_builtin_clmulg (location_t loc, tree arg1, tree arg2, tree arg3)
   tree store
     = fold_build2_loc (loc, MODIFY_EXPR, void_type_node, mem_arg3, ovfres);
   return build2_loc (loc, COMPOUND_EXPR, type, store, intres);
+}
+
+/* Fold __builtin_bitcompressg (arg1, arg2) or
+   __builtin_bitexpandg (arg1, arg2) into IFN_BITCOMPRESS or IFN_BITEXPAND
+   internal call.  */
+
+tree
+fold_build_builtin_bitcompressg_bitexpandg (location_t loc, internal_fn ifn,
+					    tree arg1, tree arg2)
+{
+  tree type = TYPE_MAIN_VARIANT (TREE_TYPE (arg1));
+  if (TREE_CODE (arg1) == INTEGER_CST
+      && !TREE_OVERFLOW (arg1)
+      && TREE_CODE (arg2) == INTEGER_CST
+      && !TREE_OVERFLOW (arg2))
+    {
+      unsigned prec = TYPE_PRECISION (type);
+      wide_int res;
+      if (ifn == IFN_BITCOMPRESS)
+	res = wi::bit_compress (wi::to_wide (arg1), wi::to_wide (arg2), prec);
+      else
+	res = wi::bit_expand (wi::to_wide (arg1), wi::to_wide (arg2), prec);
+      return wide_int_to_tree (type, res);
+    }
+  return build_call_expr_internal_loc (loc, ifn, type, 2, arg1, arg2);
 }
 
 /* Fold a call to __builtin_FILE to a constant string.  */
@@ -12556,15 +12589,10 @@ is_inexpensive_builtin (tree decl)
       {
       case BUILT_IN_ABS:
       CASE_BUILT_IN_ALLOCA:
-      case BUILT_IN_BSWAP16:
-      case BUILT_IN_BSWAP32:
-      case BUILT_IN_BSWAP64:
-      case BUILT_IN_BSWAP128:
+      CASE_INTSZ_FN (BUILT_IN_BSWAP):
+      CASE_INTSZ_FN (BUILT_IN_BITREVERSE):
+      /* Not part of CASE_INTSZ_FN: there is no BUILT_IN_BSWAP8.  */
       case BUILT_IN_BITREVERSE8:
-      case BUILT_IN_BITREVERSE16:
-      case BUILT_IN_BITREVERSE32:
-      case BUILT_IN_BITREVERSE64:
-      case BUILT_IN_BITREVERSE128:
       case BUILT_IN_CLZ:
       case BUILT_IN_CLZIMAX:
       case BUILT_IN_CLZL:

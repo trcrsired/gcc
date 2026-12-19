@@ -62,11 +62,8 @@
 
 /* Create hash-table for declare target's indirect clause on the host;
    see build-target-indirect-htab.h for details.  */
-#define USE_HASHTAB_LOOKUP_FOR_INDIRECT
-#ifdef USE_HASHTAB_LOOKUP_FOR_INDIRECT
 static void* create_target_indirect_map (size_t *, size_t,
 					 uint64_t *, uint64_t *);
-#endif
 
 /* An arbitrary fixed limit (128MB) for the size of the OpenMP soft stacks
    block to cache between kernel invocations.  For soft-stacks blocks bigger
@@ -77,24 +74,18 @@ static void* create_target_indirect_map (size_t *, size_t,
 
 #define SOFTSTACK_CACHE_LIMIT 134217728
 
-#if CUDA_VERSION < 6000
-extern CUresult cuGetErrorString (CUresult, const char **);
-#define CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR 82
+#if CUDA_VERSION < 8000
+# error "Compile against CUDA 8.0 or newer"
 #endif
 
-#if CUDA_VERSION >= 6050
-#undef cuLinkCreate
-#undef cuLinkAddData
-CUresult cuLinkAddData (CUlinkState, CUjitInputType, void *, size_t,
-			const char *, unsigned, CUjit_option *, void **);
-CUresult cuLinkCreate (unsigned, CUjit_option *, void **, CUlinkState *);
-#else
-typedef size_t (*CUoccupancyB2DSize)(int);
-CUresult cuLinkAddData_v2 (CUlinkState, CUjitInputType, void *, size_t,
-			   const char *, unsigned, CUjit_option *, void **);
-CUresult cuLinkCreate_v2 (unsigned, CUjit_option *, void **, CUlinkState *);
-CUresult cuOccupancyMaxPotentialBlockSize(int *, int *, CUfunction,
-					  CUoccupancyB2DSize, size_t, int);
+#if CUDA_VERSION < 9020
+/* Added in CUDA 9.2.  */
+CUresult cuDeviceGetUuid(CUuuid *, CUdevice);
+#endif
+
+#if CUDA_VERSION < 11040
+/* Added in CUDA 11.4.0.  */
+CUresult cuDeviceGetUuid_v2(CUuuid *, CUdevice);
 #endif
 
 #define DO_PRAGMA(x) _Pragma (#x)
@@ -134,7 +125,7 @@ init_cuda_lib (void)
 # define CUDA_ONE_CALL(call) CUDA_ONE_CALL_1 (call, false)
 # define CUDA_ONE_CALL_MAYBE_NULL(call) CUDA_ONE_CALL_1 (call, true)
 # define CUDA_ONE_CALL_1(call, allow_null)		\
-  cuda_lib.call = dlsym (h, #call);	\
+  cuda_lib.call = (__typeof (cuda_lib.call)) dlsym (h, #call); \
   if (!allow_null && cuda_lib.call == NULL)		\
     GOMP_PLUGIN_fatal ("'%s' is missing '%s'", cuda_runtime_lib, #call);
 #include "cuda-lib.def"
@@ -173,7 +164,7 @@ static void notify_var (const char *, const char *);
 
 #define CUDA_CALL_ERET(ERET, FN, ...)		\
   do {						\
-    unsigned __r				\
+    CUresult __r				\
       = CUDA_CALL_PREFIX FN (__VA_ARGS__);	\
     if (__r != CUDA_SUCCESS)			\
       {						\
@@ -188,7 +179,7 @@ static void notify_var (const char *, const char *);
 
 #define CUDA_CALL_ASSERT(FN, ...)		\
   do {						\
-    unsigned __r				\
+    CUresult __r				\
       = CUDA_CALL_PREFIX FN (__VA_ARGS__);	\
     if (__r != CUDA_SUCCESS)			\
       {						\
@@ -208,9 +199,6 @@ cuda_error (CUresult r)
 {
   const char *fallback = "unknown cuda error";
   const char *desc;
-
-  if (!CUDA_CALL_EXISTS (cuGetErrorString))
-    return fallback;
 
   r = CUDA_CALL_NOCHECK (cuGetErrorString, r, &desc);
   if (r == CUDA_SUCCESS)
@@ -354,8 +342,6 @@ struct ptx_device
 
 static struct ptx_device **ptx_devices;
 
-static int using_usm = -1;
-
 /* "Native" GPU thread stack size.  */
 static unsigned native_gpu_thread_stack_size = 0;
 
@@ -398,8 +384,8 @@ nvptx_init (void)
 	    cuda_driver_version / 1000, cuda_driver_version % 1000 / 10);
 
   CUDA_CALL (cuDeviceGetCount, &ndevs);
-  ptx_devices = GOMP_PLUGIN_malloc_cleared (sizeof (struct ptx_device *)
-					    * ndevs);
+  ptx_devices = (struct ptx_device **) GOMP_PLUGIN_malloc_cleared
+    (sizeof (struct ptx_device *) * ndevs);
 
   return true;
 }
@@ -462,7 +448,8 @@ nvptx_open_device (int n)
 
   CUDA_CALL_ERET (NULL, cuDeviceGet, &dev, n);
 
-  ptx_dev = GOMP_PLUGIN_malloc (sizeof (struct ptx_device));
+  ptx_dev
+    = (struct ptx_device *) GOMP_PLUGIN_malloc (sizeof (struct ptx_device));
 
   ptx_dev->ord = n;
   ptx_dev->dev = dev;
@@ -486,7 +473,13 @@ nvptx_open_device (int n)
   CUDA_CALL_ERET (NULL, cuCtxGetCurrent, &ptx_dev->ctx);
 
   if (!ptx_dev->ctx)
-    CUDA_CALL_ERET (NULL, cuCtxCreate, &ptx_dev->ctx, CU_CTX_SCHED_AUTO, dev);
+    {
+#if CUDA_VERSION >= 13000
+      CUDA_CALL_ERET (NULL, cuCtxCreate, &ptx_dev->ctx, NULL, CU_CTX_SCHED_AUTO, dev);
+#else
+      CUDA_CALL_ERET (NULL, cuCtxCreate, &ptx_dev->ctx, CU_CTX_SCHED_AUTO, dev);
+#endif
+    }
   else
     ptx_dev->ctx_shared = true;
 
@@ -522,19 +515,8 @@ nvptx_open_device (int n)
 		  &pi, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK, dev);
   ptx_dev->regs_per_block = pi;
 
-  /* CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR is defined only
-     in CUDA 6.0 and newer.  */
-  r = CUDA_CALL_NOCHECK (cuDeviceGetAttribute, &pi,
-			 CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR,
-			 dev);
-  /* Fallback: use limit of registers per block, which is usually equal.  */
-  if (r == CUDA_ERROR_INVALID_VALUE)
-    pi = ptx_dev->regs_per_block;
-  else if (r != CUDA_SUCCESS)
-    {
-      GOMP_PLUGIN_error ("cuDeviceGetAttribute error: %s", cuda_error (r));
-      return NULL;
-    }
+  CUDA_CALL_ERET (NULL, cuDeviceGetAttribute,
+		  &pi, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR, dev);
   ptx_dev->regs_per_sm = pi;
 
   CUDA_CALL_ERET (NULL, cuDeviceGetAttribute,
@@ -786,24 +768,16 @@ link_ptx (CUmodule *module, const struct targ_ptx_obj *ptx_objs,
       nopts++;
     }
 
-  if (CUDA_CALL_EXISTS (cuLinkCreate_v2))
-    CUDA_CALL (cuLinkCreate_v2, nopts, opts, optvals, &linkstate);
-  else
-    CUDA_CALL (cuLinkCreate, nopts, opts, optvals, &linkstate);
+  CUDA_CALL (cuLinkCreate, nopts, opts, optvals, &linkstate);
 
   for (; num_objs--; ptx_objs++)
     {
       /* cuLinkAddData's 'data' argument erroneously omits the const
 	 qualifier.  */
       GOMP_PLUGIN_debug (0, "Loading:\n---\n%s\n---\n", ptx_objs->code);
-      if (CUDA_CALL_EXISTS (cuLinkAddData_v2))
-	r = CUDA_CALL_NOCHECK (cuLinkAddData_v2, linkstate, CU_JIT_INPUT_PTX,
-			       (char *) ptx_objs->code, ptx_objs->size,
-			       0, 0, 0, 0);
-      else
-	r = CUDA_CALL_NOCHECK (cuLinkAddData, linkstate, CU_JIT_INPUT_PTX,
-			       (char *) ptx_objs->code, ptx_objs->size,
-			       0, 0, 0, 0);
+      r = CUDA_CALL_NOCHECK (cuLinkAddData, linkstate, CU_JIT_INPUT_PTX,
+			     (char *) ptx_objs->code, ptx_objs->size,
+			     0, 0, 0, 0);
       if (r != CUDA_SUCCESS)
 	{
 	  GOMP_PLUGIN_error ("Link error log %s\n", &elog[0]);
@@ -946,30 +920,13 @@ nvptx_exec (void (*fn), unsigned *dims, void *targ_mem_desc,
 	for (i = 0; i != GOMP_DIM_MAX; i++)
 	  default_dim_p[i] = !dims[i];
 
-	if (!CUDA_CALL_EXISTS (cuOccupancyMaxPotentialBlockSize))
-	  {
-	    for (i = 0; i != GOMP_DIM_MAX; i++)
-	      if (default_dim_p[i])
-		dims[i] = nvthd->ptx_dev->default_dims[i];
-
-	    if (default_dim_p[GOMP_DIM_VECTOR])
-	      dims[GOMP_DIM_VECTOR]
-		= MIN (dims[GOMP_DIM_VECTOR],
-		       (targ_fn->max_threads_per_block / warp_size
-			* warp_size));
-
-	    if (default_dim_p[GOMP_DIM_WORKER])
-	      dims[GOMP_DIM_WORKER]
-		= MIN (dims[GOMP_DIM_WORKER],
-		       targ_fn->max_threads_per_block / dims[GOMP_DIM_VECTOR]);
-	  }
-	else
+	if (true)
 	  {
 	    /* Handle the case that the compiler allows the runtime to choose
 	       the vector-length conservatively, by ignoring
 	       gomp_openacc_dims[GOMP_DIM_VECTOR].  TODO: actually handle
 	       it.  */
-	    int vectors = 0;
+	    unsigned vectors = 0;
 	    /* TODO: limit gomp_openacc_dims[GOMP_DIM_WORKER] such that that
 	       gomp_openacc_dims[GOMP_DIM_WORKER] * actual_vectors does not
 	       exceed targ_fn->max_threads_per_block. */
@@ -999,9 +956,9 @@ nvptx_exec (void (*fn), unsigned *dims, void *targ_mem_desc,
 
 	    if (workers == 0)
 	      {
-		int actual_vectors = (default_dim_p[GOMP_DIM_VECTOR]
-				      ? vectors
-				      : dims[GOMP_DIM_VECTOR]);
+		unsigned actual_vectors = (default_dim_p[GOMP_DIM_VECTOR]
+					   ? vectors
+					   : dims[GOMP_DIM_VECTOR]);
 		workers = blocks / actual_vectors;
 		workers = MAX (workers, 1);
 		/* If we need a per-worker barrier ... .  */
@@ -1026,7 +983,7 @@ nvptx_exec (void (*fn), unsigned *dims, void *targ_mem_desc,
   /* Check if the accelerator has sufficient hardware resources to
      launch the offloaded kernel.  */
   if (dims[GOMP_DIM_WORKER] * dims[GOMP_DIM_VECTOR]
-      > targ_fn->max_threads_per_block)
+      > (unsigned) targ_fn->max_threads_per_block)
     {
       const char *msg
 	= ("The Nvidia accelerator has insufficient resources to launch '%s'"
@@ -1228,8 +1185,8 @@ nvptx_free (void *p, struct ptx_device *ptx_dev)
 	 where all CUDA calls are not allowed (see cuStreamAddCallback
 	 documentation for description). Arrange to free this piece of device
 	 memory later.  */
-      struct ptx_free_block *n
-	= GOMP_PLUGIN_malloc (sizeof (struct ptx_free_block));
+      struct ptx_free_block *n = (struct ptx_free_block *) GOMP_PLUGIN_malloc
+	(sizeof (struct ptx_free_block));
       n->ptr = p;
       pthread_mutex_lock (&ptx_dev->free_blocks_lock);
       n->next = ptx_dev->free_blocks;
@@ -1279,24 +1236,6 @@ nvptx_get_current_cuda_context (void)
 
   return nvthd->ptx_dev->ctx;
 }
-
-#if 0  /* TODO: Use to enable self-mapping/USM automatically.  */
-/* FIXME: The auto-self-map feature depends on still mapping 'declare target'
-   variables, even if ignoring all other mappings. Cf. PR 115279.  */
-
-/* Return TRUE if the GPU is integrated with host memory, i.e. GPU and
-   host share the same memory controller.  As of Oct 2025, no such
-   Nvidia GPU seems to exist.  */
-static bool
-is_integrated_apu (struct ptx_device *ptx_dev)
-{
-  int pi;
-  CUresult r;
-  r = CUDA_CALL_NOCHECK (cuDeviceGetAttribute, &pi,
-			 CU_DEVICE_ATTRIBUTE_INTEGRATED, ptx_dev->dev);
-  return (r == CUDA_SUCCESS && pi == 1);
-}
-#endif
 
 /* Plugin entry points.  */
 
@@ -1351,7 +1290,6 @@ GOMP_OFFLOAD_get_uid (int ord)
 int
 GOMP_OFFLOAD_get_numa_node (int ord)
 {
-  CUresult r = CUDA_ERROR_NOT_FOUND;
   char bus_id[14] = {};
   struct ptx_device *dev = ptx_devices[ord];
 
@@ -1361,9 +1299,8 @@ GOMP_OFFLOAD_get_numa_node (int ord)
 
   dev->numa_node = -1;
 
-  if (CUDA_CALL_EXISTS (cuDeviceGetPCIBusId))
-    r = CUDA_CALL_NOCHECK (cuDeviceGetPCIBusId, bus_id, sizeof (bus_id)-1,
-			   dev->dev);
+  CUresult r = CUDA_CALL_NOCHECK (cuDeviceGetPCIBusId,
+				  bus_id, sizeof (bus_id)-1, dev->dev);
   if (bus_id[0] == '\0' || r != CUDA_SUCCESS)
     return -1;
 
@@ -1456,49 +1393,34 @@ GOMP_OFFLOAD_get_caps (void)
        when USM is supported
    * GOMP_OFFLOAD_CAP_APU_SHARED_MEM
        when USM is supported and CPU and GPU are integrated using the
-       same memory controller. As of July 2026 no such Nvidia GPU seems
-       to exist.  */
+       same memory controller.  This for instance the case for DGX Spark or
+       Tegra/Jetson systems.  It seems as one can have pagableMemoryAccess 0
+       for some older sytems of this kind, which mostly affects cache handling;
+       assume and report no USM in that case.  */
 
 unsigned int
 GOMP_OFFLOAD_get_dev_caps (int n)
 {
+  int pi;
+  CUresult r;
   unsigned int caps = 0;
 
   /* Check for USM.  */
-
-  int pi;
-  CUresult r;
   r = CUDA_CALL_NOCHECK (cuDeviceGetAttribute, &pi,
-			 CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
-			 n);
-  if (r != CUDA_SUCCESS)
-    return 0;
-
-  if (pi)
+			 CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS, n);
+  if (r == CUDA_SUCCESS && pi)
     {
       caps |= GOMP_OFFLOAD_CAP_SHARED_MEM;
-      if (using_usm == -1)
-	using_usm = true;
+      r = CUDA_CALL_NOCHECK (cuDeviceGetAttribute, &pi,
+			     CU_DEVICE_ATTRIBUTE_INTEGRATED, n);
+      if (r == CUDA_SUCCESS && pi != 0)
+	caps |= GOMP_OFFLOAD_CAP_APU_SHARED_MEM;
     }
-  else
-    using_usm = false;
-
-#if 0
-  int pi;
-  CUresult r;
-  r = CUDA_CALL_NOCHECK (cuDeviceGetAttribute, &pi,
-			 CU_DEVICE_ATTRIBUTE_INTEGRATED, n);
-  if (r == CUDA_SUCCESS && pi != 0)
-    {
-      caps |= GOMP_OFFLOAD_CAP_SHARED_MEM;
-      caps |= GOMP_OFFLOAD_CAP_APU_SHARED_MEM;
-    }
-#endif
 
   return caps;
 }
 
-int
+enum offload_target_type
 GOMP_OFFLOAD_get_type (void)
 {
   return OFFLOAD_TARGET_TYPE_NVIDIA_PTX;
@@ -1628,7 +1550,7 @@ nvptx_do_global_cdtors (CUmodule module, struct ptx_device *ptx_dev,
       const char *mgomp_suffix = "__mgomp";
       size_t mgomp_suffix_len = strlen (mgomp_suffix);
       funcname_mgomp
-	= GOMP_PLUGIN_malloc (funcname_len + mgomp_suffix_len + 1);
+	= (char *) GOMP_PLUGIN_malloc (funcname_len + mgomp_suffix_len + 1);
       memcpy (funcname_mgomp, funcname, funcname_len);
       memcpy (funcname_mgomp + funcname_len,
 	      mgomp_suffix, mgomp_suffix_len + 1);
@@ -1657,7 +1579,7 @@ nvptx_do_global_cdtors (CUmodule module, struct ptx_device *ptx_dev,
 	  size_t stack_size = nvptx_stacks_size ();
 	  pthread_mutex_lock (&ptx_dev->omp_stacks.lock);
 	  nvptx_stacks_0 = nvptx_stacks_acquire (ptx_dev, stack_size, 1);
-	  nvptx_stacks_0 += stack_size;
+	  nvptx_stacks_0 = (char *) nvptx_stacks_0 + stack_size;
 	  kargs[0] = &nvptx_stacks_0;
 	}
       r = CUDA_CALL_NOCHECK (cuLaunchKernel,
@@ -1742,14 +1664,15 @@ GOMP_OFFLOAD_load_image (int ord, unsigned version, const void *target_data,
   /* Currently, other_entries contains only the struct of ICVs.  */
   other_entries = 1;
 
-  targ_tbl = GOMP_PLUGIN_malloc (sizeof (struct addr_pair)
-				 * (fn_entries + var_entries + other_entries));
-  targ_fns = GOMP_PLUGIN_malloc (sizeof (struct targ_fn_descriptor)
-				 * fn_entries);
+  targ_tbl = (struct addr_pair *) GOMP_PLUGIN_malloc
+    (sizeof (struct addr_pair) * (fn_entries + var_entries + other_entries));
+  targ_fns = (struct targ_fn_descriptor *) GOMP_PLUGIN_malloc
+    (sizeof (struct targ_fn_descriptor) * fn_entries);
 
   *target_table = targ_tbl;
 
-  new_image = GOMP_PLUGIN_malloc (sizeof (struct ptx_image_data));
+  new_image = (struct ptx_image_data *) GOMP_PLUGIN_malloc
+    (sizeof (struct ptx_image_data));
   new_image->target_data = target_data;
   new_image->module = module;
   new_image->fns = targ_fns;
@@ -1817,11 +1740,9 @@ GOMP_OFFLOAD_load_image (int ord, unsigned version, const void *target_data,
       CUdeviceptr varptr;
       size_t varsize;
       bool host_init_htab = true;
-      #ifdef USE_HASHTAB_LOOKUP_FOR_INDIRECT
       r = CUDA_CALL_NOCHECK (cuModuleGetGlobal, &varptr, &varsize,
 			     module, XSTRING (GOMP_INDIRECT_ADDR_HMAP));
       if (r != CUDA_SUCCESS)
-      #endif
 	{
 	  host_init_htab = false;
 	  r = CUDA_CALL_NOCHECK (cuModuleGetGlobal, &varptr, &varsize,
@@ -1853,7 +1774,6 @@ GOMP_OFFLOAD_load_image (int ord, unsigned version, const void *target_data,
 	  GOMP_OFFLOAD_host2dev (ord, map_target_addr,
 				 (void *) ind_fn_map, sizeof (ind_fn_map));
 	}
-      #ifdef USE_HASHTAB_LOOKUP_FOR_INDIRECT
       else
 	{
 	  /* FIXME: Handle multi-kernel load and unload, cf. PR 114690.  */
@@ -1869,7 +1789,6 @@ GOMP_OFFLOAD_load_image (int ord, unsigned version, const void *target_data,
 	  map_target_addr = GOMP_OFFLOAD_alloc (ord, host_map_size);
 	  GOMP_OFFLOAD_host2dev (ord, map_target_addr, host_map, host_map_size);
 	}
-      #endif
 
       GOMP_PLUGIN_debug (0, "Allocated indirect map at %p\n", map_target_addr);
 
@@ -1904,7 +1823,8 @@ GOMP_OFFLOAD_load_image (int ord, unsigned version, const void *target_data,
       if (r != CUDA_SUCCESS)
 	GOMP_PLUGIN_fatal ("cuModuleGetGlobal error: %s", cuda_error (r));
       assert (bytes == sizeof (uint64_t) * fn_entries);
-      *rev_fn_table = GOMP_PLUGIN_malloc (sizeof (uint64_t) * fn_entries);
+      *rev_fn_table
+	= (uint64_t *) GOMP_PLUGIN_malloc (sizeof (uint64_t) * fn_entries);
       r = CUDA_CALL_NOCHECK (cuMemcpyDtoH, *rev_fn_table, var, bytes);
       if (r != CUDA_SUCCESS)
 	GOMP_PLUGIN_fatal ("cuMemcpyDtoH error: %s", cuda_error (r));
@@ -2068,7 +1988,12 @@ GOMP_OFFLOAD_is_accessible_ptr (int ord,
   struct ptx_device *ptx_dev = ptx_devices[ord];
 
   /* USM implies access.  */
-  if (using_usm > 0)
+  int pi;
+  CUresult r;
+  r = CUDA_CALL_NOCHECK (cuDeviceGetAttribute, &pi,
+			 CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
+			 ord);
+  if (r == CUDA_SUCCESS && pi != 0)
     return 1;
 
   CUcontext old_ctx;
@@ -2100,7 +2025,7 @@ GOMP_OFFLOAD_is_accessible_ptr (int ord,
 	}
 
       p = (void*)(((uintptr_t)p + 4096) & ~0xfffUL);
-    } while (result && p < ptr + size);
+    } while (result && p < (const void *) ((const char *) ptr + size));
 
   CUDA_CALL_ASSERT (cuCtxPopCurrent, &old_ctx);
   return result;
@@ -2178,8 +2103,8 @@ void *
 GOMP_OFFLOAD_openacc_create_thread_data (int ord)
 {
   struct ptx_device *ptx_dev;
-  struct nvptx_thread *nvthd
-    = GOMP_PLUGIN_malloc (sizeof (struct nvptx_thread));
+  struct nvptx_thread *nvthd = (struct nvptx_thread *) GOMP_PLUGIN_malloc
+    (sizeof (struct nvptx_thread));
   CUcontext thd_ctx;
 
   ptx_dev = ptx_devices[ord];
@@ -2243,8 +2168,8 @@ nvptx_goacc_asyncqueue_construct (unsigned int flags)
   CUstream stream = NULL;
   CUDA_CALL_ERET (NULL, cuStreamCreate, &stream, flags);
 
-  struct goacc_asyncqueue *aq
-    = GOMP_PLUGIN_malloc (sizeof (struct goacc_asyncqueue));
+  struct goacc_asyncqueue *aq = (struct goacc_asyncqueue *) GOMP_PLUGIN_malloc
+    (sizeof (struct goacc_asyncqueue));
   aq->cuda_stream = stream;
   return aq;
 }
@@ -2321,7 +2246,8 @@ GOMP_OFFLOAD_openacc_async_queue_callback (struct goacc_asyncqueue *aq,
 					   void (*callback_fn)(void *),
 					   void *userptr)
 {
-  struct nvptx_callback *b = GOMP_PLUGIN_malloc (sizeof (*b));
+  struct nvptx_callback *b
+    = (struct nvptx_callback *) GOMP_PLUGIN_malloc (sizeof (*b));
   b->fn = callback_fn;
   b->ptr = userptr;
   b->aq = aq;
@@ -2348,8 +2274,8 @@ cuda_memcpy_dev_sanity_check (const void *d1, const void *d2, size_t s)
       GOMP_PLUGIN_error ("invalid device address");
       return false;
     }
-  if ((void *)(d1 + s) > (void *)(pb1 + ps1)
-      || (void *)(d2 + s) > (void *)(pb2 + ps2))
+  if ((CUdeviceptr) d1 + s > pb1 + ps1
+      || (CUdeviceptr) d2 + s > pb2 + ps2)
     {
       GOMP_PLUGIN_error ("invalid size");
       return false;
@@ -2385,7 +2311,7 @@ cuda_memcpy_sanity_check (const void *h, const void *d, size_t s)
       GOMP_PLUGIN_error ("invalid host or device address");
       return false;
     }
-  if ((void *)(d + s) > (void *)(pb + ps))
+  if ((CUdeviceptr) d + s > pb + ps)
     {
       GOMP_PLUGIN_error ("invalid size");
       return false;
@@ -2625,13 +2551,14 @@ GOMP_OFFLOAD_memspace_validate (omp_memspace_handle_t memspace, unsigned access)
 {
   /* Disallow use of low-latency memory when it must be accessible by
      all threads.  */
-  if (memspace == omp_low_lat_mem_space
+  if ((memspace == omp_low_lat_mem_space || memspace == omp_cgroup_mem_space)
       && access == omp_atv_all)
     return false;
 
   /* Otherwise, standard memspaces are accepted, even when we don't have
      anything special to do with them, and non-standard memspaces are assumed
-     to need explicit support.  */
+     to need explicit support.
+     Note that ompx_gnu_managed_mem_space is not supported on the device. */
   return (memspace <= GOMP_OMP_PREDEF_MEMSPACE_MAX);
 }
 
@@ -2714,8 +2641,13 @@ GOMP_OFFLOAD_openacc_get_property (int n, enum goacc_property prop)
 	  {
 	    CUcontext new_ctx;
 
+#if CUDA_VERSION >= 13000
+	    CUDA_CALL_ERET (propval, cuCtxCreate, &new_ctx, NULL, CU_CTX_SCHED_AUTO,
+			    ptx_dev->dev);
+#else
 	    CUDA_CALL_ERET (propval, cuCtxCreate, &new_ctx, CU_CTX_SCHED_AUTO,
 			    ptx_dev->dev);
+#endif
 	    CUDA_CALL_ERET (propval, cuMemGetInfo, &free_mem, &total_mem);
 	    CUDA_CALL_ASSERT (cuCtxDestroy, new_ctx);
 	  }
@@ -2819,14 +2751,16 @@ GOMP_OFFLOAD_interop (struct interop_obj_t *obj, int ord,
 
   if (action == gomp_interop_flag_destroy)
     {
-      if (obj->stream)
-	CUDA_CALL_ASSERT (cuStreamDestroy, obj->stream);
+      CUstream stream = (CUstream) obj->stream;
+      if (stream)
+	CUDA_CALL_ASSERT (cuStreamDestroy, stream);
       return;
     }
   if (action == gomp_interop_flag_use)
     {
-      if (obj->stream)
-	CUDA_CALL_ASSERT (cuStreamSynchronize, obj->stream);
+      CUstream stream = (CUstream) obj->stream;
+      if (stream)
+	CUDA_CALL_ASSERT (cuStreamSynchronize, stream);
       return;
     }
 
@@ -2866,7 +2800,8 @@ GOMP_OFFLOAD_interop (struct interop_obj_t *obj, int ord,
 	  break;
       }
 
-  struct ptx_device *ptx_dev = obj->device_data = ptx_devices[ord];
+  struct ptx_device *ptx_dev = ptx_devices[ord];
+  obj->device_data = ptx_dev;
 
   if (targetsync)
     {
@@ -3156,7 +3091,7 @@ GOMP_OFFLOAD_run (struct gomp_offload_session *session, void *tgt_fn, void **arg
       else if (id == GOMP_TARGET_ARG_THREAD_LIMIT)
 	threads = val;
     }
-  nvptx_adjust_launch_bounds (tgt_fn, ptx_dev, &teams, &threads);
+  nvptx_adjust_launch_bounds (tgt_fn_desc, ptx_dev, &teams, &threads);
 
   bool reverse_offload = ptx_dev->rev_data != NULL;
   struct goacc_asyncqueue *reverse_offload_aq = NULL;
@@ -3230,6 +3165,4 @@ GOMP_OFFLOAD_run (struct gomp_offload_session *session, void *tgt_fn, void **arg
 
 /* TODO: Implement GOMP_OFFLOAD_async_run. */
 
-#ifdef USE_HASHTAB_LOOKUP_FOR_INDIRECT
-  #include "build-target-indirect-htab.h"
-#endif
+#include "build-target-indirect-htab.h"

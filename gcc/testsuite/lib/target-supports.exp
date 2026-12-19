@@ -244,7 +244,7 @@ proc check_no_messages_and_pattern_nocache {basename pattern args} {
     if { [string match "" $lines] } {
 	set chan [open "$output"]
 	set invert [regexp {^!(.*)} $pattern dummy pattern]
-	set ok [expr { [regexp $pattern [read $chan]] != $invert }]
+	set ok [expr { [regexp -- $pattern [read $chan]] != $invert }]
 	close $chan
     }
 
@@ -953,6 +953,18 @@ proc check_effective_target_hostedlib { } {
     return 1
 }
 
+# Return 1 if the target compiler supports basic execution charset
+# conversions via iconv.
+proc check_effective_target_iconv { } {
+    return [check_cached_effective_target iconv {
+	return [check_no_compiler_messages iconv executable {
+	    int main () {
+		return 0;
+	    }
+	} "-fexec-charset=ISO-8859-1"]
+    }]
+}
+
 # Check to see that file I/O functions are available.
 proc check_effective_target_fileio { } {
     return [check_no_compiler_messages fileio_available executable {
@@ -1627,7 +1639,7 @@ proc check_effective_target_aarch64_tlsle32 { } {
 
 proc check_effective_target_shared { } {
     # Darwin's linker defaults to error on undefined (which makes it look as
-    # if we do not support shared) but we can tell it to allow the symbols used
+    # if we do not support shared) but we can tell it to allow the symbols used
     # here to be undefined.
     set extra_flags ""
     if { [istarget *-*-darwin\[912\]*] } {
@@ -2429,6 +2441,22 @@ proc check_effective_target_riscv_zbkc { } {
     }]
 }
 
+# Return 1 if the target enables Zicboz and Zic64b and can execute cbo.zero.
+
+proc check_effective_target_riscv_zicboz_64b_ok { } {
+    return [check_runtime riscv_zicboz_64b_ok {
+	#if !defined (__riscv_zicboz) || !defined (__riscv_zic64b)
+	#error Zicboz and Zic64b are required
+	#endif
+	static char block[64] __attribute__ ((aligned (64)));
+	int main (void)
+	{
+	  __asm__ volatile ("cbo.zero 0(%0)" : : "r" (block) : "memory");
+	  return 0;
+	}
+    }]
+}
+
 # Return 1 if the target arch supports the XXTVarith extension, 0 otherwise.
 # Cache the result.
 
@@ -2478,6 +2506,19 @@ proc check_effective_target_riscv_b_ok { } {
     return 0
 }
 
+# Return 1 if the target can execute both Zbb and Zbs instructions.
+
+proc check_effective_target_riscv_zbb_zbs_ok { } {
+    return [check_runtime riscv_zbb_zbs_ok {
+	__attribute__ ((target ("arch=+zbb,+zbs")))
+	int main (void)
+	{
+	  __asm__ volatile ("ctz zero,zero\n\tbclr zero,zero,zero");
+	  return 0;
+	}
+    }]
+}
+
 # Return 1 if we can execute code when using dg-add-options riscv_v
 
 proc check_effective_target_riscv_v_ok { } {
@@ -2502,6 +2543,26 @@ proc check_effective_target_riscv_v_ok { } {
     return 0
 }
 
+# Return 1 if code using Zvbc can execute on the target.
+
+proc check_effective_target_riscv_zvbc_ok { } {
+    if { [check_effective_target_rv64] } {
+	set opts "-march=rv64gcv_zvbc -mabi=lp64d"
+    } else {
+	set opts "-march=rv32gcv_zvbc -mabi=ilp32d"
+    }
+    return [check_runtime riscv_zvbc_exec {
+	int main ()
+	{
+	    asm volatile ("vsetivli zero,1,e64,m1,ta,ma\n\t"
+			  "vmv.v.i v8,0\n\t"
+			  "vclmul.vx v8,v8,zero"
+			  : : : "v8");
+	    return 0;
+	}
+    } $opts]
+}
+
 # Return 1 if we can execute code when using dg-add-options riscv_xxtvarith.
 
 proc check_effective_target_riscv_xxtvarith_ok { } {
@@ -2522,6 +2583,26 @@ proc check_effective_target_riscv_xxtvarith_ok { } {
 	    return 0;
 	}
     } "-march=${gcc_march}_xxtvarith"]
+}
+
+# Return 1 if the target can execute XXTVcoder instructions.
+
+proc check_effective_target_riscv_xxtvcoder_ok { } {
+    if { [check_effective_target_rv32] } {
+	set opts "-march=rv32gcv_xxtvcoder -mabi=ilp32d"
+    } else {
+	set opts "-march=rv64gcv_xxtvcoder -mabi=lp64d"
+    }
+
+    return [check_runtime riscv_xxtvcoder_exec {
+	int main ()
+	{
+	    __asm__ volatile ("vsetivli zero,1,e8,m1,ta,ma\n\t"
+			  "vmv.v.i v8,0\n\t"
+			  "xt.vabd.vi v8,v8,0" : : : "v8");
+	    return 0;
+	}
+    } $opts]
 }
 
 # Return 1 if we can execute code when using dg-add-options riscv_zfh
@@ -3336,6 +3417,38 @@ proc check_effective_target_avx512f_runtime { } {
     return 0
 }
 
+# Return 1 if the target can compile and execute AVX512BW.
+
+proc check_effective_target_avx512bw_runtime { } {
+    if { ![check_effective_target_x86]
+         || ![check_effective_target_avx512bw] } {
+        return 0
+    }
+    return [check_runtime avx512bw_runtime {
+        int
+        main (void)
+        {
+          return !__builtin_cpu_supports ("avx512bw");
+        }
+    }]
+}
+
+# Return 1 if the target can compile and execute AVX512VL.
+
+proc check_effective_target_avx512vl_runtime { } {
+    if { ![check_effective_target_x86]
+         || ![check_effective_target_avx512vl] } {
+        return 0
+    }
+    return [check_runtime avx512vl_runtime {
+        int
+        main (void)
+        {
+          return !__builtin_cpu_supports ("avx512vl");
+        }
+    }]
+}
+
 # Return 1 if bmi2 instructions can be compiled.
 proc check_effective_target_bmi2 { } {
     if { ![check_effective_target_x86] } {
@@ -3873,6 +3986,140 @@ proc check_ppc_recip_hw_available { } {
 		  asm volatile ("fre %0,%1" : "=d" (d_recip) : "d" (d_four));
 		  asm volatile ("frsqrtes %0,%1" : "=f" (f_rsqrt) : "f" (f_four));
 		  asm volatile ("frsqrte %0,%1" : "=f" (d_rsqrt) : "d" (d_four));
+		  return 0;
+		}
+	    } $options
+	}
+    }]
+}
+
+# Return true if the PowerPC has hardware support for doing _Float16
+# conversions
+proc check_ppc_float16_hw_available { } {
+    return [check_cached_effective_target ppc_float16_hw_available {
+	# Some simulators may not support XSCVHPDP
+	# For now, disable on Darwin
+	if { [istarget powerpc-*-eabi] || [istarget *-*-darwin*]} {
+	    expr 0
+	} else {
+	    set options "-mfloat16"
+	    check_runtime_nocache ppc_float16_hw_available {
+		extern void abort (void);
+		volatile _Float16 x = 3.0F16;
+		volatile union {
+		  _Float16 five_f16;
+		  unsigned short five_us;
+		} u = { 5.0F16 };
+		int main()
+		{
+		  double y;
+		  asm ("xscvhpdp %x0,%x1" : "=wa" (y) : "wa" (x));
+		  if (y != 3.0)
+		    abort ();
+		  if (u.five_us != 0x4500)
+		    abort ();
+		  return 0;
+		}
+	    } $options
+	}
+    }]
+}
+
+# Return true if the PowerPC can do _Float16 calculations via either
+# software or hardware support.
+proc check_ppc_float16_runtime_available { } {
+    return [check_cached_effective_target ppc_float16_runtime_available {
+	# Some simulators may not support XSCVHPDP
+	# For now, disable on Darwin
+	if { [istarget powerpc-*-eabi] || [istarget *-*-darwin*]} {
+	    expr 0
+	} else {
+	    set options "-mfloat16"
+	    check_runtime_nocache ppc_float16_runtime_available {
+		extern void abort (void);
+		volatile _Float16 x = 3.0F16;
+		volatile _Float16 y = 4.0F16;
+		volatile _Float16 z;
+		volatile union {
+		  _Float16 five_f16;
+		  unsigned short five_us;
+		} u = { 5.0F16 };
+		int main()
+		{
+		  z = x + y;
+		  if (((double)z) != 7.0)
+		    abort ();
+		  if (u.five_us != 0x4500)
+		    abort ();
+		  return 0;
+		}
+	    } $options
+	}
+    }]
+}
+
+# Return true if the PowerPC has hardware support for doing __bf16
+# conversions
+proc check_ppc_bf16_hw_available { } {
+    return [check_cached_effective_target ppc_bf16_hw_available {
+	# Some simulators may not support XVCVBF16SPN/XVADDSP
+	# For now, disable on Darwin
+	if { [istarget powerpc-*-eabi] || [istarget *-*-darwin*]} {
+	    expr 0
+	} else {
+	    set options "-mfloat16"
+	    check_runtime_nocache ppc_float16_hw_available {
+		extern void abort (void);
+		typedef __bf16 vbf16 __attribute__ ((vector_size (16)));
+		volatile vbf16 x = { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+		volatile vector float y = { 2.0f, 2.0f, 2.0f, 2.0f };
+		volatile vector float z;
+		volatile vector float r;
+		volatile union {
+		  __bf16 five_bf16;
+		  unsigned short five_us;
+		} u = { 5.0 };
+		int main()
+		{
+		  asm ("xvcvbf16spn %x0,%x1" : "=wa" (z) : "wa" (x));
+		  r = y + z;
+		  if (r[0] != 3.0 || r[1] != 3.0 || r[2] != 3.0 || r[3] != 3.0)
+		    abort ();
+		  if (u.five_us != 0x40a0)
+		    abort ();
+		  return 0;
+		}
+	    } $options
+	}
+    }]
+}
+
+# Return true if the PowerPC can do __bf16 calculations via either
+# software or hardware support.
+proc check_ppc_bf16_runtime_available { } {
+    return [check_cached_effective_target ppc_bf16_runtime_available {
+	# Some simulators may not support XVCVBF16SPN
+	# For now, disable on Darwin
+	if { [istarget powerpc-*-eabi] || [istarget *-*-darwin*]} {
+	    expr 0
+	} else {
+	    set options "-mfloat16"
+	    check_runtime_nocache ppc_bf16_runtime_available {
+		extern void abort (void);
+		volatile __bf16 x = 3.0;
+		volatile __bf16 y = 4.0;
+		volatile __bf16 z;
+		volatile union {
+		  __bf16 five_bf16;
+		  unsigned short five_us;
+		} u = { 5.0 };
+		int main()
+		{
+		  z = x + y;
+		  if (((double)z) != 7.0)
+		    abort ();
+		  if (u.five_us != 0x40a0)
+		    abort ();
 		  return 0;
 		}
 	    } $options
@@ -4709,6 +4956,19 @@ proc check_effective_target_scalar_all_fma { } {
     return 0
 }
 
+# Return 1 if the compiler accepts the BPF __arena address space.  It does
+# only if configure found an assembler that can assemble addr_space_cast,
+# so like tls this decides even dg-do compile tests.
+
+proc check_effective_target_bpf_arena { } {
+    if { ![istarget bpf-*-*] } {
+	return 0
+    }
+    return [check_no_compiler_messages bpf_arena assembly {
+	int __arena *p;
+    }]
+}
+
 # Return 1 if the target supports compiling fixed-point,
 # 0 otherwise.
 
@@ -4721,37 +4981,57 @@ proc check_effective_target_fixed_point { } {
 # Return 1 if the target supports _BitInt(N), 0 otherwise.
 
 proc check_effective_target_bitint { } {
+    if [check_effective_target_c++] {
+	set opts "-std=c++29"
+    } else {
+	set opts "-std=c23"
+    }
     return [check_no_compiler_messages bitint object {
 	_BitInt (2) a = 1wb;
 	unsigned _BitInt (__BITINT_MAXWIDTH__) b = 0uwb;
-    } "-std=c23"]
+    } $opts]
 }
 
 # Return 1 if the target supports _BitInt(128), 0 otherwise.
 
 proc check_effective_target_bitint128 { } {
+    if [check_effective_target_c++] {
+	set opts "-std=c++29"
+    } else {
+	set opts "-std=c23"
+    }
     return [check_no_compiler_messages bitint128 object {
 	_BitInt (2) a = 1wb;
 	unsigned _BitInt (128) b = 0uwb;
-    } "-std=c23"]
+    } $opts]
 }
 
 # Return 1 if the target supports _BitInt(575), 0 otherwise.
 
 proc check_effective_target_bitint575 { } {
+    if [check_effective_target_c++] {
+	set opts "-std=c++29"
+    } else {
+	set opts "-std=c23"
+    }
     return [check_no_compiler_messages bitint575 object {
 	_BitInt (2) a = 1wb;
 	unsigned _BitInt (575) b = 0uwb;
-    } "-std=c23"]
+    } $opts]
 }
 
 # Return 1 if the target supports _BitInt(65535), 0 otherwise.
 
 proc check_effective_target_bitint65535 { } {
+    if [check_effective_target_c++] {
+	set opts "-std=c++29"
+    } else {
+	set opts "-std=c23"
+    }
     return [check_no_compiler_messages bitint65535 object {
 	_BitInt (2) a = 1wb;
 	unsigned _BitInt (65535) b = 0uwb;
-    } "-std=c23"]
+    } $opts]
 }
 
 # Return 1 if the target supports compiling decimal floating point,
@@ -6574,7 +6854,8 @@ foreach { armfunc armflag armdefs } {
 	v7a_thumb "-march=armv7-a+fp -mthumb" "__ARM_ARCH_7A__ && __thumb__"
 	v7a_fp_hard "-march=armv7-a+fp -mfpu=auto -mfloat-abi=hard" __ARM_ARCH_7A__
 	v7a_neon "-march=armv7-a+simd -mfpu=auto -mfloat-abi=softfp" "__ARM_ARCH_7A__ && __ARM_NEON__"
-	v7a_neon_thumb "-march=armv7-a+simd -mfpu=auto -mfloat-abi=softfp -mthumb" "__ARM_ARCH_7A__ && __ARM_NEON__ && __thumb__"
+    v7a_neon_thumb "-march=armv7-a+simd -mfpu=auto -mfloat-abi=softfp -mthumb" "__ARM_ARCH_7A__ && __ARM_NEON__ && __thumb__"
+	v7a_neon_hard "-march=armv7-a+simd -mfpu=auto -mfloat-abi=hard" "__ARM_ARCH_7A__ && __ARM_NEON__"
 	v7r "-march=armv7-r+fp" __ARM_ARCH_7R__
 	v7m "-march=armv7-m -mthumb -mfloat-abi=soft" __ARM_ARCH_7M__
 	v7em "-march=armv7e-m+fp -mthumb" __ARM_ARCH_7EM__
@@ -6974,6 +7255,24 @@ proc check_effective_target_arm_neon_hw { } {
     } [add_options_for_arm_neon ""]]
 }
 
+# Return true if this is an AArch64 target that can run the 64-bit
+# polynomial multiply (PMULL) instructions of FEAT_PMULL.
+
+proc check_effective_target_aarch64_pmull_hw { } {
+    if { ![istarget aarch64*-*-*] } {
+	return 0
+    }
+    return [check_runtime aarch64_pmull_hw_available {
+	#pragma GCC target "+aes"
+	int
+	main (void)
+	{
+	  asm volatile ("pmull v0.1q, v1.1d, v2.1d");
+	  return 0;
+	}
+    }]
+}
+
 # Return true if this is an AArch64 target that can run SVE code.
 
 proc check_effective_target_aarch64_sve_hw { } {
@@ -6990,6 +7289,24 @@ proc check_effective_target_aarch64_sve_hw { } {
     } [add_options_for_aarch64_sve ""]]
 }
 
+# Return true if this is an AArch64 target that can run LUT instructions.
+
+proc check_effective_target_aarch64_lut_hw { } {
+    if { ![istarget aarch64*-*-*] } {
+	return 0
+    }
+    return [check_runtime aarch64_lut_hw_available {
+	#pragma GCC target "+lut"
+	int
+	main (void)
+	{
+	  asm volatile ("movi v0.16b, #0\n\t"
+			"luti2 v0.16b, {v0.16b}, v0[0]" ::: "v0");
+	  return 0;
+	}
+    }]
+}
+
 # Return true if this is an AArch64 target that can run SVE2 code.
 
 proc check_effective_target_aarch64_sve2_hw { } {
@@ -7002,6 +7319,24 @@ proc check_effective_target_aarch64_sve2_hw { } {
 	main (void)
 	{
 	  asm volatile ("addp z0.b, p0/m, z0.b, z1.b");
+	  return 0;
+	}
+    }]
+}
+
+# Return true if this is an AArch64 target that can run SVE2 bit permute
+# instructions.
+
+proc check_effective_target_aarch64_sve2_bitperm_hw { } {
+    if { ![istarget aarch64*-*-*] } {
+	return 0
+    }
+    return [check_runtime aarch64_sve2_bitperm_hw_available {
+	#pragma GCC target "+sve2-bitperm"
+	int
+	main (void)
+	{
+	  asm volatile ("bext z0.b, z1.b, z2.b");
 	  return 0;
 	}
     }]
@@ -7219,7 +7554,7 @@ proc check_effective_target_arm_v8_1m_mve_fp_ok_nocache { } {
 	    #error "MVE intrinsics are not supported in Big-Endian mode."
 	    #endif
 	} "$flags -mthumb"] } {
-	    set et_arm_v8_1m_mve_fp_flags "$flags -mthumb --save-temps"
+	    set et_arm_v8_1m_mve_fp_flags "$flags -mthumb"
 	    return 1
 	}
     }
@@ -7441,7 +7776,7 @@ proc check_effective_target_arm_v8_1m_mve_ok_nocache { } {
 	    #endif
 	    #include <arm_mve.h>
 	} "$flags -mthumb"] } {
-	    set et_arm_v8_1m_mve_flags "$flags -mthumb --save-temps"
+	    set et_arm_v8_1m_mve_flags "$flags -mthumb"
 	    return 1
 	}
     }
@@ -7512,7 +7847,7 @@ proc check_effective_target_arm_v8_1m_mve_nofp_ok_nocache { } {
 	    #endif
 	    #include <arm_mve.h>
 	} "$flags -mthumb"] } {
-	    set et_arm_v8_1m_mve_nofp_flags "$flags -mthumb --save-temps"
+	    set et_arm_v8_1m_mve_nofp_flags "$flags -mthumb"
 	    return 1
 	}
     }
@@ -7678,6 +8013,23 @@ proc add_options_for_aarch64_f16f32dot_neon { flags } {
     }
     global et_aarch64_f16f32dot_neon_flags
     return "$flags $et_aarch64_f16f32dot_neon_flags"
+}
+
+# Return true if the target can execute AdvSIMD FP16-to-FP32 dot products.
+
+proc check_effective_target_aarch64_f16f32dot_hw { } {
+    if { ![check_effective_target_aarch64_f16f32dot_neon_ok] } {
+	return 0
+    }
+    return [check_runtime aarch64_f16f32dot_hw_available {
+	int
+	main (void)
+	{
+	  asm volatile ("movi v0.4s, 0; fdot v0.4s, v0.8h, v0.8h"
+			: : : "v0");
+	  return 0;
+	}
+    } [add_options_for_aarch64_f16f32dot_neon ""]]
 }
 
 # Return 1 if the target supports BFloat16 SIMD instructions, 0 otherwise.
@@ -7986,18 +8338,18 @@ proc check_effective_target_arm_v8_2a_dotprod_neon_hw { } {
 
 	  #ifdef __ARM_ARCH_ISA_A64
 	  asm ("udot %0.2s, %1.8b, %2.8b"
-	       : "=w"(results)
+	       : "+w"(results)
 	       : "w"(a), "w"(b)
 	       : /* No clobbers.  */);
 
 	  #else
 	  asm ("vudot.u8 %P0, %P1, %P2"
-	       : "=w"(results)
+	       : "+w"(results)
 	       : "w"(a), "w"(b)
 	       : /* No clobbers.  */);
 	  #endif
 
-	  return (results[0] == 8 && results[1] == 24) ? 1 : 0;
+	  return (results[0] == 8 && results[1] == 24) ? 0 : 1;
 	}
     } [add_options_for_arm_v8_2a_dotprod_neon ""]]
 }
@@ -8022,19 +8374,19 @@ proc check_effective_target_arm_v8_2a_i8mm_neon_hw { } {
 
 	  #ifdef __ARM_ARCH_ISA_A64
 	  asm ("usdot %0.2s, %1.8b, %2.8b"
-	       : "=w"(results)
+	       : "+w"(results)
 	       : "w"(a), "w"(b)
 	       : /* No clobbers.  */);
 
 	  #else
 	  asm ("vusdot.u8 %P0, %P1, %P2"
-	       : "=w"(results)
+	       : "+w"(results)
 	       : "w"(a), "w"(b)
 	       : /* No clobbers.  */);
 	  #endif
 
 	  return (vget_lane_u32 (results, 0) == 8
-		  && vget_lane_u32 (results, 1) == 24) ? 1 : 0;
+		  && vget_lane_u32 (results, 1) == 24) ? 0 : 1;
 	}
     } [add_options_for_arm_v8_2a_i8mm ""]]
 }
@@ -8183,6 +8535,17 @@ proc check_effective_target_arm_eabi { } {
 	#error not EABI
 	#else
 	int dummy;
+	#endif
+    }]
+}
+
+# Return 1 if this is a target that uses the Arm EABI unwinding table format.
+# Most Arm EABI targets do this, as does the TIC6X port.
+proc check_effective_target_arm_eabi_eh { } {
+    return [check_no_compiler_messages arm_eabi_eh object {
+	#include <unwind.h>
+	#if !defined (__ARM_EABI_UNWINDER__) || defined (__ARM_DWARF_EH__)
+	#error Not using the Arm EABI unwinder
 	#endif
     }]
 }
@@ -9263,7 +9626,9 @@ proc check_effective_target_vect_widen_sum_hi_to_si_pattern { } {
 	     || ([istarget aarch64*-*-*]
 		 && ![check_effective_target_aarch64_sve])
 	     || [is-effective-target arm_neon]
-	     || [istarget ia64-*-*] }}]
+	     || [istarget ia64-*-*]
+	     || ([istarget loongarch*-*-*]
+		 && [check_effective_target_loongarch_sx]) }}]
 }
 
 # Return 1 if the target plus current options supports a vector
@@ -9995,7 +10360,7 @@ proc check_vect_slp_store_usage { pattern macro } {
       remote_file build delete $output
 
       # Check pattern exits in lines, set it to zero if not found.
-      if { [regexp $pattern $lines] } then {
+      if { [regexp -- $pattern $lines] } then {
 	return 1
       }
 
@@ -11238,6 +11603,10 @@ proc is-effective-target { arg } {
 	  "ppc_recip_hw"   { set selected [check_ppc_recip_hw_available] }
 	  "ppc_cpu_supports_hw" { set selected [check_ppc_cpu_supports_hw_available] }
 	  "ppc_mma_hw"     { set selected [check_ppc_mma_hw_available] }
+	  "ppc_float16_hw"       { set selected [check_ppc_float16_hw_available] }
+	  "ppc_float16_runtime"  { set selected [check_ppc_float16_runtime_available] }
+	  "ppc_bf16_hw"      { set selected [check_ppc_bf16_hw_available] }
+	  "ppc_bf16_runtime" { set selected [check_ppc_bf16_runtime_available] }
 	  "dfp_hw"         { set selected [check_dfp_hw_available] }
 	  "htm_hw"         { set selected [check_htm_hw_available] }
 	  "named_sections" { set selected [check_named_sections_available] }
@@ -12033,12 +12402,101 @@ proc check_effective_target_amx_movrs { } {
 proc check_effective_target_acev1 { } {
     return [check_no_compiler_messages acev1 object {
 	void
-	_bsr0_init ()
+	_bsr_init ()
 	{
-	  __builtin_ia32_bsr0init ();
+	  __builtin_ia32_bsrinit ();
 	}
 
     } "-macev1" ]
+}
+
+# Return 1 if avx10_3 instructions can be compiled.
+proc check_effective_target_avx10_3 { } {
+    return [check_no_compiler_messages avx10_3 object {
+	typedef int __m128i __attribute__ ((__vector_size__ (16)));
+	typedef _Float16 __v8hf __attribute__ ((__vector_size__ (16)));
+	typedef _Float16 __m128h __attribute__ ((__vector_size__ (16)));
+	__m128i
+	__mm_cvts_ph_bf4 (__m128h __A)
+	{
+	  return (__m128i) __builtin_ia32_vcvtph2bf4s128 ((__v8hf) __A);
+	}
+
+    } "-mavx10.3" ]
+}
+
+# Return 1 if acev2 instructions can be compiled.
+proc check_effective_target_acev2 { } {
+    return [check_no_compiler_messages acev2 object {
+	typedef char __m512i __attribute__ ((__vector_size__ (64)));
+	typedef char __v64qi __attribute__ ((__vector_size__ (64)));
+	void
+	_tile_op4mxbsu_ps (__m512i __A, __m512i __B)
+	{
+	  __builtin_ia32_top4mxbsups (1, (__v64qi) __A, (__v64qi) __B, 9);
+	}
+
+    } "-macev2" ]
+}
+
+# Return 1 if aceopfp16 instructions can be compiled.
+proc check_effective_target_aceopfp16 { } {
+    return [check_no_compiler_messages aceopfp16 object {
+	typedef _Float16 __m512h __attribute__ ((__vector_size__ (64)));
+	typedef _Float16 __v32hf __attribute__ ((__vector_size__ (64)));
+	void
+	_tile_op2ph_ps (__m512h __A, __m512h __B)
+	{
+	  __builtin_ia32_top2phps (1, (__v32hf) __A, (__v32hf) __B);
+	}
+
+    } "-maceopfp16" ]
+}
+
+# Return 1 if aceopfp32 instructions can be compiled.
+proc check_effective_target_aceopfp32 { } {
+    return [check_no_compiler_messages aceopfp32 object {
+	typedef float __m512 __attribute__ ((__vector_size__ (64)));
+	typedef float __v16sf __attribute__ ((__vector_size__ (64)));
+	void
+	_tile_op1ps (__m512 __A, __m512 __B)
+	{
+	  __builtin_ia32_top1ps_round (1, (__v16sf) __A, (__v16sf) __B, 4);
+	}
+
+    } "-maceopfp32" ]
+}
+
+# Return 1 if aceopfp64 instructions can be compiled.
+proc check_effective_target_aceopfp64 { } {
+    return [check_no_compiler_messages aceopfp64 object {
+	typedef double __m512d __attribute__ ((__vector_size__ (64)));
+	typedef double __v8df __attribute__ ((__vector_size__ (64)));
+	void
+	_tile_op1pd (__m512d __A, __m512d __B, __m512d __C)
+	{
+	  __builtin_ia32_top1pd_round (1, (__v8df) __A, (__v8df) __B,
+				       (__v8df) __C, 4);
+	}
+
+    } "-maceopfp64" ]
+}
+
+# Return 1 if avx10vpmldsabflydq instructions can be compiled.
+proc check_effective_target_avx10vpmldsabflydq { } {
+    return [check_no_compiler_messages avx10vpmldsabflydq object {
+	typedef int __m128i __attribute__ ((__vector_size__ (16)));
+	typedef int __v4si __attribute__ ((__vector_size__ (16)));
+	__m128i
+	_mm_mldsabflydq_epi32 (__m128i __A, __m128i __B,
+			      __m128i __C)
+	{
+	  return (__m128i) __builtin_ia32_mldsabflydq128 ((__v4si) __A,
+							  (__v4si) __B,
+							  (__v4si) __C,
+							  1);
+	}
+    } "-mavx10vpmldsabflydq" ]
 }
 
 # Return 1 if sse instructions can be compiled.
@@ -13390,9 +13848,9 @@ proc check_effective_target_aarch64_gas_has_dtprel_reloc { } {
 set exts {
     "bf16" "cmpbr" "crc" "crypto" "dotprod" "f32mm" "f64mm" "faminmax"
     "fp" "fp8" "fp8dot2" "fp8dot4" "fp8fma" "i8mm" "ls64" "lse" "lut"
-    "sb" "simd" "sve-b16b16" "sve" "sve2" "sve-sm4" "sve-aes" "sve-aes2"
-    "sve-bitperm" "sve-sha3" "f8f16mm" "f8f32mm" "sve-f16f32mm"
-    "sme-f8f16" "sme-f8f32"
+    "sb" "simd" "f16mm" "f16f32mm" "sve-b16b16" "sve" "sve2" "sve-sm4"
+    "sve-aes" "sve-aes2" "sve-bitperm" "sve-sha3" "f8f16mm" "f8f32mm"
+    "sve-f16f32mm" "sve-b16mm" "sme-f8f16" "sme-f8f32"
     "sme-b16b16" "sme-f16f16" "sme-i16i64" "sme" "sme2" "sme2p1" "sme2p2"
     "sme2p3"
 	"sme-tmop"
@@ -13801,16 +14259,6 @@ proc scan-ltrans-tree-dump-dem_required_options {} {
 }
 proc scan-ltrans-tree-dump-dem-not_required_options {} {
     return "-flto-partition=one"
-}
-
-# Return 1 if the target uses comdat groups.
-
-proc check_effective_target_comdat_group {} {
-    return [check_no_messages_and_pattern comdat_group "\.section\[^\n\r]*,comdat|\.group\[^\n\r]*,#comdat" assembly {
-	// C++
-	inline int foo () { return 1; }
-	int (*fn) () = foo;
-    }]
 }
 
 # Return 1 if target supports __builtin_eh_return
@@ -14395,9 +14843,10 @@ proc check_effective_target_arm_v8_3a_complex_neon_hw { } {
 	main (void)
 	{
 
-	  float32x2_t results = {-4.0,5.0};
+	  /* A zero addend makes the result independent of lane order.  */
+	  float32x2_t results;
 	  float32x2_t a = {1.0,3.0};
-	  float32x2_t b = {2.0,5.0};
+	  float32x2_t b = {0.0,0.0};
 
 	  #ifdef __ARM_ARCH_ISA_A64
 	  asm ("fcadd %0.2s, %1.2s, %2.2s, #90"
@@ -14412,7 +14861,7 @@ proc check_effective_target_arm_v8_3a_complex_neon_hw { } {
 	       : /* No clobbers.  */);
 	  #endif
 
-	  return (results[0] == 8 && results[1] == 24) ? 0 : 1;
+	  return (results[0] == 1 && results[1] == 3) ? 0 : 1;
 	}
     } [add_options_for_arm_v8_3a_complex_neon ""]]
 }
@@ -15289,4 +15738,10 @@ proc check_effective_target_can_deref_null { } {
 	  return 0;
 	}
       } "-O0 -fno-delete-null-pointer-checks -Wno-null-dereference"]
+}
+
+# amdgcn/SIMT?
+
+proc check_effective_target_amdgcn_simt { } {
+    return 0
 }

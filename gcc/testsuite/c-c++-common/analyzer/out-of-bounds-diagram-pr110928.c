@@ -18,6 +18,7 @@ int16_t e() {
   int32_t f[5];
   for (f[2] = 3; f[2]; --f[2])
     d(0);
+  return 0;
 }
 
 int main() { e(); }

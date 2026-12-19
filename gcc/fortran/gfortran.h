@@ -1401,36 +1401,33 @@ enum gfc_omp_depend_doacross_op
   OMP_DOACROSS_SINK
 };
 
-enum gfc_omp_map_op
+enum gfc_omp_map_op : uint16_t
 {
-  OMP_MAP_ALLOC = 0,
-  OMP_MAP_TO = 1 << 0,
-  OMP_MAP_FROM = 1 << 1,
-  OMP_MAP_TOFROM = OMP_MAP_TO | OMP_MAP_FROM,
-  OMP_MAP_IF_PRESENT = 1 << 2,
-  OMP_MAP_ATTACH = 1 << 3,
-  OMP_MAP_DELETE = 1 << 4,
-  OMP_MAP_DETACH = 1 << 5,
-  OMP_MAP_FORCE_ALLOC = 1 << 6,
-  OMP_MAP_FORCE_TO = OMP_MAP_FORCE_ALLOC | OMP_MAP_TO,
-  OMP_MAP_FORCE_FROM = OMP_MAP_FORCE_ALLOC | OMP_MAP_FROM,
-  OMP_MAP_FORCE_TOFROM = OMP_MAP_FORCE_ALLOC | OMP_MAP_TOFROM,
-  OMP_MAP_FORCE_PRESENT = 1 << 7,
-  OMP_MAP_FORCE_DEVICEPTR = 1 << 8,
-  OMP_MAP_DEVICE_RESIDENT = 1 << 9,
-  OMP_MAP_LINK = 1 << 10,
-  OMP_MAP_RELEASE = 1 << 11,
-  OMP_MAP_ALWAYS_TO = (1 << 12) | OMP_MAP_TO,
-  OMP_MAP_ALWAYS_FROM = (1 << 12) | OMP_MAP_FROM,
-  OMP_MAP_ALWAYS_TOFROM = (1 << 12) | OMP_MAP_TOFROM,
-  OMP_MAP_PRESENT_ALLOC = 1 << 13,
-  OMP_MAP_PRESENT_TO = (1 << 13) | OMP_MAP_TO,
-  OMP_MAP_PRESENT_FROM = (1 << 13) | OMP_MAP_FROM,
-  OMP_MAP_PRESENT_TOFROM = (1 << 13) | OMP_MAP_TOFROM,
-  OMP_MAP_ALWAYS_PRESENT_TO = OMP_MAP_ALWAYS_TO | OMP_MAP_PRESENT_TO,
-  OMP_MAP_ALWAYS_PRESENT_FROM = OMP_MAP_ALWAYS_FROM | OMP_MAP_PRESENT_FROM,
-  OMP_MAP_ALWAYS_PRESENT_TOFROM = OMP_MAP_ALWAYS_TOFROM | OMP_MAP_PRESENT_TOFROM,
-  OMP_MAP_UNSET = 1 << 14
+  /* map-types - ALLOC + RELEASE = STORAGE, while mostly the same, ALLOC is not
+     permitted on map exiting and RELEASE not on map entering constructs; thus,
+     all variants have been kept.  Note the bit pattern below for
+     storage/alloc/release and for to/from/tofrom; that is to make it easier to
+     merge map clauses; cf. trans-openmp.cc's gfc_trans_omp_clauses under
+     OMP_LIST_MAP -> remove duplicates.  */
+
+  OMP_MAP_STORAGE,      /* 0b0000  */
+  OMP_MAP_ALLOC,        /* 0b0001  */
+  OMP_MAP_RELEASE,      /* 0b0010  */
+  OMP_MAP_TO = 4,       /* 0b0100  */
+  OMP_MAP_FROM = 8,     /* 0b1000  */
+  OMP_MAP_TOFROM = 12,  /* 0b1100  */
+
+  /* OpenACC  */
+  OMP_MAP_IF_PRESENT = 16,	/* b0001'0000  */
+  OMP_MAP_FORCE_PRESENT = 32,   /* b0010'0000  */
+
+  /* internally used map types  */
+  OMP_MAP_ATTACH = 48,		/* b0011'0000  */
+  OMP_MAP_DETACH = 64,		/* b0100'0000  */
+  OMP_MAP_FORCE_DEVICEPTR = 80, /* b0101'0000  */
+  OMP_MAP_DEVICE_RESIDENT = 96, /* b0110'0000  */
+  OMP_MAP_LINK = 112,		/* b0111'0000  */
+  OMP_MAP_UNSET = 128		/* b1000'0000 = 8 bits used  */
 };
 
 enum gfc_omp_defaultmap
@@ -1478,8 +1475,15 @@ typedef struct gfc_omp_namelist
       gfc_omp_depend_doacross_op depend_doacross_op;
       struct
         {
-	  enum gfc_omp_map_op op : 16;
-	  bool readonly;
+	  enum gfc_omp_map_op op;
+	  bool always : 1;
+	  bool delete_p : 1;
+	  bool present : 1;
+	  bool self : 1;
+	  bool close : 1;
+	  /* OpenACC only:  */
+	  bool force : 1;
+	  bool readonly : 1;
         } map;
       gfc_expr *align;
       struct
@@ -1971,6 +1975,9 @@ typedef struct gfc_st_label
 
   gfc_namespace *ns;
   int omp_region;
+
+  /* Set by gfc_resolve_dt once a FORMAT's output width warnings are done.  */
+  bool output_width_checked;
 }
 gfc_st_label;
 
@@ -2523,6 +2530,8 @@ typedef struct gfc_namespace
   /* OpenMP requires. */
   unsigned omp_requires:8;
   unsigned omp_target_seen:1;
+  /* Set to 1 if a construct of the program unit runs code on a device.  */
+  unsigned omp_offload_seen:1;
 
   /* Set to 1 if this is an implicit OMP structured block.  */
   unsigned omp_structured_block:1;
@@ -3561,6 +3570,21 @@ typedef struct gfc_finalizer
 gfc_finalizer;
 #define gfc_get_finalizer() XCNEW (gfc_finalizer)
 
+/* Used in trans-openmp.cc and openmp.cc to distinguish the OpenMP/OpenACC
+   region.  Value < vs. >= GFC_ORT_ACC can be used to distinguish OpenMP vs.
+   OpenACC.  */
+
+enum gfc_omp_region_type
+{
+  GFC_ORT_OMP,
+  GFC_ORT_OMP_DECLARE_SIMD,
+  GFC_ORT_OMP_DECLARE_MAPPER,
+  GFC_ORT_OMP_EXIT_DATA,
+  GFC_ORT_ACC,
+  GFC_ORT_ACC_DECLARE,
+  GFC_ORT_ACC_EXIT_DATA
+};
+
 
 /************************ Function prototypes *************************/
 
@@ -4230,7 +4254,7 @@ bool gfc_resolve_index (gfc_expr *, int);
 bool gfc_resolve_dim_arg (gfc_expr *);
 bool gfc_resolve_substring (gfc_ref *, bool *);
 void gfc_resolve_substring_charlen (gfc_expr *);
-void gfc_resolve_sync_stat (struct sync_stat *);
+bool gfc_resolve_sync_stat (struct sync_stat *);
 gfc_expr *gfc_expr_to_initialize (gfc_expr *);
 bool gfc_type_is_extensible (gfc_symbol *);
 bool gfc_resolve_intrinsic (gfc_symbol *, locus *);
@@ -4407,6 +4431,7 @@ bool gfc_invalid_unsigned_ops (gfc_expr *, gfc_expr *);
 
 /* class.cc */
 void gfc_fix_class_refs (gfc_expr *e);
+gfc_component *gfc_pdt_len_component (gfc_symbol *);
 void gfc_add_component_ref (gfc_expr *, const char *);
 void gfc_add_class_array_ref (gfc_expr *);
 #define gfc_add_data_component(e)     gfc_add_component_ref(e,"_data")

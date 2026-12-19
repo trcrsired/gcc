@@ -47,6 +47,8 @@ int cobol_lineno(void);
 
 unsigned long gb4( size_t input );
 
+void save_subscripts( struct cbl_refer_t& refer );
+
 template <typename P>
 static inline const void *
 as_voidp( P p ) {
@@ -64,7 +66,7 @@ namespace match_proc {
                           const cbl_name_t para, const cbl_name_t qual );
   // Add PERFORM to statement list.
   void statement_add();
-  // Verify all statements and report problems. 
+  // Verify all statements and report problems.
   bool statements_verify();
 }
 

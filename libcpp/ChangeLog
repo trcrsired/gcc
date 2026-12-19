@@ -1,3 +1,56 @@
+2026-12-14  Jakub Jelinek  <jakub@redhat.com>
+
+	P3666R5
+	* expr.cc (interpret_int_suffix): Don't return 0 for wb
+	for C++.
+	(cpp_classify_number): Emit a pedwarn for C++ < 29 uses
+	of wb.
+
+2026-12-10  Jakub Jelinek  <jakub@redhat.com>
+
+	* init.cc (cpp_init_builtins): Bump __cplusplus for C++26
+	to 202611L.
+
+2026-12-05  Oleg Tolmatcev  <oleg.tolmatcev@gmail.com>
+
+	* internal.h (struct lexer_state): Add in_paste.
+	* macro.cc (paste_tokens): Set and clear in_paste.
+	* lex.cc (lex_raw_string): Don't increment the line when in_paste.
+
+2026-11-26  Jakub Jelinek  <jakub@redhat.com>
+
+	* combining-chars.inc: Regenerated.
+	* printable-chars.inc: Regenerated.
+
+2026-11-24  Jakub Jelinek  <jakub@redhat.com>
+
+	* include/cpplib.h (struct cpp_options): Add
+	cpp_warn_deprecated_octal_literal member.
+	(enum cpp_warning_reason): Add CPP_W_DEPRECATED_OCTAL_LITERAL.
+	* expr.cc (cpp_classify_number): Emit -Wdeprecated-octal-literal.
+
+2026-11-21  Jakub Jelinek  <jakub@redhat.com>
+
+	P0085R5
+	* init.cc (lang_defaults): Set octal_constants for C++29.
+	* expr.cc (cpp_classify_number): Parse 0o and 0O prefixes even for
+	C++.  Emit different diagnostics for C++ if octal_constants is
+	false.
+
+2026-11-15  Kael Andrew Franco  <kaelfandrew@gmail.com>
+
+	PR bootstrap/112422
+	* configure.ac: Remove check for limits.h.
+	* config.in: Regenerate.
+	* configure: Regenerate.
+	* system.h: Remove #ifndef UCHAR_MAX and HAVE_LIMITS_H.
+
+2026-11-08  Jason Merrill  <jason@redhat.com>
+
+	PR c++/127940
+	* files.cc (_cpp_stack_include): Use _cpp_FFK_HAS_INCLUDE
+	to check for an alternate header.
+
 2026-10-27  Wilco Dijkstra  <wilco.dijkstra@arm.com>
 
 	* lex.cc (search_line_neon): Use ULL instead of UL.

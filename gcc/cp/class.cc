@@ -593,7 +593,7 @@ build_simple_base_path (tree expr, tree binfo)
 	/* We don't use build_class_member_access_expr here, as that
 	   has unnecessary checks, and more importantly results in
 	   recursive calls to dfs_walk_once.  */
-	int type_quals = cp_type_quals (TREE_TYPE (expr));
+	auto type_quals = cp_type_quals (TREE_TYPE (expr));
 
 	expr = build3 (COMPONENT_REF,
 		       cp_build_qualified_type (type, type_quals),
@@ -7316,9 +7316,13 @@ layout_class_type (tree t, tree *virtuals_p)
 	  width = tree_to_uhwi (DECL_SIZE (field));
 	  if (width != TYPE_PRECISION (ftype))
 	    {
-	      TREE_TYPE (field)
-		= c_build_bitfield_integer_type (width,
-						 TYPE_UNSIGNED (ftype));
+	      if (BITINT_TYPE_P (ftype) && width >= 1)
+		TREE_TYPE (field)
+		  = build_bitint_type (width, TYPE_UNSIGNED (ftype));
+	      else
+		TREE_TYPE (field)
+		  = c_build_bitfield_integer_type (width,
+						   TYPE_UNSIGNED (ftype));
 	      TREE_TYPE (field)
 		= cp_build_qualified_type (TREE_TYPE (field),
 					   cp_type_quals (ftype));
@@ -7374,7 +7378,8 @@ layout_class_type (tree t, tree *virtuals_p)
 	     to that width.  */
 	  && (DECL_SIZE (field) == NULL_TREE
 	      || integer_zerop (DECL_SIZE (field)))
-	  && TREE_TYPE (field) != error_mark_node)
+	  && TREE_TYPE (field) != error_mark_node
+	  && DECL_BIT_FIELD (field))
 	SET_DECL_FIELD_CXX_ZERO_WIDTH_BIT_FIELD (field, 1);
       check_non_pod_aggregate (field);
     }

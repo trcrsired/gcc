@@ -339,7 +339,7 @@ public:
     gcc_assert (TYPE_MODE (TREE_TYPE (pg)) == TYPE_MODE (TREE_TYPE (pn)));
 
     if (is_pfalse (pg) || is_pfalse (pn))
-      return f.fold_call_to (build_minus_one_cst (TREE_TYPE (f.lhs)));
+      return f.fold_call_to (build_minus_one_cst (f.ret_type));
 
     if (TREE_CODE (pg) != VECTOR_CST
 	|| TREE_CODE (pn) != VECTOR_CST)
@@ -359,14 +359,13 @@ public:
       {
 	unsigned int idx = m_first ? i : nelts - 1 - i;
 	if (tree_to_shwi (VECTOR_CST_ENCODED_ELT (pa, idx)) != 0)
-	  return f.fold_call_to (build_int_cst (TREE_TYPE (f.lhs),
-						m_first
-						? i / elt_size
-						: (nelts_full_vector - 1
-						   - i / elt_size)));
+	  return f.fold_call_to (
+	    build_int_cst (f.ret_type,
+			   m_first ? i / elt_size
+				   : (nelts_full_vector - 1 - i / elt_size)));
       }
 
-    return f.fold_call_to (build_minus_one_cst (TREE_TYPE (f.lhs)));
+    return f.fold_call_to (build_minus_one_cst (f.ret_type));
   }
 
   rtx
@@ -1068,7 +1067,9 @@ FUNCTION (svaddlbt, unspec_based_function, (UNSPEC_SADDLBT))
 FUNCTION (svaddlt, unspec_based_function, (UNSPEC_SADDLT, UNSPEC_UADDLT))
 FUNCTION (svaddp, unspec_based_pred_function, (UNSPEC_ADDP, UNSPEC_ADDP,
 					       UNSPEC_FADDP))
+FUNCTION (svaddqp, unspec_based_function, (UNSPEC_ADDQP, UNSPEC_ADDQP))
 FUNCTION (svaddqv, reduction, (UNSPEC_ADDQV, UNSPEC_ADDQV, UNSPEC_FADDQV))
+FUNCTION (svaddsubp, unspec_based_function, (UNSPEC_ADDSUBP, UNSPEC_ADDSUBP))
 FUNCTION (svaddwb, unspec_based_function, (UNSPEC_SADDWB, UNSPEC_UADDWB))
 FUNCTION (svaddwt, unspec_based_function, (UNSPEC_SADDWT, UNSPEC_UADDWT))
 FUNCTION (svaesd, fixed_insn_function, (CODE_FOR_aarch64_sve2_aesd))
@@ -1320,6 +1321,7 @@ FUNCTION (svsublb, unspec_based_function, (UNSPEC_SSUBLB, UNSPEC_USUBLB))
 FUNCTION (svsublbt, unspec_based_function, (UNSPEC_SSUBLBT))
 FUNCTION (svsublt, unspec_based_function, (UNSPEC_SSUBLT, UNSPEC_USUBLT))
 FUNCTION (svsubltb, unspec_based_function, (UNSPEC_SSUBLTB))
+FUNCTION (svsubp, unspec_based_pred_function, (UNSPEC_SUBP, UNSPEC_SUBP))
 FUNCTION (svsubwb, unspec_based_function, (UNSPEC_SSUBWB, UNSPEC_USUBWB))
 FUNCTION (svsubwt, unspec_based_function, (UNSPEC_SSUBWT, UNSPEC_USUBWT))
 FUNCTION (svtbl2, svtbl2_impl,)

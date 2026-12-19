@@ -49,20 +49,19 @@
 (define_insn "atomic_load_rvwmo<mode>"
   [(set (match_operand:ANYI 0 "register_operand" "=r,r")
 	(unspec_volatile:ANYI
-	    [(match_operand:ANYI 1 "memory_operand" "m,A")
+	    [(match_operand:ANYI 1 "memory_operand" "th_m_noi,A")
 	     (match_operand:SI 2 "const_int_operand" "B2,B1")]
 	 UNSPECV_ATOMIC_LOAD))]
   "!TARGET_ZTSO"
   {
-    enum memmodel model = (enum memmodel) INTVAL (operands[2]);
-    model = memmodel_base (model);
+    enum memmodel model = memmodel_base (INTVAL (operands[2]));
 
+    if (riscv_zalasr_load_p (model))
+      return "<load>.aq\t%0,%1";
     if (model == MEMMODEL_SEQ_CST)
       return "fence\trw,rw\;"
 	     "<load>\t%0,%1\;"
 	     "fence\tr,rw";
-    if (TARGET_ZALASR && model == MEMMODEL_ACQUIRE)
-      return "<load>.aq\t%0,%1";
     if (model == MEMMODEL_ACQUIRE)
       return "<load>\t%0,%1\;"
 	     "fence\tr,rw";
@@ -70,28 +69,25 @@
   }
   [(set_attr "type" "multi")
    (set (attr "length")
-	(symbol_ref "(is_mm_seq_cst (memmodel_from_int (INTVAL (operands[2]))) ? 12
-		      : is_mm_acquire (memmodel_from_int (INTVAL (operands[2]))) ? 8
-		      : 4)"))])
+	(symbol_ref "riscv_atomic_load_length (INTVAL (operands[2]))"))])
 
 (define_insn "atomic_load_rvwmo<X:mode><SUBX:mode><code>"
   [(set (match_operand:X 0 "register_operand" "=r,r")
 	(cond_extend:X
 	    (unspec_volatile:SUBX
-		[(match_operand:SUBX 1 "memory_operand" "m,A")
-		(match_operand:SUBX 2 "const_int_operand" "B2,B1")]
-	    UNSPECV_ATOMIC_LOAD)))]
+		[(match_operand:SUBX 1 "memory_operand" "th_m_noi,A")
+		 (match_operand:SI 2 "const_int_operand" "B2,B1")]
+	     UNSPECV_ATOMIC_LOAD)))]
   "!TARGET_ZTSO"
   {
-    enum memmodel model = (enum memmodel) INTVAL (operands[2]);
-    model = memmodel_base (model);
+    enum memmodel model = memmodel_base (INTVAL (operands[2]));
 
+    if (riscv_zalasr_load_p (model))
+      return "<SUBX:load>.aq\t%0,%1";
     if (model == MEMMODEL_SEQ_CST)
       return "fence\trw,rw\;"
 	     "<SUBX:load><u>\t%0,%1\;"
 	     "fence\tr,rw";
-    if (TARGET_ZALASR && model == MEMMODEL_ACQUIRE)
-      return "<SUBX:load><u>.aq\t%0,%1";
     if (model == MEMMODEL_ACQUIRE)
       return "<SUBX:load><u>\t%0,%1\;"
 	     "fence\tr,rw";
@@ -100,14 +96,12 @@
   }
   [(set_attr "type" "multi")
    (set (attr "length")
-	(symbol_ref "(is_mm_seq_cst (memmodel_from_int (INTVAL (operands[2]))) ? 12
-		      : is_mm_acquire (memmodel_from_int (INTVAL (operands[2]))) ? 8
-		      : 4)"))])
+	(symbol_ref "riscv_atomic_load_length (INTVAL (operands[2]))"))])
 
-;; Implement atomic stores with conservative fences.
-;; This allows us to be compatible with the ISA manual Table A.6 and Table A.7.
+;; Both A6S and A7 can use an RCsc store-release for a seq_cst store.
+;; With an ordinary store, the trailing fence supplies the same ordering.
 (define_insn "atomic_store_rvwmo<mode>"
-  [(set (match_operand:ANYI 0 "memory_operand" "=m,A")
+  [(set (match_operand:ANYI 0 "memory_operand" "=th_m_noi,A")
 	(unspec_volatile:ANYI
 	    [(match_operand:ANYI 1 "reg_or_0_operand" "rJ,rJ")
 	     (match_operand:SI 2 "const_int_operand" "B4,B3")]
@@ -117,8 +111,7 @@
     enum memmodel model = (enum memmodel) INTVAL (operands[2]);
     model = memmodel_base (model);
 
-    if (TARGET_ZALASR
-	&& (model == MEMMODEL_RELEASE || model == MEMMODEL_SEQ_CST))
+    if (riscv_zalasr_store_p (model))
       return "<store>.rl\t%z1,%0";
     if (model == MEMMODEL_SEQ_CST)
       return "fence\trw,w\;"
@@ -132,6 +125,9 @@
   }
   [(set_attr "type" "multi")
    (set (attr "length")
-	(symbol_ref "(is_mm_seq_cst (memmodel_from_int (INTVAL (operands[2]))) ? 12
-		      : is_mm_release (memmodel_from_int (INTVAL (operands[2]))) ? 8
-		      : 4)"))])
+	(cond [(match_test "TARGET_ZALASR") (const_int 4)
+	       (match_test "memmodel_base (INTVAL (operands[2]))
+			    == MEMMODEL_SEQ_CST") (const_int 12)
+	       (match_test "memmodel_base (INTVAL (operands[2]))
+			    == MEMMODEL_RELEASE") (const_int 8)]
+	      (const_int 4)))])

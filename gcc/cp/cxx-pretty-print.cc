@@ -350,6 +350,22 @@ pp_cxx_enumeration_constant (cxx_pretty_printer *pp, tree e)
     }
 }
 
+/* Print a splice-expression of the form splice-specifier:
+   splice-expression:
+     splice-specifier
+     template splice-specifier  */
+
+static void
+pp_cxx_splice_expr (cxx_pretty_printer *pp, tree t)
+{
+  if (SPLICE_EXPR_TEMPLATE_P (t))
+    pp_cxx_ws_string (pp, "template");
+  pp_cxx_ws_string (pp, "[:");
+  pp_cxx_whitespace (pp);
+  pp->expression (TREE_OPERAND (t, 0));
+  pp_cxx_whitespace (pp);
+  pp_cxx_ws_string (pp, ":]");
+}
 
 void
 cxx_pretty_printer::constant (tree t)
@@ -510,6 +526,10 @@ cxx_pretty_printer::primary_expression (tree t)
 
     case REQUIRES_EXPR:
       pp_cxx_requires_expr (this, t);
+      break;
+
+    case SPLICE_EXPR:
+      pp_cxx_splice_expr (this, t);
       break;
 
     default:
@@ -902,6 +922,7 @@ cxx_pretty_printer::unary_expression (tree t)
     case REFLECT_EXPR:
       {
 	pp_cxx_ws_string (this, "^^");
+	set_padding (pp_none);
 	tree h = REFLECT_EXPR_HANDLE (t);
 	if (DECL_P (h))
 	  declaration (h);
@@ -1024,6 +1045,8 @@ cxx_pretty_printer::conditional_expression (tree e)
       pp_question (this);
       pp_space (this);
       expression (TREE_OPERAND (e, 1));
+      pp_space (this);
+      pp_colon (this);
       pp_space (this);
       assignment_expression (TREE_OPERAND (e, 2));
     }
@@ -1165,6 +1188,7 @@ cxx_pretty_printer::expression (tree t)
     case TEMPLATE_TEMPLATE_PARM:
     case STMT_EXPR:
     case REQUIRES_EXPR:
+    case SPLICE_EXPR:
       primary_expression (t);
       break;
 
@@ -1440,6 +1464,21 @@ cxx_pretty_printer::simple_type_specifier (tree t)
 
     case TRAIT_TYPE:
       pp_cxx_trait (this, t);
+      break;
+
+    case BITINT_TYPE:
+      if (TYPE_NAME (t) == NULL_TREE
+	  && TYPE_PRECISION (t) == 0
+	  && BITINT_PREC (t))
+	{
+	  if (TYPE_UNSIGNED (t))
+	    pp_c_ws_string (this, "unsigned");
+	  pp_c_ws_string (this, "_BitInt(");
+	  expression (BITINT_PREC (t));
+	  pp_right_paren (this);
+	  break;
+	}
+      c_pretty_printer::simple_type_specifier (t);
       break;
 
     case OPAQUE_TYPE:
@@ -2298,10 +2337,15 @@ pp_cxx_namespace_alias_definition (cxx_pretty_printer *pp, tree t)
   pp_cxx_whitespace (pp);
   pp_equal (pp);
   pp_cxx_whitespace (pp);
-  if (DECL_CONTEXT (DECL_NAMESPACE_ALIAS (t)))
-    pp_cxx_nested_name_specifier (pp,
-				  DECL_CONTEXT (DECL_NAMESPACE_ALIAS (t)));
-  pp_cxx_qualified_id (pp, DECL_NAMESPACE_ALIAS (t));
+  tree alias = DECL_NAMESPACE_ALIAS (t);
+  if (dependent_namespace_p (alias))
+    pp->expression (alias);
+  else
+    {
+      if (DECL_CONTEXT (alias))
+	pp_cxx_nested_name_specifier (pp, DECL_CONTEXT (alias));
+      pp_cxx_qualified_id (pp, alias);
+    }
   pp_cxx_semicolon (pp);
 }
 

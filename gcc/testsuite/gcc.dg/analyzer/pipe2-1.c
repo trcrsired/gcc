@@ -9,7 +9,7 @@ void
 test_leak (void)
 {
   int fds[2];
-  if (pipe2 (fds, 0) == -1) /* { dg-message "when 'pipe2' succeeds" } */
+  if (pipe2 (fds, 0) == -1) /* { dg-message "when 'pipe2' succeeds \\(returning 0\\)" } */
     /* { dg-message "opened here as read-write" "sm msg" { target *-*-* } .-1 }} */
     return;
 } /* { dg-line leak } */
@@ -24,8 +24,6 @@ test_close (void)
   int fds[2];
   if (pipe2 (fds, 0) == -1)
     return;
-  __analyzer_describe (0, fds[0]); /* { dg-warning "CONJURED" } */
-  __analyzer_describe (0, fds[1]); /* { dg-warning "CONJURED" } */
   close (fds[0]);
   close (fds[1]);
 }
@@ -34,7 +32,7 @@ void
 test_unchecked (void)
 {
   int fds[2];
-  pipe2 (fds, 0); /* { dg-message "when 'pipe2' fails" } */
+  pipe2 (fds, 0); /* { dg-message "when 'pipe2' fails \\(returning -1\\)" } */
   close (fds[0]); /* { dg-warning "use of uninitialized value 'fds\\\[0\\\]'" } */
   close (fds[1]); /* { dg-warning "use of uninitialized value 'fds\\\[1\\\]'" } */
 }

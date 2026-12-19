@@ -65,8 +65,10 @@ static const advsimd_vec_cost hip12_advsimd_vector_cost =
   9, /* reduc_f16_cost  */
   6, /* reduc_f32_cost  */
   3, /* reduc_f64_cost  */
+  0, /* reduc_dotprod_cost  */
   2, /* store_elt_extra_cost  */
   2, /* vec_to_scalar_cost  */
+  2, /* vec_deconstruct_lane_cost  */
   4, /* scalar_to_vec_cost  */
   6, /* align_load_cost  */
   6, /* unalign_load_cost  */
@@ -101,8 +103,10 @@ static const sve_vec_cost hip12_sve_vector_cost =
     22, /* reduc_f32_cost  */
     /* Likewise for 3 scalar FADDs (~2 cycles) vs. 9: 6 + 7.  */
     13, /* reduc_f64_cost  */
+    0, /* reduc_dotprod_cost  */
     2, /* store_elt_extra_cost  */
     2, /* vec_to_scalar_cost  */
+    2, /* vec_deconstruct_lane_cost  */
     4, /* scalar_to_vec_cost  */
     6, /* align_load_cost  */
     6, /* unalign_load_cost  */
@@ -159,7 +163,9 @@ static const aarch64_sve_vec_issue_info hip12_sve_issue_info =
   },
   2, /* pred_ops_per_cycle  */
   2, /* while_pred_ops  */
+  1, /* int_cmp_ops  */
   2, /* int_cmp_pred_ops  */
+  1, /* fp_cmp_ops  */
   1, /* fp_cmp_pred_ops  */
   1, /* gather_scatter_pair_general_ops  */
   1 /* gather_scatter_pair_pred_ops  */
@@ -205,9 +211,9 @@ static const struct tune_params hip12_tunings =
   (AARCH64_FUSE_BASE
    | AARCH64_FUSE_CMP_CSEL
    | AARCH64_FUSE_CMP_CSET), /* fusible_ops  */
-  "16", /* function_align.  */
+  "32", /* function_align.  */
   "4",  /* jump_align.  */
-  "8",  /* loop_align.  */
+  "32:16",  /* loop_align.  */
   2,    /* int_reassoc_width.  */
   4,    /* fp_reassoc_width.  */
   2,    /* fma_reassoc_width.  */
@@ -217,7 +223,8 @@ static const struct tune_params hip12_tunings =
   0,    /* max_case_values.  */
   tune_params::AUTOPREFETCHER_WEAK,    /* autoprefetcher_model.  */
   (AARCH64_EXTRA_TUNE_BASE
-   | AARCH64_EXTRA_TUNE_MATCHED_VECTOR_THROUGHPUT),    /* tune_flags.  */
+   | AARCH64_EXTRA_TUNE_MATCHED_VECTOR_THROUGHPUT
+   | AARCH64_EXTRA_TUNE_PREFER_SVE_FULL_VECTORS),    /* tune_flags.  */
   &generic_armv8_a_prefetch_tune,
   AARCH64_LDP_STP_POLICY_ALWAYS,    /* ldp_policy_model.  */
   AARCH64_LDP_STP_POLICY_ALWAYS,    /* stp_policy_model.  */

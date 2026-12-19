@@ -47,8 +47,6 @@ enum aarch64_type_qualifiers
   qualifier_poly = 1 << 8,
   /* Lane indices - must be in range, and flipped for bigendian.  */
   qualifier_lane_index = 1 << 9,
-  /* Lane indices for single lane structure loads and stores.  */
-  qualifier_struct_load_store_lane_index = 1 << 10,
   /* Lane indices selected in pairs. - must be in range, and flipped for
      bigendian.  */
   qualifier_lane_pair_index = 1 << 11,
@@ -109,5 +107,10 @@ struct GTY(()) aarch64_simd_type_info_trees
 extern const aarch64_simd_type_info aarch64_simd_types[];
 extern aarch64_simd_type_info_trees aarch64_simd_types_trees[];
 extern tree aarch64_simd_tuple_types[ARM_NEON_H_TYPES_LAST][3];
+
+/* Shared with the pragma-based builtin folders, which do the same
+   lo-to-high-form rewriting for the families they have taken over.  */
+extern tree aarch64_v128_highpart_src_reg (const_tree);
+extern tree aarch64_build_vector_cst (const_tree, tree);
 
 #endif

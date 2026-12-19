@@ -287,9 +287,9 @@ propagate_bias_p (gimple *stmt)
 
   FOR_EACH_IMM_USE_FAST (use, use_iter, gimple_assign_lhs (stmt))
     {
-      gimple *current_use_stmt = USE_STMT (use);
+      gassign *current_use_stmt = dyn_cast<gassign *> (USE_STMT (use));
 
-      if (is_gimple_assign (current_use_stmt)
+      if (current_use_stmt
 	  && TREE_CODE (gimple_assign_lhs (current_use_stmt)) == SSA_NAME)
 	{
 	  if (single_use_stmt != NULL && single_use_stmt != current_use_stmt)
@@ -688,12 +688,13 @@ is_reassociable_op (gimple *stmt, enum tree_code code, class loop *loop)
   if (!flow_bb_inside_loop_p (loop, bb))
     return false;
 
-  if (is_gimple_assign (stmt)
-      && gimple_assign_rhs_code (stmt) == code
-      && has_single_use (gimple_assign_lhs (stmt)))
+  auto a_stmt = dyn_cast<gassign *> (stmt);
+  if (a_stmt
+      && gimple_assign_rhs_code (a_stmt) == code
+      && has_single_use (gimple_assign_lhs (a_stmt)))
     {
-      tree rhs1 = gimple_assign_rhs1 (stmt);
-      tree rhs2 = gimple_assign_rhs2 (stmt);
+      tree rhs1 = gimple_assign_rhs1 (a_stmt);
+      tree rhs2 = gimple_assign_rhs2 (a_stmt);
       if (!can_reassociate_op_p (rhs1)
 	  || (rhs2 && !can_reassociate_op_p (rhs2)))
 	return false;
@@ -732,11 +733,12 @@ get_unary_op (tree name, enum tree_code opcode)
       && TREE_CODE (gimple_assign_rhs1 (stmt)) == SSA_NAME)
     stmt = SSA_NAME_DEF_STMT (gimple_assign_rhs1 (stmt));
 
-  if (!is_gimple_assign (stmt))
+  gassign *assign = dyn_cast<gassign *> (stmt);
+  if (!assign)
     return NULL_TREE;
 
   if (gimple_assign_rhs_code (stmt) == opcode)
-    return gimple_assign_rhs1 (stmt);
+    return gimple_assign_rhs1 (assign);
   return NULL_TREE;
 }
 
@@ -1189,38 +1191,28 @@ oecount_cmp (const void *p1, const void *p2)
     return c1->id > c2->id ? 1 : -1;
 }
 
+static bool acceptable_pow_call (gcall *, tree *, HOST_WIDE_INT *);
+
 /* Return TRUE iff STMT represents a builtin call that raises OP
-   to some constant integer exponent, as required by decrement_power.  */
+   to some constant integer exponent, as required by decrement_power.
+   This has to agree with the calls linearize_expr_tree expands into
+   repeated operands, otherwise zero_one_operation can strip OP from
+   a call that was not accounted for, for example by decrementing
+   a negative exponent over and over.  */
 
 static bool
 stmt_is_power_of_op (gimple *stmt, tree op)
 {
+  tree base;
+  HOST_WIDE_INT exponent;
+
   if (!is_gimple_call (stmt))
     return false;
 
-  switch (gimple_call_combined_fn (stmt))
-    {
-    CASE_CFN_POW:
-      {
-	tree arg1 = gimple_call_arg (stmt, 1);
-	if (TREE_CODE (arg1) != REAL_CST)
-	  return false;
-	REAL_VALUE_TYPE c = TREE_REAL_CST (arg1);
-	REAL_VALUE_TYPE cint;
-	real_from_integer (&cint, VOIDmode, real_to_integer (&c), SIGNED);
-	if (!real_identical (&c, &cint))
-	  return false;
-	return operand_equal_p (gimple_call_arg (stmt, 0), op, 0);
-      }
-
-    CASE_CFN_POWI:
-      if (!tree_fits_shwi_p (gimple_call_arg (stmt, 1)))
-	return false;
-      return operand_equal_p (gimple_call_arg (stmt, 0), op, 0);
-
-    default:
-      return false;
-    }
+  return (reassoc_insert_powi_p
+	  && flag_unsafe_math_optimizations
+	  && acceptable_pow_call (as_a <gcall *> (stmt), &base, &exponent)
+	  && operand_equal_p (base, op, 0));
 }
 
 /* Given STMT which is a __builtin_pow* call, decrement its exponent
@@ -1563,7 +1555,7 @@ insert_stmt_after (gimple *stmt, gimple *insert_point)
    the result.  Places the statement after the definition of either
    OP1 or OP2.  Returns the new statement.  */
 
-static gimple *
+static gassign *
 build_and_add_sum (tree type, tree op1, tree op2, enum tree_code opcode)
 {
   gimple *op1def = NULL, *op2def = NULL;
@@ -1812,7 +1804,7 @@ undistribute_ops_list (enum tree_code opcode,
       if (nr_candidates2 >= 2)
 	{
 	  operand_entry *oe1, *oe2;
-	  gimple *prod;
+	  gassign *prod;
 	  int first = bitmap_first_set_bit (candidates2);
 
 	  /* Build the new addition chain.  */
@@ -1961,12 +1953,11 @@ undistribute_bitref_for_vector (enum tree_code opcode,
   FOR_EACH_VEC_ELT (*ops, i, oe1)
     {
       enum tree_code dcode;
-      gimple *oe1def;
 
       if (TREE_CODE (oe1->op) != SSA_NAME)
 	continue;
-      oe1def = SSA_NAME_DEF_STMT (oe1->op);
-      if (!is_gimple_assign (oe1def))
+      auto oe1def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (oe1->op));
+      if (!oe1def)
 	continue;
       dcode = gimple_assign_rhs_code (oe1def);
       if (dcode != BIT_FIELD_REF || !is_reassociable_op (oe1def, dcode, loop))
@@ -2197,7 +2188,7 @@ undistribute_bitref_for_vector (enum tree_code opcode,
 				  * tree_to_uhwi (TYPE_SIZE (elem_type)));
 	  tree bfr = build3 (BIT_FIELD_REF, elem_type, sum_vec,
 			     TYPE_SIZE (elem_type), pos);
-	  gimple *gs = gimple_build_assign (dst, BIT_FIELD_REF, bfr);
+	  gassign *gs = gimple_build_assign (dst, BIT_FIELD_REF, bfr);
 	  insert_stmt_after (gs, sum);
 	  gimple *def = SSA_NAME_DEF_STMT ((*ops)[idx]->op);
 	  /* Set this then op definition will get DCEd later.  */
@@ -2233,7 +2224,7 @@ eliminate_redundant_comparison (enum tree_code opcode,
 {
   tree op1, op2;
   enum tree_code lcode, rcode;
-  gimple *def1, *def2;
+  gimple *def1;
   int i;
   operand_entry *oe;
 
@@ -2259,8 +2250,8 @@ eliminate_redundant_comparison (enum tree_code opcode,
 
       if (TREE_CODE (oe->op) != SSA_NAME)
 	continue;
-      def2 = SSA_NAME_DEF_STMT (oe->op);
-      if (!is_gimple_assign (def2))
+      auto def2 = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (oe->op));
+      if (!def2)
 	continue;
       rcode = gimple_assign_rhs_code (def2);
       if (TREE_CODE_CLASS (rcode) != tcc_comparison)
@@ -2600,8 +2591,8 @@ init_range_entry (struct range_entry *r, tree exp, gimple *stmt)
 	      || SSA_NAME_OCCURS_IN_ABNORMAL_PHI (exp))
 	    break;
 
-	  stmt = SSA_NAME_DEF_STMT (exp);
-	  if (!is_gimple_assign (stmt))
+	  stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (exp));
+	  if (!stmt)
 	    break;
 
 	  code = gimple_assign_rhs_code (stmt);
@@ -2782,7 +2773,7 @@ force_into_ssa_name (gimple_stmt_iterator *gsi, tree expr, bool before)
   tree ret = force_gimple_operand_gsi (gsi, expr, true, NULL_TREE, before, m);
   if (TREE_CODE (ret) != SSA_NAME)
     {
-      gimple *g = gimple_build_assign (make_ssa_name (TREE_TYPE (ret)), ret);
+      gassign *g = gimple_build_assign (make_ssa_name (TREE_TYPE (ret)), ret);
       if (before)
 	gsi_insert_before (gsi, g, GSI_SAME_STMT);
       else
@@ -2867,10 +2858,13 @@ update_range_test (struct range_entry *range, struct range_entry *otherrange,
   if (tem == NULL_TREE)
     return false;
 
-  /* If op is default def SSA_NAME, there is no place to insert the
-     new comparison.  Give up, unless we can use OP itself as the
-     range test.  */
-  if (op && SSA_NAME_IS_DEFAULT_DEF (op))
+  /* If op is default def SSA_NAME, or the range test on OP itself would
+     have to follow a definition of OP that ends its basic block, there
+     is no place to insert the new comparison.  Give up, unless we can
+     use OP itself as the range test.  */
+  if (op
+      && (SSA_NAME_IS_DEFAULT_DEF (op)
+	  || (op == range->exp && stmt_ends_bb_p (stmt))))
     {
       if (op == range->exp
 	  && ((TYPE_PRECISION (optype) == 1 && TYPE_UNSIGNED (optype))
@@ -3477,8 +3471,8 @@ optimize_range_tests_to_bit_test (enum tree_code opcode, int first, int length,
 	  gimple_set_visited (SSA_NAME_DEF_STMT (exp), true);
 	  if (tem)
 	    {
-	      gimple *g = gimple_build_assign (make_ssa_name (optype),
-					       BIT_IOR_EXPR, tem, exp);
+	      gassign *g = gimple_build_assign (make_ssa_name (optype),
+						BIT_IOR_EXPR, tem, exp);
 	      gimple_set_location (g, loc);
 	      gimple_seq_add_stmt_without_update (&seq, g);
 	      exp = gimple_assign_lhs (g);
@@ -3689,7 +3683,7 @@ optimize_range_tests_cmp_bitwise (enum tree_code opcode, int first, int length,
 	candidates.safe_push (&ranges[k - 1]);
 	FOR_EACH_VEC_ELT (candidates, id, r)
 	  {
-	    gimple *g;
+	    gassign *g;
 	    enum tree_code code;
 	    if (id == 0)
 	      {
@@ -3737,7 +3731,7 @@ optimize_range_tests_cmp_bitwise (enum tree_code opcode, int first, int length,
 	type1 = TREE_TYPE (ranges[k - 1].exp);
 	if (POINTER_TYPE_P (type1) || TREE_CODE (type1) == OFFSET_TYPE)
 	  {
-	    gimple *g
+	    gassign *g
 	      = gimple_build_assign (make_ssa_name (type1), NOP_EXPR, op);
 	    gimple_seq_add_stmt_without_update (&seq, g);
 	    op = gimple_assign_lhs (g);
@@ -3821,8 +3815,8 @@ optimize_range_tests_var_bound (enum tree_code opcode, int first, int length,
 	{
 	  if (TREE_CODE (ranges[i].exp) != SSA_NAME)
 	    continue;
-	  stmt = SSA_NAME_DEF_STMT (ranges[i].exp);
-	  if (!is_gimple_assign (stmt))
+	  stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (ranges[i].exp));
+	  if (!stmt)
 	    continue;
 	  ccode = gimple_assign_rhs_code (stmt);
 	  rhs1 = gimple_assign_rhs1 (stmt);
@@ -3987,7 +3981,7 @@ optimize_range_tests_var_bound (enum tree_code opcode, int first, int length,
 
       unsigned int uid = gimple_uid (stmt);
       gimple_stmt_iterator gsi = gsi_for_stmt (stmt);
-      gimple *g = gimple_build_assign (make_ssa_name (utype), NOP_EXPR, rhs1);
+      gassign *g = gimple_build_assign (make_ssa_name (utype), NOP_EXPR, rhs1);
       gimple_set_uid (g, uid);
       rhs1 = gimple_assign_lhs (g);
       gsi_insert_before (&gsi, g, GSI_SAME_STMT);
@@ -5138,15 +5132,14 @@ maybe_optimize_range_tests (gimple *stmt)
 static void
 remove_visited_stmt_chain (tree var)
 {
-  gimple *stmt;
   gimple_stmt_iterator gsi;
 
   while (1)
     {
       if (TREE_CODE (var) != SSA_NAME || !has_zero_uses (var))
 	return;
-      stmt = SSA_NAME_DEF_STMT (var);
-      if (is_gimple_assign (stmt) && gimple_visited_p (stmt))
+      auto stmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (var));
+      if (stmt && gimple_visited_p (stmt))
 	{
 	  var = gimple_assign_rhs1 (stmt);
 	  gsi = gsi_for_stmt (stmt);
@@ -5656,8 +5649,9 @@ get_reassociation_width (vec<operand_entry *> *ops, int mult_num, tree lhs,
 		  return 2;
 
 		/* Check is result of phi is operand of MULT_EXPR.  */
-		gimple *def_stmt = SSA_NAME_DEF_STMT (oe->op);
-		if (is_gimple_assign (def_stmt)
+		auto *def_stmt
+		  = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (oe->op));
+		if (def_stmt
 		    && gimple_assign_rhs_code (def_stmt) == NEGATE_EXPR)
 		  {
 		    tree rhs = gimple_assign_rhs1 (def_stmt);
@@ -5665,11 +5659,11 @@ get_reassociation_width (vec<operand_entry *> *ops, int mult_num, tree lhs,
 		      {
 			if (rhs == phi_result)
 			  return 2;
-			def_stmt = SSA_NAME_DEF_STMT (rhs);
+			def_stmt
+			  = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (rhs));
 		      }
 		  }
-		if (is_gimple_assign (def_stmt)
-		    && gimple_assign_rhs_code (def_stmt) == MULT_EXPR)
+		if (def_stmt && gimple_assign_rhs_code (def_stmt) == MULT_EXPR)
 		  {
 		    if (gimple_assign_rhs1 (def_stmt) == phi_result
 			|| gimple_assign_rhs2 (def_stmt) == phi_result)
@@ -5996,17 +5990,17 @@ get_single_immediate_use (tree lhs)
 static tree
 negate_value (tree tonegate, gimple_stmt_iterator *gsip)
 {
-  gimple *negatedefstmt = NULL;
   tree resultofnegate;
   gimple_stmt_iterator gsi;
   unsigned int uid;
 
   /* If we are trying to negate a name, defined by an add, negate the
      add operands instead.  */
+  gassign *negatedefstmt = NULL;
   if (TREE_CODE (tonegate) == SSA_NAME)
-    negatedefstmt = SSA_NAME_DEF_STMT (tonegate);
+    negatedefstmt = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (tonegate));
   if (TREE_CODE (tonegate) == SSA_NAME
-      && is_gimple_assign (negatedefstmt)
+      && negatedefstmt
       && TREE_CODE (gimple_assign_lhs (negatedefstmt)) == SSA_NAME
       && has_single_use (gimple_assign_lhs (negatedefstmt))
       && gimple_assign_rhs_code (negatedefstmt) == PLUS_EXPR)
@@ -6053,7 +6047,7 @@ negate_value (tree tonegate, gimple_stmt_iterator *gsip)
    exposes the adds to reassociation.  */
 
 static bool
-should_break_up_subtract (gimple *stmt)
+should_break_up_subtract (gassign *stmt)
 {
   tree lhs = gimple_assign_lhs (stmt);
   tree binlhs = gimple_assign_rhs1 (stmt);
@@ -6083,7 +6077,7 @@ should_break_up_subtract (gimple *stmt)
 /* Transform STMT from A - B into A + -B.  */
 
 static void
-break_up_subtract (gimple *stmt, gimple_stmt_iterator *gsip)
+break_up_subtract (gassign *stmt, gimple_stmt_iterator *gsip)
 {
   tree rhs1 = gimple_assign_rhs1 (stmt);
   tree rhs2 = gimple_assign_rhs2 (stmt);
@@ -6151,8 +6145,10 @@ acceptable_pow_call (gcall *stmt, tree *base, HOST_WIDE_INT *exponent)
 
   /* Expanding negative exponents is generally unproductive, so we don't
      complicate matters with those.  Exponents of zero and one should
-     have been handled by expression folding.  */
+     have been handled by expression folding.  Exponents not fitting
+     the exponent argument of __builtin_powi are not handled either.  */
   if (*exponent < 2
+      || !wi::fits_to_tree_p (*exponent, integer_type_node)
       || TREE_CODE (*base) != SSA_NAME
       || !can_reassociate_op_p (*base))
     return false;
@@ -6175,6 +6171,7 @@ try_special_add_to_ops (vec<operand_entry *> *ops,
       || ! has_single_use (op))
     return false;
 
+  gassign *def_assign = dyn_cast<gassign *> (def_stmt);
   if (code == MULT_EXPR
       && reassoc_insert_powi_p
       && flag_unsafe_math_optimizations
@@ -6186,21 +6183,21 @@ try_special_add_to_ops (vec<operand_entry *> *ops,
       return true;
     }
   else if (code == MULT_EXPR
-	   && is_gimple_assign (def_stmt)
-	   && gimple_assign_rhs_code (def_stmt) == NEGATE_EXPR
+	   && def_assign
+	   && gimple_assign_rhs_code (def_assign) == NEGATE_EXPR
 	   && !HONOR_SNANS (TREE_TYPE (op))
 	   && (!HONOR_SIGNED_ZEROS (TREE_TYPE (op))
 	       || !COMPLEX_FLOAT_TYPE_P (TREE_TYPE (op)))
 	   && (!FLOAT_TYPE_P (TREE_TYPE (op))
 	       || !DECIMAL_FLOAT_MODE_P (element_mode (op))))
     {
-      tree rhs1 = gimple_assign_rhs1 (def_stmt);
+      tree rhs1 = gimple_assign_rhs1 (def_assign);
       if (!can_reassociate_op_p (rhs1))
 	return false;
       tree cst = build_minus_one_cst (TREE_TYPE (op));
       add_to_ops_vec (ops, rhs1);
       add_to_ops_vec (ops, cst);
-      gimple_set_visited (def_stmt, true);
+      gimple_set_visited (def_assign, true);
       return true;
     }
 
@@ -6325,8 +6322,8 @@ repropagate_negates (void)
 
   FOR_EACH_VEC_ELT (plus_negates, i, negate)
     {
-      gimple *user = get_single_immediate_use (negate);
-      if (!user || !is_gimple_assign (user))
+      auto *user = safe_dyn_cast<gassign *> (get_single_immediate_use (negate));
+      if (!user)
 	continue;
 
       tree negateop = gimple_assign_rhs1 (SSA_NAME_DEF_STMT (negate));
@@ -6383,7 +6380,7 @@ repropagate_negates (void)
 	      gimple *g = gimple_build_assign (x, PLUS_EXPR, negateop, b);
 	      gsi_insert_before (&gsi2, g, GSI_SAME_STMT);
 	      gimple_assign_set_rhs_with_ops (&gsi2, NEGATE_EXPR, x);
-	      user = gsi_stmt (gsi2);
+	      user = as_a<gassign *> (gsi_stmt (gsi2));
 	      update_stmt (user);
 	      reassoc_remove_stmt (&gsi);
 	      release_defs (feed);
@@ -6432,28 +6429,29 @@ break_up_subtract_bb (basic_block bb)
       gimple_set_visited (stmt, false);
       gimple_set_uid (stmt, uid++);
 
-      if (!is_gimple_assign (stmt)
-	  || !can_reassociate_type_p (TREE_TYPE (gimple_assign_lhs (stmt)))
-	  || !can_reassociate_op_p (gimple_assign_lhs (stmt)))
+      gassign *assign = dyn_cast<gassign *> (stmt);
+      if (!assign
+	  || !can_reassociate_type_p (TREE_TYPE (gimple_assign_lhs (assign)))
+	  || !can_reassociate_op_p (gimple_assign_lhs (assign)))
 	continue;
 
       /* Look for simple gimple subtract operations.  */
-      if (gimple_assign_rhs_code (stmt) == MINUS_EXPR)
+      if (gimple_assign_rhs_code (assign) == MINUS_EXPR)
 	{
-	  if (!can_reassociate_op_p (gimple_assign_rhs1 (stmt))
-	      || !can_reassociate_op_p (gimple_assign_rhs2 (stmt)))
+	  if (!can_reassociate_op_p (gimple_assign_rhs1 (assign))
+	      || !can_reassociate_op_p (gimple_assign_rhs2 (assign)))
 	    continue;
 
 	  /* Check for a subtract used only in an addition.  If this
 	     is the case, transform it into add of a negate for better
 	     reassociation.  IE transform C = A-B into C = A + -B if C
 	     is only used in an addition.  */
-	  if (should_break_up_subtract (stmt))
-	    break_up_subtract (stmt, &gsi);
+	  if (should_break_up_subtract (assign))
+	    break_up_subtract (assign, &gsi);
 	}
-      else if (gimple_assign_rhs_code (stmt) == NEGATE_EXPR
-	       && can_reassociate_op_p (gimple_assign_rhs1 (stmt)))
-	plus_negates.safe_push (gimple_assign_lhs (stmt));
+      else if (gimple_assign_rhs_code (assign) == NEGATE_EXPR
+	       && can_reassociate_op_p (gimple_assign_rhs1 (assign)))
+	plus_negates.safe_push (gimple_assign_lhs (assign));
     }
 }
 
@@ -6519,10 +6517,11 @@ attempt_builtin_powi (gimple *stmt, vec<operand_entry *> *ops)
   gimple_stmt_iterator gsi = gsi_for_stmt (stmt);
   gimple *mul_stmt, *pow_stmt;
 
-  /* Nothing to do if BUILT_IN_POWI doesn't exist for this type and
-     target, unless type is integral.  */
-  if (!powi_fndecl && !INTEGRAL_TYPE_P (type))
-    return NULL_TREE;
+  /* Expand powers as a series of multiplications if type is integral
+     or BUILT_IN_POWI doesn't exist for this type and target.  We cannot
+     simply give up in the latter case as OPS can contain entries with
+     an occurrence count larger than one for __builtin_pow calls.  */
+  bool use_mults = INTEGRAL_TYPE_P (type) || !powi_fndecl;
 
   /* Allocate the repeated factor vector.  */
   repeat_factor_vec.create (10);
@@ -6535,7 +6534,10 @@ attempt_builtin_powi (gimple *stmt, vec<operand_entry *> *ops)
 	{
 	  FOR_EACH_VEC_ELT (repeat_factor_vec, j, rf1)
 	    {
-	      if (rf1->factor == oe->op)
+	      /* If the occurrence count would overflow, record the
+		 factor in a separate element instead.  */
+	      if (rf1->factor == oe->op
+		  && oe->count <= HOST_WIDE_INT_MAX - rf1->count)
 		{
 		  rf1->count += oe->count;
 		  break;
@@ -6589,6 +6591,12 @@ attempt_builtin_powi (gimple *stmt, vec<operand_entry *> *ops)
 
   vec_len = repeat_factor_vec.length ();
 
+  /* The occurrence counts can exceed the range of the exponent argument
+     of __builtin_powi, in which case multiple calls are emitted.  */
+  HOST_WIDE_INT max_power = HOST_WIDE_INT_MAX;
+  if (!use_mults)
+    max_power = tree_to_shwi (TYPE_MAX_VALUE (integer_type_node));
+
   /* Repeatedly look for opportunities to create a builtin_powi call.  */
   while (true)
     {
@@ -6607,7 +6615,7 @@ attempt_builtin_powi (gimple *stmt, vec<operand_entry *> *ops)
 
       if (j < vec_len)
 	{
-	  power = rf1->count;
+	  power = MIN (rf1->count, max_power);
 
 	  if (power == 1)
 	    {
@@ -6630,7 +6638,7 @@ attempt_builtin_powi (gimple *stmt, vec<operand_entry *> *ops)
 	    }
 	  else
 	    {
-	      if (INTEGRAL_TYPE_P (type))
+	      if (use_mults)
 		{
 		  gcc_assert (power > 1);
 		  gimple_stmt_iterator gsip = gsi;
@@ -6691,7 +6699,7 @@ attempt_builtin_powi (gimple *stmt, vec<operand_entry *> *ops)
 	  if (j >= vec_len)
 	    break;
 
-	  power = rf1->count;
+	  power = MIN (rf1->count, max_power);
 
 	  if (dump_file && (dump_flags & TDF_DETAILS))
 	    {
@@ -6751,7 +6759,7 @@ attempt_builtin_powi (gimple *stmt, vec<operand_entry *> *ops)
 	  /* Form a call to __builtin_powi for the maximum product
 	     just formed, raised to the power obtained earlier.  */
 	  rf1 = &repeat_factor_vec[j];
-	  if (INTEGRAL_TYPE_P (type))
+	  if (use_mults)
 	    {
 	      gcc_assert (power > 1);
 	      gimple_stmt_iterator gsip = gsi;
@@ -6800,7 +6808,7 @@ attempt_builtin_powi (gimple *stmt, vec<operand_entry *> *ops)
 	 factor from OPS.  */
       for (i = j; i < vec_len; i++)
 	{
-	  unsigned k = power;
+	  HOST_WIDE_INT k = power;
 	  unsigned n;
 
 	  rf1 = &repeat_factor_vec[i];
@@ -7016,18 +7024,19 @@ rank_ops_for_fma (vec<operand_entry *> *ops)
       if (TREE_CODE (oe->op) == SSA_NAME)
 	{
 	  gimple *def_stmt = SSA_NAME_DEF_STMT (oe->op);
-	  if (is_gimple_assign (def_stmt))
+	  if (auto def_assign = dyn_cast<gassign *> (def_stmt))
 	    {
-	      if (gimple_assign_rhs_code (def_stmt) == MULT_EXPR)
+	      if (gimple_assign_rhs_code (def_assign) == MULT_EXPR)
 		ops_mult.safe_push (oe);
 	      /* A negate on the multiplication leads to FNMA.  */
-	      else if (gimple_assign_rhs_code (def_stmt) == NEGATE_EXPR
-		       && TREE_CODE (gimple_assign_rhs1 (def_stmt)) == SSA_NAME)
+	      else if (gimple_assign_rhs_code (def_assign) == NEGATE_EXPR
+		       && (TREE_CODE (gimple_assign_rhs1 (def_assign))
+			   == SSA_NAME))
 		{
 		  gimple *neg_def_stmt
-		    = SSA_NAME_DEF_STMT (gimple_assign_rhs1 (def_stmt));
+		    = SSA_NAME_DEF_STMT (gimple_assign_rhs1 (def_assign));
 		  if (is_gimple_assign (neg_def_stmt)
-		      && gimple_bb (neg_def_stmt) == gimple_bb (def_stmt)
+		      && gimple_bb (neg_def_stmt) == gimple_bb (def_assign)
 		      && gimple_assign_rhs_code (neg_def_stmt) == MULT_EXPR)
 		    ops_mult.safe_push (oe);
 		  else
@@ -7093,7 +7102,7 @@ reassociate_bb (basic_block bb)
       do_prev = true;
       stmt = gsi_stmt (gsi);
 
-      if (is_gimple_assign (stmt)
+      if (dyn_cast<gassign *> (stmt)
 	  && !stmt_could_throw_p (cfun, stmt))
 	{
 	  tree lhs, rhs1, rhs2;
@@ -7283,7 +7292,7 @@ reassociate_bb (basic_block bb)
 			fprintf (dump_file,
 				 "Width = %d was chosen for reassociation\n",
 				 width);
-		      rewrite_expr_tree_parallel (as_a <gassign *> (stmt),
+		      rewrite_expr_tree_parallel (as_a<gassign *> (stmt),
 						  width,
 						  has_fma,
 						  ops);

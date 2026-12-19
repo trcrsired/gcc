@@ -1698,6 +1698,35 @@ gfc_get_desc_dim_type (void)
 }
 
 
+/* Return the type that will be inherited by any entity accessible through a
+   class container of type CLASS_TYPE.  In other words, given class(foo), return
+   foo.  */
+
+static tree
+get_class_declared_type (tree class_type)
+{
+  gcc_assert (GFC_CLASS_TYPE_P (class_type));
+  tree data_field = TYPE_FIELDS (class_type);
+  gcc_checking_assert (TREE_CODE (data_field) == FIELD_DECL
+		       && DECL_NAME (data_field)
+		       && strcmp (IDENTIFIER_POINTER (DECL_NAME (data_field)),
+				  "_data")
+			  == 0);
+
+  tree data_type = TREE_TYPE (data_field);
+  tree declared_type;
+  if (GFC_DESCRIPTOR_TYPE_P (data_type))
+    declared_type = gfc_get_element_type (data_type);
+  else
+    {
+      gcc_assert (POINTER_TYPE_P (data_type));
+      declared_type = TREE_TYPE (data_type);
+    }
+
+  return declared_type;
+}
+
+
 /* Return the DTYPE for an array.  This describes the type and type parameters
    of the array.  */
 /* TODO: Only call this when the value is actually used, and make all the
@@ -1707,11 +1736,10 @@ tree
 gfc_get_dtype_rank_type (int rank, tree etype)
 {
   tree ptype;
-  tree size;
   int n;
 
   ptype = etype;
-  while (TREE_CODE (etype) == POINTER_TYPE
+  while (POINTER_TYPE_P (etype)
 	 || TREE_CODE (etype) == ARRAY_TYPE)
     {
       ptype = etype;
@@ -1749,7 +1777,10 @@ gfc_get_dtype_rank_type (int rank, tree etype)
 
     case RECORD_TYPE:
       if (GFC_CLASS_TYPE_P (etype))
-	n = BT_CLASS;
+	{
+	  n = BT_CLASS;
+	  etype = get_class_declared_type (etype);
+	}
       else
 	n = BT_DERIVED;
       break;
@@ -1765,6 +1796,7 @@ gfc_get_dtype_rank_type (int rank, tree etype)
       gcc_unreachable ();
     }
 
+  tree size = NULL_TREE;
   switch (n)
     {
     case BT_CHARACTER:
@@ -1775,6 +1807,14 @@ gfc_get_dtype_rank_type (int rank, tree etype)
       gcc_assert (TREE_CODE (ptype) == POINTER_TYPE);
       size = size_in_bytes (ptype);
       break;
+    case BT_CLASS:
+      /* For classes, the element length isn't a known constant, we set it to
+	 the declared type length instead if possible.  Except in the scalar
+	 unlimited polymorphic case, where the type that comes out is void,
+	 which has no size.  Skip that case.  */
+      if (VOID_TYPE_P (etype))
+	break;
+      /* Fall through.  */
     default:
       size = size_in_bytes (etype);
       break;
@@ -2397,7 +2437,8 @@ gfc_nonrestricted_type (tree t)
 	  else
 	    ret = build_reference_type (totype);
 	  ret = build_qualified_type (ret,
-				      TYPE_QUALS (t) & ~TYPE_QUAL_RESTRICT);
+				      TYPE_QUALS (t)
+				      .without (TYPE_QUAL_RESTRICT));
 	}
 	break;
 
@@ -2469,6 +2510,33 @@ gfc_nonrestricted_type (tree t)
 }
 
 
+/* Whether VALUE dummy SYM is passed by reference to a copy made by the
+   caller; gfc_maybe_dereference_var dereferences it accordingly.  */
+
+bool
+gfc_value_dummy_passed_byref (gfc_symbol *sym)
+{
+  if (!sym->attr.value)
+    return false;
+
+  if (sym->attr.dimension)
+    return true;
+
+  /* The caller frees the components, so it must see a DEALLOCATE done by
+     the callee.  */
+  if (sym->ts.type == BT_DERIVED && sym->ts.u.derived
+      && sym->ts.u.derived->attr.alloc_comp)
+    return true;
+
+  if (sym->ts.type == BT_CHARACTER
+      && (!sym->ts.u.cl || !sym->ts.u.cl->length
+	  || sym->ts.u.cl->length->expr_type != EXPR_CONSTANT))
+    return true;
+
+  return false;
+}
+
+
 /* Return the type for a symbol.  Special handling is required for character
    types to get the correct level of indirection.
    For functions return the return type.
@@ -2527,11 +2595,7 @@ gfc_sym_type (gfc_symbol * sym, bool is_bind_c)
     type = gfc_typenode_for_spec (&sym->ts, sym->attr.codimension);
 
   if (sym->attr.dummy && !sym->attr.function
-      && (!sym->attr.value
-	  || sym->attr.dimension
-	  || (sym->ts.type == BT_CHARACTER
-	      && (!sym->ts.u.cl || !sym->ts.u.cl->length
-		  || sym->ts.u.cl->length->expr_type != EXPR_CONSTANT)))
+      && (!sym->attr.value || gfc_value_dummy_passed_byref (sym))
       && !sym->pass_as_value)
     byref = 1;
   else
@@ -2909,9 +2973,10 @@ gfc_get_derived_type (gfc_symbol * derived, int codimen)
     goto copy_derived_types;
 
   /* The derived types from an earlier namespace can be used as the
-     canonical type.  */
+     canonical type.  A PDT instance does not live in the namespace of its
+     module, so the lookup above misses it.  */
   if (derived->backend_decl == NULL
-      && !derived->attr.use_assoc
+      && (!derived->attr.use_assoc || derived->attr.pdt_type)
       && !derived->attr.used_in_submodule
       && gfc_global_ns_list)
     {

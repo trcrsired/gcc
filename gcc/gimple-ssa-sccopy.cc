@@ -470,6 +470,10 @@ scc_copy_prop::replace_scc_by_value (vec<gimple *> scc, tree val)
   bool didsomething = false;
   for (gimple *stmt : scc)
     {
+      /* If the basic block was removed, then the copy
+	 does not need to prop.  */
+      if (!gimple_bb (stmt))
+	continue;
       tree name = gimple_get_lhs (stmt);
       if (dump_file && (dump_flags & TDF_DETAILS))
 	{
@@ -478,11 +482,10 @@ scc_copy_prop::replace_scc_by_value (vec<gimple *> scc, tree val)
 	  fprintf (dump_file, " with ");
 	  print_generic_expr (dump_file, val);
 	  fprintf (dump_file, "\n");
-	  
 	}
       replace_uses_by (name, val);
       if (TREE_CODE (val) == SSA_NAME)
-        maybe_duplicate_ssa_info_at_copy (name, val);
+	maybe_duplicate_ssa_info_at_copy (name, val);
       bitmap_set_bit (dead_stmts, SSA_NAME_VERSION (name));
       didsomething = true;
     }

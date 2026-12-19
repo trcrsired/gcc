@@ -9,7 +9,7 @@
 	   : "w"(V1)						\
 	   : /* No clobbers */);
 
-/* { dg-final { scan-assembler-times "\\tadd\\tx\[0-9\]+" 2 } } */
+/* { dg-final { scan-assembler-times "\\tadd\\tx\[0-9\]+" 4 } } */
 
 uint64_t
 test_vaddd_u64 (uint64_t a, uint64_t b)
@@ -366,17 +366,17 @@ test_vqadds_s32 (int32_t a, int32_t b)
 /* { dg-final { scan-assembler-times "\\tsqadd\\th\[0-9\]+, h\[0-9\]+" 1 } } */
 
 int16_t
-test_vqaddh_s16 (int16_t a, int16_t b)
+test_vqaddh_s16 (int16x8_t a, int16x8_t b)
 {
-  return vqaddh_s16 (a, b);
+  return vqaddh_s16 (a[0], b[0]);
 }
 
 /* { dg-final { scan-assembler-times "\\tsqadd\\tb\[0-9\]+, b\[0-9\]+" 1 } } */
 
 int8_t
-test_vqaddb_s8 (int8_t a, int8_t b)
+test_vqaddb_s8 (int8x16_t a, int8x16_t b)
 {
-  return vqaddb_s8 (a, b);
+  return vqaddb_s8 (a[0], b[0]);
 }
 
 /* { dg-final { scan-assembler-times "\\tsqdmlal\\ts\[0-9\]+, h\[0-9\]+, h\[0-9\]+" 1 } } */
@@ -809,17 +809,17 @@ test_vqsubs_s32 (int32_t a, int32_t b)
 /* { dg-final { scan-assembler-times "\\tsqsub\\th\[0-9\]+" 1 } } */
 
 int16_t
-test_vqsubh_s16 (int16_t a, int16_t b)
+test_vqsubh_s16 (int16x8_t a, int16x8_t b)
 {
-  return vqsubh_s16 (a, b);
+  return vqsubh_s16 (a[0], b[0]);
 }
 
 /* { dg-final { scan-assembler-times "\\tsqsub\\tb\[0-9\]+" 1 } } */
 
 int8_t
-test_vqsubb_s8 (int8_t a, int8_t b)
+test_vqsubb_s8 (int8x16_t a, int8x16_t b)
 {
-  return vqsubb_s8 (a, b);
+  return vqsubb_s8 (a[0], b[0]);
 }
 
 /* { dg-final { scan-assembler-times "\\tsshl\\td\[0-9\]+" 1 } } */
@@ -873,15 +873,14 @@ test_vshrd_n_u64 (uint64_t a)
   return vshrd_n_u64 (a, 3);
 }
 
-/* { dg-final { scan-assembler-times "\\tssra\\td\[0-9\]+" 1 } } */
+/* vsrad_n folds to a shifted add, which avoids moving the operands into FP
+   registers for the ssra.  */
 
 int64_t
 test_vsrad_n_s64 (int64_t a, int64_t b)
 {
   return vsrad_n_s64 (a, b, 2);
 }
-
-/* { dg-final { scan-assembler-times "\\tusra\\td\[0-9\]+" 1 } } */
 
 uint64_t
 test_vsrad_n_u64 (uint64_t a, uint64_t b)

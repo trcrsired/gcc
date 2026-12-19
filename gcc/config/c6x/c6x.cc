@@ -4592,7 +4592,7 @@ gen_one_bundle (rtx_insn **slot, int n_filled, int real_first)
   seq = gen_rtx_SEQUENCE (VOIDmode, gen_rtvec_v (n_filled, slot));
   bundle = make_insn_raw (seq);
   BLOCK_FOR_INSN (bundle) = BLOCK_FOR_INSN (slot[0]);
-  INSN_LOCATION (bundle) = INSN_LOCATION (slot[0]);
+  bundle->set_location (slot[0]->location ());
   SET_PREV_INSN (bundle) = SET_PREV_INSN (slot[real_first]);
 
   t = NULL;
@@ -4606,7 +4606,7 @@ gen_one_bundle (rtx_insn **slot, int n_filled, int real_first)
 	SET_NEXT_INSN (t) = insn;
       t = insn;
       if (i > 0)
-	INSN_LOCATION (slot[i]) = INSN_LOCATION (bundle);
+	slot[i]->set_location (bundle->location ());
     }
 
   SET_NEXT_INSN (bundle) = NEXT_INSN (PREV_INSN (bundle));
@@ -4717,10 +4717,10 @@ emit_nop_after (int cycles, rtx_insn *after)
 static bool
 returning_call_p (rtx_insn *insn)
 {
-  if (CALL_P (insn))
-    return (!SIBLING_CALL_P (insn)
-	    && get_attr_type (insn) != TYPE_CALLP
-	    && get_attr_type (insn) != TYPE_SHADOW);
+  if (auto call = dyn_cast<rtx_call_insn *> (insn))
+    return (!SIBLING_CALL_P (call)
+	    && get_attr_type (call) != TYPE_CALLP
+	    && get_attr_type (call) != TYPE_SHADOW);
   if (recog_memoized (insn) < 0)
     return false;
   if (get_attr_type (insn) == TYPE_CALL)
@@ -5128,7 +5128,7 @@ split_delayed_branch (rtx_insn *insn)
   if (GET_CODE (pat) == COND_EXEC)
     pat = COND_EXEC_CODE (pat);
 
-  if (CALL_P (insn))
+  if (auto call = dyn_cast<rtx_call_insn *> (insn))
     {
       rtx src = pat, dest = NULL_RTX;
       rtx callee;
@@ -5138,7 +5138,7 @@ split_delayed_branch (rtx_insn *insn)
 	  src = SET_SRC (pat);
 	}
       callee = XEXP (XEXP (src, 0), 0);
-      if (SIBLING_CALL_P (insn))
+      if (SIBLING_CALL_P (call))
 	{
 	  if (REG_P (callee))
 	    newpat = gen_indirect_sibcall_shadow ();
@@ -5162,8 +5162,8 @@ split_delayed_branch (rtx_insn *insn)
 	    newpat = gen_call_shadow (callee);
 	  pat = gen_real_call (callee);
 	}
-      pat = duplicate_cond (pat, insn);
-      newpat = duplicate_cond (newpat, insn);
+      pat = duplicate_cond (pat, call);
+      newpat = duplicate_cond (newpat, call);
     }
   else
     {
@@ -5848,11 +5848,12 @@ hwloop_fail (hwloop_info loop)
     emit_insn_before (gen_movsi (testreg, loop->iter_reg), loop->loop_end);
 
   test = gen_rtx_NE (VOIDmode, testreg, const0_rtx);
-  insn = emit_jump_insn_before (gen_cbranchsi4 (test, testreg, const0_rtx,
+  rtx_jump_insn *jump;
+  jump = emit_jump_insn_before (gen_cbranchsi4 (test, testreg, const0_rtx,
 						loop->start_label),
 				loop->loop_end);
 
-  JUMP_LABEL (insn) = loop->start_label;
+  JUMP_LABEL (jump) = loop->start_label;
   LABEL_NUSES (loop->start_label)++;
   delete_insn (loop->loop_end);
 }

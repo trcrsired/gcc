@@ -29,6 +29,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "memmodel.h"
 #include "tm_p.h"		/* For C_COMMON_OVERRIDE_OPTIONS.  */
 #include "diagnostic.h"
+#include "diagnostics/file-cache.h"
 #include "c-pragma.h"
 #include "flags.h"
 #include "toplev.h"
@@ -535,6 +536,7 @@ c_common_handle_option (size_t scode, const char *arg, HOST_WIDE_INT value,
 
     case OPT_fpreprocessed:
       cpp_opts->preprocessed = value;
+      global_dc->get_file_cache ().set_preprocessed (value);
       break;
 
     case OPT_fdebug_cpp:
@@ -1107,6 +1109,23 @@ c_common_post_options (const char **pfilename)
 		       warn_template_id_cdtor,
 		       cxx_dialect >= cxx20 || warn_cxx20_compat);
 
+  /* For C++29 default to -Wdeprecated-octal-literal.  At least
+     for the time being, don't use deprecated_in (cxx29) here, warning
+     with -Wdeprecated in C++26 and older modes for octal literal means
+     we warn even on correctly portable code using
+     #if __cpp_0o_octals >= 202611L
+       0o4561375437615437
+     #else
+       04561375437615437
+     #endif
+     and one can't easily use 0o prefixed octal literals in C++26 and
+     older code because there will be pedwarn for those or no support
+     in older compilers at all.  So, that just tells developers not to use
+     octal literals at all.  */
+  SET_OPTION_IF_UNSET (&global_options, &global_options_set,
+		       warn_deprecated_octal_literal, cxx_dialect >= cxx29);
+  cpp_opts->cpp_warn_deprecated_octal_literal = warn_deprecated_octal_literal;
+
   /* Declone C++ 'structors if -Os.  */
   if (flag_declone_ctor_dtor == -1)
     flag_declone_ctor_dtor = optimize_size;
@@ -1261,9 +1280,13 @@ c_common_post_options (const char **pfilename)
   SET_OPTION_IF_UNSET (&global_options, &global_options_set,
 		       flag_range_for_ext_temps, cxx_dialect >= cxx23);
 
-  /* Contracts are in C++26.  */
+  /* Contracts are in C++26.  Keep lang_specific_driver in sync.  */
   SET_OPTION_IF_UNSET (&global_options, &global_options_set,
 		       flag_contracts, cxx_dialect >= cxx26);
+
+  /* Reflection is in C++26.  */
+  SET_OPTION_IF_UNSET (&global_options, &global_options_set,
+		       flag_reflection, cxx_dialect >= cxx26);
 
   /* EnabledBy unfortunately can't specify value to use if set and
      LangEnabledBy can't specify multiple options with &&.  For -Wunused
@@ -1286,8 +1309,12 @@ c_common_post_options (const char **pfilename)
 	   "%<-std=gnu++26%>");
 
   if (num_in_fnames > 1)
-    error ("too many filenames given; type %<%s %s%> for usage",
-	   progname, "--help");
+    {
+      error ("too many filenames given; type %<%s %s%> for usage",
+	     progname, "--help");
+      for (unsigned ix = 0; ix != num_in_fnames; ix++)
+	inform (UNKNOWN_LOCATION, "input file %<%s%>", in_fnames[ix]);
+    }
 
   if (flag_preprocess_only)
     {

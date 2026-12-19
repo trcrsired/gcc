@@ -612,7 +612,7 @@ static bool sparc_legitimate_address_p (machine_mode, rtx, bool,
 					code_helper = ERROR_MARK);
 static bool sparc_legitimate_constant_p (machine_mode, rtx);
 static rtx sparc_builtin_saveregs (void);
-static int epilogue_renumber (rtx *, int);
+static bool epilogue_renumber (rtx *, bool, bool = false);
 static bool sparc_assemble_integer (rtx, unsigned int, int);
 static int set_extends (rtx_insn *);
 static void sparc_asm_function_prologue (FILE *);
@@ -1207,7 +1207,8 @@ sparc_do_work_around_errata (void)
 	  && jump_to_label_p (jump)
 	  && get_attr_branch_type (jump) == BRANCH_TYPE_ICC)
 	{
-	  rtx_insn *target = next_active_insn (JUMP_LABEL_AS_INSN (jump));
+	  rtx_insn *target
+	    = next_active_non_empty_insn (JUMP_LABEL_AS_INSN (jump));
 	  if (target
 	      && (fpop_insn_p (target)
 		  || (JUMP_P (target)
@@ -1224,7 +1225,8 @@ sparc_do_work_around_errata (void)
 	{
 	  if (jump && jump_to_label_p (jump))
 	    {
-	      rtx_insn *target = next_active_insn (JUMP_LABEL_AS_INSN (jump));
+	      rtx_insn *target
+		= next_active_non_empty_insn (JUMP_LABEL_AS_INSN (jump));
 	      if (target && atomic_insn_for_leon3_p (target))
 		emit_insn_before (gen_nop (), target);
 	    }
@@ -1250,7 +1252,7 @@ sparc_do_work_around_errata (void)
 
 	  const unsigned int dest_reg = REGNO (SET_DEST (single_set (insn)));
 
-	  next = next_active_insn (insn);
+	  next = next_active_non_empty_insn (insn);
 	  if (!next)
 	    break;
 
@@ -1306,7 +1308,7 @@ sparc_do_work_around_errata (void)
 		  break;
 		}
 
-	      after = next_active_insn (after);
+	      after = next_active_non_empty_insn (after);
 	      if (!after)
 		break;
 	    }
@@ -1389,7 +1391,7 @@ sparc_do_work_around_errata (void)
 	  unsigned int src1, src2, dest;
 	  int code;
 
-	  next = next_active_insn (insn);
+	  next = next_active_non_empty_insn (insn);
 	  if (!next)
 	    break;
 	  /* If the insn is a branch, then it cannot be problematic.  */
@@ -1458,7 +1460,7 @@ sparc_do_work_around_errata (void)
 	     dependency on the first single-cycle load.  */
 	  rtx x = SET_DEST (set);
 
-	  next = next_active_insn (insn);
+	  next = next_active_non_empty_insn (insn);
 	  if (!next)
 	    break;
 	  /* If the insn is a branch, then it cannot be problematic.  */
@@ -1512,7 +1514,7 @@ sparc_do_work_around_errata (void)
 	  rtx_insn *after;
 	  int i;
 
-	  next = next_active_insn (insn);
+	  next = next_active_non_empty_insn (insn);
 	  if (!next)
 	    break;
 	  /* If the insn is a branch, then it cannot be problematic.  */
@@ -1533,7 +1535,7 @@ sparc_do_work_around_errata (void)
 	    {
 	      bool branch_p;
 
-	      after = next_active_insn (after);
+	      after = next_active_non_empty_insn (after);
 	      if (!after)
 		break;
 
@@ -4014,14 +4016,15 @@ empty_delay_slot (rtx_insn *insn)
 int
 emit_cbcond_nop (rtx_insn *insn)
 {
-  rtx next = next_active_insn (insn);
+  rtx_insn *next = next_active_insn (insn);
 
   if (!next)
     return 1;
 
+  rtx_sequence *seq;
   if (NONJUMP_INSN_P (next)
-      && GET_CODE (PATTERN (next)) == SEQUENCE)
-    next = XVECEXP (PATTERN (next), 0, 0);
+      && (seq = dyn_cast <rtx_sequence *> (PATTERN (next))))
+    next = seq->insn (0);
   else if (CALL_P (next)
 	   && GET_CODE (PATTERN (next)) == PARALLEL)
     {
@@ -4044,29 +4047,28 @@ emit_cbcond_nop (rtx_insn *insn)
 }
 
 /* Return nonzero if TRIAL, an insn, can be combined with a 'restore'
-   instruction.  RETURN_P is true if the v9 variant 'return' is to be
-   considered in the test too.
-
-   TRIAL must be a SET whose destination is a REG appropriate for the
-   'restore' instruction or, if RETURN_P is true, for the 'return'
    instruction.  */
 
 static int
-eligible_for_restore_insn (rtx_insn *trial, bool return_p)
+eligible_for_restore_insn (rtx_insn *trial)
 {
   rtx pat = PATTERN (trial);
+
+  if (GET_CODE (pat) != SET
+      || GET_CODE (SET_DEST (pat)) != REG
+      || !SPARC_INT_REG_P (REGNO (SET_DEST (pat)))
+      || (REGNO (SET_DEST (pat)) >= 8 && REGNO (SET_DEST (pat)) < 24))
+    return 0;
+
   rtx src = SET_SRC (pat);
+  rtx src_reg = src;
   bool src_is_freg = false;
-  rtx src_reg;
 
   /* Since we now can do moves between float and integer registers when
-     VIS3 is enabled, we have to catch this case.  We can allow such
-     moves when doing a 'return' however.  */
-  src_reg = src;
+     VIS3 is enabled, we have to catch this case.  */
   if (GET_CODE (src_reg) == SUBREG)
     src_reg = SUBREG_REG (src_reg);
-  if (GET_CODE (src_reg) == REG
-      && SPARC_FP_REG_P (REGNO (src_reg)))
+  if (GET_CODE (src_reg) == REG && SPARC_FP_REG_P (REGNO (src_reg)))
     src_is_freg = true;
 
   /* The 'restore src,%g0,dest' pattern for word mode and below.  */
@@ -4092,11 +4094,6 @@ eligible_for_restore_insn (rtx_insn *trial, bool return_p)
 
   /* The 'restore src,%g0,dest' pattern for double if no FPU.  */
   else if (! TARGET_FPU && TARGET_ARCH64 && register_operand (src, DFmode))
-    return 1;
-
-  /* If we have the 'return' instruction, anything that does not use
-     local or output registers and can go into a delay slot wins.  */
-  else if (return_p && TARGET_V9 && !epilogue_renumber (&pat, 1))
     return 1;
 
   /* The 'restore src1,src2,dest' pattern for SImode.  */
@@ -4136,14 +4133,12 @@ eligible_for_restore_insn (rtx_insn *trial, bool return_p)
 int
 eligible_for_return_delay (rtx_insn *trial)
 {
-  int regno;
-  rtx pat;
-
   /* If the function uses __builtin_eh_return, the eh_return machinery
      occupies the delay slot.  */
   if (crtl->calls_eh_return)
     return 0;
 
+  /* The instruction must first be eligible for a branch delay slot.  */
   if (get_attr_in_branch_delay (trial) == IN_BRANCH_DELAY_FALSE)
     return 0;
 
@@ -4154,47 +4149,11 @@ eligible_for_return_delay (rtx_insn *trial)
   if (!NONJUMP_INSN_P (trial))
     return 0;
 
-  pat = PATTERN (trial);
-  if (GET_CODE (pat) == PARALLEL)
-    {
-      int i;
+  /* See whether we may use a 'return' instruction.  */
+  if (TARGET_V9 && epilogue_renumber (&PATTERN (trial), true))
+    return 1;
 
-      if (! TARGET_V9)
-	return 0;
-      for (i = XVECLEN (pat, 0) - 1; i >= 0; i--)
-	{
-	  rtx expr = XVECEXP (pat, 0, i);
-	  if (GET_CODE (expr) != SET)
-	    return 0;
-	  if (GET_CODE (SET_DEST (expr)) != REG)
-	    return 0;
-	  regno = REGNO (SET_DEST (expr));
-	  if (regno >= 8 && regno < 24)
-	    return 0;
-	}
-      return !epilogue_renumber (&pat, 1);
-    }
-
-  if (GET_CODE (pat) != SET)
-    return 0;
-
-  if (GET_CODE (SET_DEST (pat)) != REG)
-    return 0;
-
-  regno = REGNO (SET_DEST (pat));
-
-  /* Otherwise, only operations which can be done in tandem with
-     a `restore' or `return' insn can go into the delay slot.  */
-  if (regno >= 8 && regno < 24)
-    return 0;
-
-  /* If this instruction sets up floating point register and we have a return
-     instruction, it can probably go in.  But restore will not work
-     with FP_REGS.  */
-  if (! SPARC_INT_REG_P (regno))
-    return TARGET_V9 && !epilogue_renumber (&pat, 1);
-
-  return eligible_for_restore_insn (trial, true);
+  return eligible_for_restore_insn (trial);
 }
 
 /* Return nonzero if TRIAL can go into the sibling call's delay slot.  */
@@ -4204,6 +4163,7 @@ eligible_for_sibcall_delay (rtx_insn *trial)
 {
   rtx pat;
 
+  /* The instruction must first be eligible for a branch delay slot.  */
   if (get_attr_in_branch_delay (trial) == IN_BRANCH_DELAY_FALSE)
     return 0;
 
@@ -4226,22 +4186,12 @@ eligible_for_sibcall_delay (rtx_insn *trial)
       return 1;
     }
 
-  if (GET_CODE (pat) != SET)
-    return 0;
-
-  /* Otherwise, only operations which can be done in tandem with
-     a `restore' insn can go into the delay slot.  */
-  if (GET_CODE (SET_DEST (pat)) != REG
-      || (REGNO (SET_DEST (pat)) >= 8 && REGNO (SET_DEST (pat)) < 24)
-      || ! SPARC_INT_REG_P (REGNO (SET_DEST (pat))))
-    return 0;
-
   /* If it mentions %o7, it can't go in, because sibcall will clobber it
      in most cases.  */
   if (reg_mentioned_p (gen_rtx_REG (Pmode, 15), pat))
     return 0;
 
-  return eligible_for_restore_insn (trial, false);
+  return eligible_for_restore_insn (trial);
 }
 
 /* Determine if it's legal to put X into the constant pool.  This
@@ -6367,15 +6317,15 @@ sparc_asm_function_epilogue (FILE *file)
 
   rtx_insn *insn = get_last_insn ();
 
-  rtx last_real_insn = prev_real_insn (insn);
+  rtx_insn *last_real_insn = prev_real_insn (insn);
+  rtx_sequence *seq;
   if (last_real_insn
       && NONJUMP_INSN_P (last_real_insn)
-      && GET_CODE (PATTERN (last_real_insn)) == SEQUENCE)
-    last_real_insn = XVECEXP (PATTERN (last_real_insn), 0, 0);
+      && (seq = dyn_cast <rtx_sequence *> (PATTERN (last_real_insn))))
+    last_real_insn = seq->insn (0);
 
-  if (last_real_insn
-      && CALL_P (last_real_insn)
-      && !SIBLING_CALL_P (last_real_insn))
+  auto call = safe_dyn_cast<rtx_call_insn *> (last_real_insn);
+  if (call && !SIBLING_CALL_P (call))
     fputs("\tnop\n", file);
 
   sparc_output_deferred_case_vectors ();
@@ -6483,9 +6433,9 @@ output_return (rtx_insn *insn)
 
 	  pat = PATTERN (delay);
 
-	  if (TARGET_V9 && ! epilogue_renumber (&pat, 1))
+	  if (TARGET_V9 && epilogue_renumber (&pat, true))
 	    {
-	      epilogue_renumber (&pat, 0);
+	      epilogue_renumber (&pat, false);
 	      return "return\t%%i7+%)%#";
 	    }
 	  else
@@ -6497,7 +6447,7 @@ output_return (rtx_insn *insn)
 	      PATTERN (delay) = gen_blockage ();
 	      INSN_CODE (delay) = -1;
 	      final_scan_insn (delay, asm_out_file, optimize, 0, NULL);
-	      INSN_LOCATION (delay) = UNKNOWN_LOCATION;
+	      delay->set_location (UNKNOWN_LOCATION);
 
 	      output_restore (pat);
 	    }
@@ -6568,7 +6518,7 @@ output_sibcall (rtx_insn *insn, rtx call_operand)
 	  PATTERN (delay) = gen_blockage ();
 	  INSN_CODE (delay) = -1;
 	  final_scan_insn (delay, asm_out_file, optimize, 0, NULL);
-	  INSN_LOCATION (delay) = UNKNOWN_LOCATION;
+	  delay->set_location (UNKNOWN_LOCATION);
 
 	  output_restore (pat);
 	}
@@ -6771,7 +6721,7 @@ sparc_pass_by_reference (cumulative_args_t, const function_arg_info &arg)
        Vector ABI (as implemented by the Sun VIS SDK) says that integer
        vectors are passed like floats of the same size, that is in
        registers up to 8 bytes.  Pass all vector floats by reference
-       like structure and unions.  */
+       like structures and unions.  */
     return ((type && (AGGREGATE_TYPE_P (type) || VECTOR_FLOAT_TYPE_P (type)))
 	    || mode == SCmode
 	    /* Catch CDImode, TFmode, DCmode and TCmode.  */
@@ -6791,7 +6741,7 @@ sparc_pass_by_reference (cumulative_args_t, const function_arg_info &arg)
 
        Vector ABI (as implemented by the Sun VIS SDK) says that integer
        vectors are passed like floats of the same size, that is in
-       registers (up to 16 bytes).  Pass all vector floats like structure
+       registers (up to 16 bytes).  Pass all vector floats like structures
        and unions.  */
     return ((type
 	     && (AGGREGATE_TYPE_P (type) || VECTOR_TYPE_P (type))
@@ -6925,9 +6875,13 @@ function_arg_slotno (const struct sparc_args *cum, machine_mode mode,
   else
     *ppadding = 0;
 
+  /* Skip libcalls.  */
+  if (!type)
+    ;
+
   /* Vector types deserve special treatment because they are polymorphic wrt
      their mode, depending upon whether VIS instructions are enabled.  */
-  if (type && VECTOR_TYPE_P (type))
+  else if (VECTOR_TYPE_P (type))
     {
       if (SCALAR_FLOAT_TYPE_P (TREE_TYPE (type)))
 	{
@@ -6947,6 +6901,10 @@ function_arg_slotno (const struct sparc_args *cum, machine_mode mode,
 	  mclass = MODE_FLOAT;
 	}
     }
+
+  /* Structures and unions are handled independently of their mode.  */
+  else if (TREE_CODE (type) == RECORD_TYPE || TREE_CODE (type) == UNION_TYPE)
+    mclass = MODE_RANDOM;
 
   switch (mclass)
     {
@@ -6982,7 +6940,7 @@ function_arg_slotno (const struct sparc_args *cum, machine_mode mode,
       if (mode == VOIDmode)
 	return -1;
 
-      if (TARGET_64BIT && TARGET_FPU && named
+      if (TARGET_ARCH64 && TARGET_FPU && named
 	  && type
 	  && (TREE_CODE (type) == RECORD_TYPE || VECTOR_TYPE_P (type)))
 	{
@@ -7090,6 +7048,7 @@ compute_fp_layout (const_tree field, int bitpos, assign_data_t *data,
 		   int *pnregs, machine_mode *pmode)
 {
   const int this_slotno = data->slotno + bitpos / BITS_PER_WORD;
+  const int this_offset = (bitpos % BITS_PER_WORD) / BITS_PER_UNIT;
   machine_mode mode = DECL_MODE (field);
   int nregs, nslots;
 
@@ -7115,12 +7074,12 @@ compute_fp_layout (const_tree field, int bitpos, assign_data_t *data,
   else
     nregs = 1;
 
-  nslots = CEIL_NWORDS (nregs * GET_MODE_SIZE (mode));
+  nslots = CEIL_NWORDS (this_offset + nregs * GET_MODE_SIZE (mode));
 
   if (nslots > SPARC_FP_ARG_MAX - this_slotno)
     {
       nslots = SPARC_FP_ARG_MAX - this_slotno;
-      nregs = (nslots * UNITS_PER_WORD) / GET_MODE_SIZE (mode);
+      nregs = (nslots * UNITS_PER_WORD - this_offset) / GET_MODE_SIZE (mode);
 
       /* We need to pass this field (partly) on the stack.  */
       data->stack = 1;
@@ -7423,27 +7382,26 @@ sparc_function_arg_1 (cumulative_args_t cum_v, const function_arg_info &arg,
   const CUMULATIVE_ARGS *cum = get_cumulative_args (cum_v);
   const int regbase
     = incoming ? SPARC_INCOMING_INT_ARG_FIRST : SPARC_OUTGOING_INT_ARG_FIRST;
+  const tree type = arg.type;
+  const machine_mode mode = arg.mode;
+  const enum mode_class mclass = GET_MODE_CLASS (mode);
+  const bool named = arg.named;
   int slotno, regno, padding;
-  tree type = arg.type;
-  machine_mode mode = arg.mode;
-  enum mode_class mclass = GET_MODE_CLASS (mode);
-  bool named = arg.named;
 
   slotno
     = function_arg_slotno (cum, mode, type, named, incoming, &regno, &padding);
+
+  /* Return zero if the argument is passed on the stack.  */
   if (slotno == -1)
-    return 0;
+    return NULL_RTX;
 
-  /* Integer vectors are handled like floats as per the Sun VIS SDK.  */
-  if (type && VECTOR_INTEGER_TYPE_P (type))
-    mclass = MODE_FLOAT;
-
-  if (TARGET_ARCH32)
+  /* In the 32-bit ABI, all arguments use a single register.  */
+  else if (TARGET_ARCH32)
     return gen_rtx_REG (mode, regno);
 
   /* Structures up to 16 bytes in size are passed in arg slots on the stack
      and are promoted to registers if possible.  */
-  if (type && TREE_CODE (type) == RECORD_TYPE)
+  else if (type && TREE_CODE (type) == RECORD_TYPE)
     {
       const int size = int_size_in_bytes (type);
       gcc_assert (size <= 16);
@@ -7469,16 +7427,21 @@ sparc_function_arg_1 (cumulative_args_t cum_v, const function_arg_info &arg,
       return function_arg_vector_value (size, slotno, named, regno);
     }
 
-  /* v9 fp args in reg slots beyond the int reg slots get passed in regs
+  /* Integer vectors are handled like floats as per the Sun VIS SDK.
+     V9 fp args in reg slots beyond the int reg slots get passed in regs
      but also have the slot allocated for them.
      If no prototype is in scope fp values in register slots get passed
      in two places, either fp regs and int regs or fp regs and memory.  */
-  else if ((mclass == MODE_FLOAT || mclass == MODE_COMPLEX_FLOAT)
+  else if (((type && VECTOR_INTEGER_TYPE_P (type))
+	    || mclass == MODE_FLOAT
+	    || mclass == MODE_COMPLEX_FLOAT)
 	   && SPARC_FP_REG_P (regno))
     {
       rtx reg = gen_rtx_REG (mode, regno);
+
       if (cum->prototype_p || cum->libcall_p)
 	return reg;
+
       else
 	{
 	  rtx v0, v1;
@@ -7499,14 +7462,14 @@ sparc_function_arg_1 (cumulative_args_t cum_v, const function_arg_info &arg,
 	      v0 = gen_rtx_EXPR_LIST (VOIDmode, reg, const0_rtx);
 	      v1 = gen_rtx_EXPR_LIST (VOIDmode, gen_rtx_REG (mode, intreg),
 				      const0_rtx);
-	      return gen_rtx_PARALLEL (mode, gen_rtvec (2, v0, v1));
 	    }
 	  else
 	    {
 	      v0 = gen_rtx_EXPR_LIST (VOIDmode, NULL_RTX, const0_rtx);
 	      v1 = gen_rtx_EXPR_LIST (VOIDmode, reg, const0_rtx);
-	      return gen_rtx_PARALLEL (mode, gen_rtvec (2, v0, v1));
 	    }
+
+	  return gen_rtx_PARALLEL (mode, gen_rtvec (2, v0, v1));
 	}
     }
 
@@ -7517,10 +7480,14 @@ sparc_function_arg_1 (cumulative_args_t cum_v, const function_arg_info &arg,
       const int size = int_size_in_bytes (type);
       gcc_assert (size <= 16);
 
-      mode = int_mode_for_size (size * BITS_PER_UNIT, 0).else_blk ();
+      return
+	gen_rtx_REG (int_mode_for_size (size * BITS_PER_UNIT, 0).else_blk (),
+		     regno);
     }
 
-  return gen_rtx_REG (mode, regno);
+  /* All other arguments use a single register.  */
+  else
+    return gen_rtx_REG (mode, regno);
 }
 
 /* Handle the TARGET_FUNCTION_ARG target hook.  */
@@ -7697,8 +7664,8 @@ sparc_return_in_memory (const_tree type, const_tree fntype ATTRIBUTE_UNUSED)
        Vector ABI (as implemented by the Sun VIS SDK) says that vector
        integers are returned like floats of the same size, that is in
        registers up to 8 bytes and in memory otherwise.  Return all
-       vector floats in memory like structure and unions; note that
-       they always have BLKmode like the latter.  */
+       vector floats in memory like structures and unions; note that
+       they always have BLKmode.  */
     return (TYPE_MODE (type) == BLKmode
 	    || TYPE_MODE (type) == TFmode
 	    || (TREE_CODE (type) == VECTOR_TYPE
@@ -7715,8 +7682,8 @@ sparc_return_in_memory (const_tree type, const_tree fntype ATTRIBUTE_UNUSED)
 
        Vector ABI (as implemented by the Sun VIS SDK) says that vector
        integers are returned like floats of the same size, that is in
-       registers.  Return all vector floats like structure and unions;
-       note that they always have BLKmode like the latter.  */
+       registers.  Return all vector floats like structures and unions;
+       note that they always have BLKmode.  */
     return (TYPE_MODE (type) == BLKmode
 	    && (unsigned HOST_WIDE_INT) int_size_in_bytes (type) > 32);
 }
@@ -8894,20 +8861,20 @@ output_v9branch (rtx op, rtx dest, int reg, int label, int reversed,
   return string;
 }
 
-/* Return 1, if any of the registers of the instruction are %l[0-7] or %o[0-7].
-   Such instructions cannot be used in the delay slot of return insn on v9.
-   If TEST is 0, also rename all %i[0-7] registers to their %o[0-7] counterparts.
- */
+/* Return false if any of the registers present in WHERE are %l[0-7] or %o[0-7]
+   or if WHERE contains a load from an address that may be in the current frame.
+   Such patterns cannot be used in the delay slot of the 'return' instruction.
+   If TEST_ONLY is false, also rename all %i[0-7] registers to their %o[0-7]
+   counterparts.  SET_DEST is set in recursive calls within the LHS of a SET.  */
 
-static int
-epilogue_renumber (rtx *where, int test)
+static bool
+epilogue_renumber (rtx *where, bool test_only, bool set_dest)
 {
-  const char *fmt;
-  int i;
   enum rtx_code code;
+  const char *fmt;
 
   if (*where == 0)
-    return 0;
+    return true;
 
   code = GET_CODE (*where);
 
@@ -8915,8 +8882,8 @@ epilogue_renumber (rtx *where, int test)
     {
     case REG:
       if (REGNO (*where) >= 8 && REGNO (*where) < 24)      /* oX or lX */
-	return 1;
-      if (! test && REGNO (*where) >= 24 && REGNO (*where) < 32)
+	return false;
+      if (!test_only && REGNO (*where) >= 24 && REGNO (*where) < 32)
 	{
 	  if (ORIGINAL_REGNO (*where))
 	    {
@@ -8929,37 +8896,28 @@ epilogue_renumber (rtx *where, int test)
 	    *where = gen_rtx_REG (GET_MODE (*where),
 				  OUTGOING_REGNO (REGNO (*where)));
 	}
-      return 0;
+      return true;
+
+    case SET:
+      if (!epilogue_renumber (&SET_DEST (*where), test_only, true)
+	  || !epilogue_renumber (&SET_SRC (*where), test_only))
+	return false;
+      return true;
 
     case SCRATCH:
     case PC:
     case CONST_INT:
     case CONST_WIDE_INT:
     case CONST_DOUBLE:
-      return 0;
-
-      /* Do not replace the frame pointer with the stack pointer because
-	 it can cause the delayed instruction to load below the stack.
-	 This occurs when instructions like:
-
-	 (set (reg/i:SI 24 %i0)
-	     (mem/f:SI (plus:SI (reg/f:SI 30 %fp)
-                       (const_int -20 [0xffffffec])) 0))
-
-	 are in the return delayed slot.  */
-    case PLUS:
-      if (GET_CODE (XEXP (*where, 0)) == REG
-	  && REGNO (XEXP (*where, 0)) == HARD_FRAME_POINTER_REGNUM
-	  && (GET_CODE (XEXP (*where, 1)) != CONST_INT
-	      || INTVAL (XEXP (*where, 1)) < SPARC_STACK_BIAS))
-	return 1;
-      break;
+      return true;
 
     case MEM:
-      if (SPARC_STACK_BIAS
-	  && GET_CODE (XEXP (*where, 0)) == REG
-	  && REGNO (XEXP (*where, 0)) == HARD_FRAME_POINTER_REGNUM)
-	return 1;
+      /* The delay slot of 'return' is executed after the register window
+	 has been restored, so the frame is then below the stack pointer and
+	 may be overwritten by a trap or a signal.  Do not read from a memory
+	 reference if the frame may contain something it can address.  */
+      if (!set_dest && (sparc_apparent_frame_size > 0 || cfun->calls_alloca))
+	return false;
       break;
 
     default:
@@ -8968,20 +8926,21 @@ epilogue_renumber (rtx *where, int test)
 
   fmt = GET_RTX_FORMAT (code);
 
-  for (i = GET_RTX_LENGTH (code) - 1; i >= 0; i--)
+  for (int i = GET_RTX_LENGTH (code) - 1; i >= 0; i--)
     {
       if (fmt[i] == 'E')
 	{
 	  int j;
 	  for (j = XVECLEN (*where, i) - 1; j >= 0; j--)
-	    if (epilogue_renumber (&(XVECEXP (*where, i, j)), test))
-	      return 1;
+	    if (!epilogue_renumber (&(XVECEXP (*where, i, j)), test_only))
+	      return false;
 	}
       else if (fmt[i] == 'e'
-	       && epilogue_renumber (&(XEXP (*where, i)), test))
-	return 1;
+	       && !epilogue_renumber (&(XEXP (*where, i)), test_only))
+	return false;
     }
-  return 0;
+
+  return true;
 }
 
 /* Leaf functions and non-leaf functions have different needs.  */
@@ -9942,6 +9901,7 @@ sparc_type_code (tree type)
 	case BOOLEAN_TYPE:	/* Boolean truth value type.  */
 	case LANG_TYPE:
 	case NULLPTR_TYPE:
+	case OPAQUE_TYPE:
 	  return qualifiers;
 
 	default:
@@ -10495,7 +10455,8 @@ sparc_output_addr_vec (rtx vec)
   for (idx = 0; idx < vlen; idx++)
     {
       ASM_OUTPUT_ADDR_VEC_ELT
-	(asm_out_file, CODE_LABEL_NUMBER (XEXP (XVECEXP (body, 0, idx), 0)));
+	(asm_out_file,
+	 CODE_LABEL_NUMBER (label_ref_label (XVECEXP (body, 0, idx))));
     }
 
 #ifdef ASM_OUTPUT_ADDR_VEC_END
@@ -10507,7 +10468,7 @@ static void
 sparc_output_addr_diff_vec (rtx vec)
 {
   rtx lab = XEXP (vec, 0), body = XEXP (vec, 1);
-  rtx base = XEXP (XEXP (body, 0), 0);
+  rtx_insn *base = label_ref_label (XEXP (body, 0));
   int idx, vlen = XVECLEN (body, 1);
 
 #ifdef ASM_OUTPUT_ADDR_VEC_START
@@ -10526,7 +10487,7 @@ sparc_output_addr_diff_vec (rtx vec)
       ASM_OUTPUT_ADDR_DIFF_ELT
         (asm_out_file,
          body,
-         CODE_LABEL_NUMBER (XEXP (XVECEXP (body, 1, idx), 0)),
+	 CODE_LABEL_NUMBER (label_ref_label (XVECEXP (body, 1, idx))),
          CODE_LABEL_NUMBER (base));
     }
 

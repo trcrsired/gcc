@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---                     Copyright (C) 2007-2026, AdaCore                     --
+--         Copyright (C) 2007-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- This library is free software;  you can redistribute it and/or modify it --
 -- under terms of the  GNU General Public License  as published by the Free --
@@ -235,6 +235,8 @@ package body System.Mmap is
       --  bounds, reflecting what the user will see.
 
       Region_Allocated : Boolean := False;
+      Region_Map       : Boolean := False;
+      Region_Mutable   : Boolean := Mutable;
    begin
       --  If this region comes from another file, or simply if the file is
       --  writeable, we cannot re-use this mapping: free it first.
@@ -306,28 +308,40 @@ package body System.Mmap is
       --  which is not what we want, so in the case of a zero length file we
       --  fall back to read(2)/write(2)-based mode.
 
-      if File_Length > 0 and then File.File.Mapped then
+      Region.System_Offset := Req_Offset;
+      Region.System_Size := Req_Length;
 
-         Region.System_Offset := Req_Offset;
-         Region.System_Size := Req_Length;
+      Region_Map := File_Length > 0 and then File.File.Mapped;
+
+      if Region_Map then
          Create_Mapping
            (File.File,
             Region.System_Offset, Region.System_Size,
             Mutable,
             Region.Mapping);
-         Region.Mapped := True;
-         Region.Mutable := Mutable;
+         --  Detect mmap failure.
+         if Region.Mapping = Invalid_System_Mapping then
+            --  If mmap failed, fall back to manually reading
+            Region_Map := False;
 
-      else
+            --  Create_Mapping may have modified these fields
+            Region.System_Offset := Req_Offset;
+            Region.System_Size := Req_Length;
+         end if;
+      end if;
+
+      --  This is not quite an else for the above, since Region_Map
+      --  may change if the attempt to create the mapping fails in a
+      --  certain way.
+      if not Region_Map then
          --  There is no alignment requirement when manually reading the file.
 
-         Region.System_Offset := Req_Offset;
-         Region.System_Size := Req_Length;
-         Region.Mapped := False;
-         Region.Mutable := True;
+         Region_Mutable := True;
          From_Disk (Region);
       end if;
 
+      Region.Mapped := Region_Map;
+      Region.Mutable := Region_Mutable;
       Region.Write := File.File.Write;
       Compute_Data (Region);
 
@@ -457,6 +471,15 @@ package body System.Mmap is
    begin
       return Region.Mutable or Region.Write;
    end Is_Mutable;
+
+   ----------------
+   -- Is_Mmapped --
+   ----------------
+
+   function Is_Mmapped (Region : Mapped_Region) return Boolean is
+   begin
+      return Region.Mapped;
+   end Is_Mmapped;
 
    ----------------
    -- Is_Mmapped --

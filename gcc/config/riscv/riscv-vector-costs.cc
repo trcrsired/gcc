@@ -43,6 +43,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "tree-data-ref.h"
 #include "tree-ssa-loop-niter.h"
 #include "tree-hash-traits.h"
+#include "vec-perm-indices.h"
 
 /* This file should be included last.  */
 #include "riscv-vector-costs.h"
@@ -521,7 +522,7 @@ compute_nregs_for_mode (loop_vec_info loop_vinfo, machine_mode mode,
 			machine_mode biggest_mode, int lmul)
 {
   unsigned int rgroup_size = LOOP_VINFO_LENS (loop_vinfo).is_empty ()
-			       ? 1
+			       ? loop_vinfo->suggested_unroll_factor
 			       : LOOP_VINFO_LENS (loop_vinfo).length ();
   unsigned int mode_size = GET_MODE_SIZE (mode).to_constant ();
   unsigned int biggest_size = GET_MODE_SIZE (biggest_mode).to_constant ();
@@ -661,12 +662,21 @@ costs::need_additional_vector_vars_p (stmt_vec_info stmt_info,
   return false;
 }
 
+/* Return the estimated VF before applying suggested_unroll_factor.  */
+static unsigned int
+estimated_base_vf (loop_vec_info loop_vinfo)
+{
+  return estimated_poly_value
+    (exact_div (LOOP_VINFO_VECT_FACTOR (loop_vinfo),
+		loop_vinfo->suggested_unroll_factor));
+}
+
 /* Return the LMUL of the current analysis.  */
 static int
 estimate_lmul (loop_vec_info loop_vinfo, machine_mode mode)
 {
   gcc_assert (GET_MODE_BITSIZE (mode).is_constant ());
-  int estimated_vf = vect_vf_for_cost (loop_vinfo);
+  int estimated_vf = estimated_base_vf (loop_vinfo);
   int estimated_lmul = estimated_vf * GET_MODE_BITSIZE (mode).to_constant ()
     / TARGET_MIN_VLEN;
   estimated_lmul = std::min (estimated_lmul, (int) RVV_M8);
@@ -918,7 +928,8 @@ costs::has_spills_p (loop_vec_info loop_vinfo)
      sequence.  We can support live range shrink if it can give us
      big improvement in the future.  */
   bool has_spills = false;
-  if (lmul > RVV_M1 && !live_ranges_per_bb.is_empty ())
+  if ((lmul > RVV_M1 || loop_vinfo->suggested_unroll_factor > 1)
+      && !live_ranges_per_bb.is_empty ())
     {
       unsigned int max_nregs = 0;
       for (hash_map<basic_block, hash_map<tree, pair>>::iterator iter
@@ -1142,31 +1153,17 @@ costs::compare_lmul_to (const vector_costs *uncast_other) const
       && rvv_max_lmul != RVV_CONV_DYNAMIC)
     return 0;
 
-  /* First, filter out LMULs that exceed the maximum if we have one.  */
-  if (rvv_max_lmul == RVV_CONV_DYNAMIC)
+  if (rvv_max_lmul == RVV_CONV_DYNAMIC
+      && this->m_smallest_type_lmul1_p != other->m_smallest_type_lmul1_p)
     {
-      int this_vf = vect_vf_for_cost (this_loop_vinfo);
-      int other_vf = vect_vf_for_cost (other_loop_vinfo);
-
-      unsigned int largest_elsz
-	= tree_to_uhwi (TYPE_SIZE (this->m_largest_type));
-
-      /* Estimate LMUL from VF * size of largest type / MIN_VLEN.  */
-      int this_lmul = (this_vf * largest_elsz) / TARGET_MIN_VLEN;
-      int other_lmul = (other_vf * largest_elsz) / TARGET_MIN_VLEN;
-
-      /* Clamp to valid LMUL range.  */
-      this_lmul = MAX (1, MIN (this_lmul, 8));
-      other_lmul = MAX (1, MIN (other_lmul, 8));
-      gcc_assert (this->m_type_ratio_lmul == other->m_type_ratio_lmul);
-
-      if (this_lmul <= this->m_type_ratio_lmul
-	  && other_lmul > this->m_type_ratio_lmul)
-	return -1;
-
-      if (other_lmul <= this->m_type_ratio_lmul
-	  && this_lmul > this->m_type_ratio_lmul)
-	return 1;
+      if (dump_enabled_p ())
+	dump_printf_loc (MSG_NOTE, vect_location,
+			 "Preferring %s loop because its narrowest"
+			 " access fits a single vector register\n",
+			 GET_MODE_NAME ((this->m_smallest_type_lmul1_p
+					 ? this_loop_vinfo
+					 : other_loop_vinfo)->vector_mode));
+      return this->m_smallest_type_lmul1_p ? -1 : 1;
     }
 
   /* Then filter out spilling modes.  */
@@ -1268,8 +1265,12 @@ segment_loadstore_group_size (enum vect_cost_for_stmt kind,
    the factor represents the relative cost increase (2x, 4x, 8x).
    For LMUL <= 1, returns 1 (no scaling).  */
 static unsigned
-get_lmul_cost_scaling (machine_mode mode)
+get_lmul_cost_scaling (vect_cost_for_stmt kind, machine_mode mode)
 {
+  /* Already scaled by element count.  */
+  if (kind == vector_gather_load || kind == vector_scatter_store)
+    return 1;
+
   enum vlmul_type vlmul = get_vlmul (mode);
 
   /* Cost scaling based on LMUL and data processed.
@@ -1509,31 +1510,116 @@ costs::adjust_stmt_cost (enum vect_cost_for_stmt kind, loop_vec_info loop,
      scaling.  */
   if (VECTOR_TYPE_P (vectype))
     {
-      machine_mode mode = TYPE_MODE (vectype);
-      if (kind == vec_perm)
-	{
-	  enum vlmul_type vlmul
-	    = is_frac_vlmul_p (mode) ? LMUL_1 : get_vlmul (mode);
-	  if (riscv_vla_mode_p (mode))
-	    stmt_cost = costs->vla->permute_cost[vlmul];
-	  else
-	    stmt_cost = costs->vls->permute_cost[vlmul];
-	}
-      else
-	stmt_cost *= get_lmul_cost_scaling (mode);
+      gcc_checking_assert (kind != vec_perm);
+      stmt_cost *= get_lmul_cost_scaling (kind, TYPE_MODE (vectype));
     }
 
   return stmt_cost;
 }
 
-/* Record the smallest and largest type for this loop only considering
-   loads and stores.  The ratio of largest/smallest type can then be used
-   as LMUL so the load/store throughput is maximized.  */
+/* Determine the costs of a permute-sequence member.  If it is a gather,
+   we scale it according to the cost's permute_cost.  Otherwise, just scale it
+   regularly.  */
+
+static unsigned
+vec_perm_op_cost (const vec_perm_op &op)
+{
+  if (op.type == VEC_PERM_OP_GATHER)
+    {
+      const cpu_vector_cost *costs = get_vector_costs ();
+      enum vlmul_type vlmul
+	= is_frac_vlmul_p (op.mode) ? LMUL_1 : get_vlmul (op.mode);
+      if (riscv_vla_mode_p (op.mode))
+	return costs->vla->permute_cost[vlmul];
+      return costs->vls->permute_cost[vlmul];
+    }
+  return get_lmul_cost_scaling (vec_perm, op.mode);
+}
+
+/* Get a permute list from NODE's data if any.  */
+
+static vec<perm_cost_info> *
+slp_node_perms (slp_tree node)
+{
+  if (!node || !node->data)
+    return nullptr;
+  if (SLP_TREE_PERMUTE_P (node))
+    return &static_cast<vect_permute_data *> (node->data)->perms;
+  if (SLP_TREE_TYPE (node) == load_vec_info_type
+      || SLP_TREE_TYPE (node) == store_vec_info_type)
+    return &static_cast<vect_load_store_data *> (node->data)->perms;
+  if (SLP_TREE_TYPE (node) == call_vec_info_type)
+    return &static_cast<vect_call_data *> (node->data)->perms;
+  return nullptr;
+}
+
+/* Determine the costs of NODE's gather with type VECTYPE and COUNT.  */
+
+unsigned
+costs::vec_perm_cost (int count, slp_tree node, tree vectype)
+{
+  machine_mode mode = TYPE_MODE (vectype);
+  vec_perm_op gather = {VEC_PERM_OP_GATHER, mode};
+
+  vec<perm_cost_info> *perms = slp_node_perms (node);
+  if (!perms || perms->is_empty ())
+    return count * vec_perm_op_cost (gather);
+
+  machine_mode op_mode = mode;
+  if (SLP_TREE_PERMUTE_P (node))
+    {
+      gcc_assert (SLP_TREE_CHILDREN (node).length ());
+      op_mode = TYPE_MODE (SLP_TREE_VECTYPE (SLP_TREE_CHILDREN (node)[0]));
+    }
+
+  unsigned cost = 0;
+  unsigned nperms = 0;
+  auto_vec<vec_perm_op, 8> perm_ops;
+  for (const perm_cost_info &perm : *perms)
+    {
+      /* Reconstruct the perm indices and let expand_vec_perm_const fill the
+	 ops we use to implement the gather.  */
+      vec_perm_builder sel;
+      bool ok = tree_to_vec_perm_builder (&sel, perm.mask);
+      gcc_assert (ok);
+      vec_perm_indices indices (sel, perm.ninputs,
+				GET_MODE_NUNITS (op_mode));
+
+      perm_ops.truncate (0);
+      if (!expand_vec_perm_const (mode, op_mode, NULL_RTX, NULL_RTX, NULL_RTX,
+				  indices, &perm_ops)
+	  && perm_ops.is_empty ())
+	perm_ops.safe_push (gather);
+
+      unsigned mask_cost = 0;
+      for (auto op : perm_ops)
+	mask_cost += vec_perm_op_cost (op);
+      cost += perm.n * mask_cost;
+      nperms += perm.n;
+    }
+
+  if (nperms == 0)
+    return count * vec_perm_op_cost (gather);
+
+  return CEIL (cost * count, nperms);
+}
+
+/* Record the smallest type for this loop only considering
+   loads and stores.  */
 
 void
 costs::record_type_sizes (vect_cost_for_stmt kind, stmt_vec_info stmt_info,
 			  tree vectype)
 {
+  /* We include scalar load and store because strided and gather accesses are
+     costed as scalar loads.  */
+  bool load_p = (kind == vector_load || kind == unaligned_load
+		 || kind == vector_gather_load || kind == scalar_load);
+  bool store_p = (kind == vector_store || kind == unaligned_store
+		  || kind == vector_scatter_store || kind == scalar_store);
+  if (!load_p && !store_p)
+    return;
+
   tree type = NULL_TREE;
   if (vectype && VECTOR_TYPE_P (vectype)
       && !VECTOR_BOOLEAN_TYPE_P (vectype))
@@ -1548,18 +1634,8 @@ costs::record_type_sizes (vect_cost_for_stmt kind, stmt_vec_info stmt_info,
     return;
 
   unsigned HOST_WIDE_INT size = tree_to_uhwi (TYPE_SIZE (type));
-  if (!m_largest_type || size > tree_to_uhwi (TYPE_SIZE (m_largest_type)))
-    m_largest_type = type;
-
-  /* We include scalar load and store because strided and gather accesses are
-     costed as scalar loads.  */
-  bool load_p = (kind == vector_load || kind == unaligned_load
-		 || kind == vector_gather_load || kind == scalar_load);
-  bool store_p = (kind == vector_store || kind == unaligned_store
-		  || kind == vector_scatter_store || kind == scalar_store);
-  if ((load_p || store_p)
-      && (!m_smallest_type
-	  || size < tree_to_uhwi (TYPE_SIZE (m_smallest_type))))
+  if (!m_smallest_type
+      || size < tree_to_uhwi (TYPE_SIZE (m_smallest_type)))
     m_smallest_type = type;
 }
 
@@ -1577,9 +1653,9 @@ costs::add_stmt_cost (int count, vect_cost_for_stmt kind,
 	vectype = TREE_TYPE (lhs);
     }
 
-  if (stmt_info && where == vect_body
+  if (stmt_info && node && where == vect_body
       && m_cost_type != SCALAR_COST)
-    record_type_sizes (kind, stmt_info, vectype);
+    record_type_sizes (kind, stmt_info, SLP_TREE_VECTYPE (node));
 
   int stmt_cost
     = targetm.vectorize.builtin_vectorization_cost (kind, vectype, misalign);
@@ -1599,6 +1675,16 @@ costs::add_stmt_cost (int count, vect_cost_for_stmt kind,
       m_analyzed_vinfo = true;
     }
 
+  /* For store-lanes, the middle-end passes COUNT = NCOPIES * GROUP_SIZE
+     (one per vector in the group).  Normalize COUNT to segment store
+     instructions to avoid scaling the permute overhead.  */
+  if (kind == vector_store)
+    {
+      int group_size = segment_loadstore_group_size (kind, stmt_info, node);
+      if (group_size > 1)
+	count = CEIL (count, group_size);
+    }
+
   if (stmt_info)
     {
       /* If we're applying the VLA vs. VLS unrolling heuristic,
@@ -1610,6 +1696,11 @@ costs::add_stmt_cost (int count, vect_cost_for_stmt kind,
 	m_unrolled_vls_stmts += count * m_unrolled_vls_niters;
     }
 
+  if (kind == vec_perm && m_cost_type != SCALAR_COST
+      && vectype && VECTOR_TYPE_P (vectype))
+    return record_stmt_cost (stmt_info, where,
+			     vec_perm_cost (count, node, vectype));
+
   if (m_cost_type != SCALAR_COST && vectype)
     stmt_cost = adjust_stmt_cost (kind, loop_vinfo, stmt_info, node, vectype,
 				  stmt_cost);
@@ -1618,6 +1709,33 @@ costs::add_stmt_cost (int count, vect_cost_for_stmt kind,
 				 vectype, where, stmt_cost);
 
   return record_stmt_cost (stmt_info, where, count * stmt_cost);
+}
+
+unsigned int
+costs::add_slp_cost (slp_tree node,
+		     const array_slice<stmt_info_for_cost> &cost_vec)
+{
+  if (SLP_TREE_MEMORY_ACCESS_TYPE (node) != VMAT_GATHER_SCATTER_IFN)
+    return vector_costs::add_slp_cost (node, cost_vec);
+
+  auto *ls = static_cast<vect_load_store_data *> (node->data);
+  tree vectype = ls->ls_type ? ls->ls_type : SLP_TREE_VECTYPE (node);
+
+  unsigned int sum = 0;
+  for (auto item : cost_vec)
+    {
+      /* Recover the actual vectype and map to gather/scatter costs.  */
+      if (item.kind == scalar_load || item.kind == scalar_store)
+	{
+	  item.vectype = vectype;
+	  item.kind = (item.kind == scalar_load
+		       ? vector_gather_load : vector_scatter_store);
+	}
+      sum += ::add_stmt_cost (this, item.count, item.kind, item.stmt_info,
+			      item.node, item.vectype, item.misalign,
+			      item.where);
+    }
+  return sum;
 }
 
 unsigned
@@ -1706,17 +1824,13 @@ costs::finish_cost (const vector_costs *scalar_costs)
 {
   if (loop_vec_info loop_vinfo = dyn_cast<loop_vec_info> (m_vinfo))
     {
-      if (m_largest_type && m_smallest_type)
-	{
-	  unsigned HOST_WIDE_INT ratio
-	    = tree_to_uhwi (TYPE_SIZE (m_largest_type))
-	      / tree_to_uhwi (TYPE_SIZE (m_smallest_type));
-	  ratio = std::min (ratio, (unsigned HOST_WIDE_INT) RVV_M8);
-	  ratio = std::max (ratio, (unsigned HOST_WIDE_INT) RVV_M1);
-	  m_type_ratio_lmul = ratio;
-	}
-      else
-	m_type_ratio_lmul = 1;
+      m_smallest_type_lmul1_p
+	= riscv_get_v_regno_alignment (loop_vinfo->vector_mode) == 1;
+      if (m_smallest_type)
+	m_smallest_type_lmul1_p
+	  = estimated_base_vf (loop_vinfo)
+	  * tree_to_uhwi (TYPE_SIZE (m_smallest_type))
+	  <= (unsigned HOST_WIDE_INT) TARGET_MIN_VLEN;
 
       record_lmul_spills (loop_vinfo);
 

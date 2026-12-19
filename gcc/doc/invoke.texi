@@ -250,7 +250,7 @@ in the following sections.
 -fnew-ttp-matching
 -fno-nonansi-builtins  -fnothrow-opt  -fno-operator-names
 -fno-optional-diags
--fno-pretty-templates  -frange-for-ext-temps  -freflection
+-fno-pretty-templates  -frange-for-ext-temps  -fno-reflection
 -fno-rtti  -fsized-deallocation
 -fstrict-enums  -fstrong-eval-order@r{[}=@var{kind}@r{]}
 -ftemplate-backtrace-limit=@var{n}
@@ -388,11 +388,12 @@ Objective-C and Objective-C++ Dialects}.
 -Wclobbered  -Wcomment
 -Wcompare-distinct-pointer-types
 -Wno-complain-wrong-lang  -Wconstant-logical-operand
--Wconversion  -Wno-coverage-mismatch  -Wno-cpp
+-Wconversion  -Wno-conversion-attribute
+-Wno-coverage-mismatch  -Wno-cpp
 -Wdangling-else  -Wdangling-pointer  -Wdangling-pointer=@var{n}
 -Wdate-time
 -Wno-deprecated  -Wno-deprecated-declarations  -Wno-designated-init
--Wno-deprecated-openmp
+-Wdeprecated-octal-literal -Wno-deprecated-openmp
 -Wdisabled-optimization
 -Wno-discarded-array-qualifiers  -Wno-discarded-qualifiers
 -Wno-div-by-zero  -Wdouble-promotion
@@ -922,7 +923,7 @@ Objective-C and Objective-C++ Dialects}.
 
 @emph{AMD GCN Options} (@ref{AMD GCN Options})
 @gccoptlist{-march=@var{gpu}  -mtune=@var{gpu}
--mgang-private-size=@var{bytes}
+-mgang-private-size=@var{bytes}  -mmin-waves-per-cu=@var{n}
 -msram-ecc=@r{[}on@r{|}off@r{|}any@r{]}
 -mxnack=@r{[}on@r{|}off@r{|}any@r{]}
 -Wopenacc-dims}
@@ -989,7 +990,7 @@ Objective-C and Objective-C++ Dialects}.
 @gccoptlist{-mmcu=@var{mcu}  -mabsdata  -maccumulate-args -masm-len-notes
 -mbranch-cost=@var{cost}  -mcvt  -mdemote-switch  -mfuse-add=@var{level}
 -mfuse-ifelse  -mfuse-move=@var{level}  -mfuse-move2
--mcall-prologues  -mgas-isr-prologues  -mint8  -mflmap
+-mcall-prologues  -mgas-isr-prologues  -mint8  -mflmap  -mfp64lib
 -mdouble=@var{bits}  -mlong-double=@var{bits}  -mno-call-main
 -mn_flash=@var{size}  -mfract-convert-truncate  -mno-interrupts
 -mmain-is-OS_task  -moptimize  -mrelax  -mpmem-wrap-around  -mprune-vectab
@@ -1342,6 +1343,7 @@ See RS/6000 and PowerPC Options.
 -msave-restore  -mno-shorten-memrefs
 -mstrict-align  -mscalar-strict-align  -mno-vector-strict-align
 -mzilsd-word-align  -mzilsd-strict-align
+-mfix-sifive-mal-9174  -mfix-sifive-mal-9191
 -mcmodel=medlow  -mcmodel=medany  -mcmodel=large
 -mexplicit-relocs  -mrelax  -mriscv-attribute
 -malign-data=@var{type}
@@ -1404,8 +1406,7 @@ See RS/6000 and PowerPC Options.
 -mveclibabi=@var{type}  -mfriz
 -mpointers-to-nested-functions  -msave-toc-indirect  -mpower8-fusion
 -mcrypto  -mhtm  -mquad-memory  -mquad-memory-atomic
--mcompat-align-parm
--mfloat128  -mfloat128-hardware
+-mcompat-align-parm -mfloat128  -mfloat128-hardware -mfloat16
 -mgnu-attribute
 -mstack-protector-guard=@var{guard}  -mstack-protector-guard-reg=@var{reg}
 -mstack-protector-guard-offset=@var{offset}  -mprefixed
@@ -1554,8 +1555,10 @@ See RS/6000 and PowerPC Options.
 -mavxvnni  -mamx-fp8  -mavx512fp16  -mavxifma  -mavxvnniint8
 -mavxneconvert  -mcmpccxadd  -mamx-fp16  -mprefetchi  -mraoint
 -mamx-complex  -mavxvnniint16  -msm3  -msha512  -msm4  -mapxf
--musermsr  -mavx10.1  -mavx10.2  -mamx-avx512  -mmovrs  -mamx-movrs 
--mavx512bmm  -mavx10v2aux  -macev1  -mavx10v1aux
+-musermsr  -mavx10.1  -mavx10.2  -mamx-avx512  -mmovrs  -mamx-movrs
+-mavx512bmm  -mavx10v2aux  -macev1  -mavx10v1aux  -mavx10.3  -mavx10bmm
+-macev2  -maceopfp16  -maceopfp32  -maceopfp64  -mavx10vpmldsabflydq
+-muserdoitm
 -mcldemote  -mms-bitfields  -mno-align-stringops  -minline-all-stringops
 -minline-stringops-dynamically  -mstringop-strategy=@var{alg}
 -mkl  -mwidekl
@@ -3270,6 +3273,18 @@ return value even without this option.  In all other cases, when
 exhaustion is signalled by throwing @code{std::bad_alloc}.  See also
 @samp{new (nothrow)}.
 
+@opindex fcomplete-class-hierarchy
+@opindex fno-complete-class-hierarchy
+@item -fcomplete-class-hierarchy
+This flag, when use together with @code{-flto} or
+@code{-fwhole-program}, will make devirtualization optimization assume
+it knows about all descendants of each class and specifically that if
+there are none, that the class is final even if it not marked as such in
+the source code.  This allows for aggressive devirtualization of calls
+to member functions of such classes but will lead to unexpected results
+if there eventually happen to be descendants, for example from
+dynamically loaded plug-in.
+
 @opindex fconcepts
 @opindex fno-concepts
 @item -fconcepts
@@ -3401,7 +3416,7 @@ the checking and the remainder of the function body.
 @opindex fno-contract-disable-optimized-checks
 @item -fcontract-disable-optimized-checks
 When @code{pre} and @code{post} condition checks are outlined (using
-@option{-fcontract-checks-outlined}), this option disables the optimisation 
+@option{-fcontract-checks-outlined}), this option disables the optimisation
 steps for those functions which can avoid unwanted elision of checking steps.
 
 @opindex fcontracts-client-check
@@ -3743,8 +3758,11 @@ by default.  This option allows enabling that behavior also
 in earlier versions of the standard.
 
 @opindex freflection
+@opindex fno-reflection
 @item -freflection
-Enable experimental C++26 Reflection.
+Enable experimental C++26 Reflection.  With @option{-std=c++26}
+and above this is enabled by default, but can be turned off.  It cannot
+be enabled in older versions of the standard.
 
 @opindex fno-rtti
 @opindex frtti
@@ -5800,7 +5818,7 @@ The default @env{GCC_COLORS} is
 error=01;31:warning=01;35:note=01;36:range1=32:range2=34:locus=01:\
 quote=01:path=01;36:fixit-insert=32:fixit-delete=31:\
 diff-filename=01:diff-hunk=32:diff-delete=31:diff-insert=32:\
-type-diff=01;32:fnname=01;32:targs=35:valid=01;31:invalid=01;32\
+type-diff=01;32:fnname=01;32:targs=35:valid=01;31:invalid=01;32:\
 highlight-a=01;32:highlight-b=01;34
 @end smallexample
 @noindent
@@ -10352,6 +10370,13 @@ unsigned integers are disabled by default in C++ unless
 Warnings about conversion from arithmetic on a small type back to that
 type are only given with @option{-Warith-conversion}.
 
+@opindex Wconversion-attribute
+@opindex Wno-conversion-attribute
+@item -Wno-conversion-attribute
+Do not warn about implicit conversions between a type such as
+@code{time_t} with the @code{no_implicit_truncation} attribute and a
+narrower integer type.  These warnings are enabled by default.
+
 @opindex Wdangling-else
 @opindex Wno-dangling-else
 @item -Wdangling-else
@@ -11615,6 +11640,16 @@ Suppress warnings when a positional initializer is used to initialize
 a structure that has been marked with the @code{designated_init}
 attribute.
 
+@opindex Wdeprecated-octal-literal
+@opindex Wno-deprecated-octal-literal
+@item -Wdeprecated-octal-literal
+Warn on 0 prefixed octal literals other than 0.  In C++29 and C2Y
+octal literals should be specified with 0o or 0O prefix and the older
+0 prefixed octal literals are deprecated.  0 is not deprecated, but
+00 or 0177 is and should be written in C++29 or C2Y as 0o0 (or in this
+case 0) or 0o177 (or 0O177).
+This flag is enabled by default for @option{-std=c++29}.
+
 @opindex Wzero-init-padding-bits=
 @item -Wzero-init-padding-bits=@var{value}
 Warn about automatic variable initializers that might not zero
@@ -12654,6 +12689,7 @@ of the following functions for working with file descriptors:
 @itemize @bullet
 @item @code{open}
 @item @code{close}
+@item @code{closefrom}
 @item @code{creat}
 @item @code{dup}, @code{dup2} and @code{dup3}
 @item @code{isatty}
@@ -14377,6 +14413,12 @@ for programs that depend on that behavior.
 
 This option is enabled by default on most targets.
 On AVR and MSP430, this option is completely disabled.
+
+The option is about the generic address space.  In a named address
+space where the target allows objects at address zero, such as
+@code{__seg_fs} and @code{__seg_gs} on x86, an access through a null
+pointer is not assumed to trap, and a null pointer may point to an
+object.
 
 Passes that use the dataflow information
 are enabled independently at different optimization levels.
@@ -16108,6 +16150,14 @@ further processing.
 Generally, options specified at link time override those
 specified at compile time, although in some cases GCC attempts to infer
 link-time options from the settings used to compile the input files.
+The exception is options that can also be set on a per-function basis,
+that is, those that the @code{optimize} function attribute can change, such
+as @option{-fwrapv}, @option{-ftrapv}, @option{-fstack-protector-all} and
+@option{-fharden-control-flow-redundancy}.  Their settings are recorded for
+each function when it is compiled with @option{-flto}, and specifying
+one of them only at link time does not affect functions that were compiled
+without it.  To apply such an option to code that is link-time optimized,
+specify it when compiling as well.
 
 If you do not specify an optimization level option @option{-O} at
 link time, then GCC uses the highest optimization level
@@ -21789,14 +21839,15 @@ performance of the code.  Permissible values for this option are:
 @samp{cortex-a520}, @samp{cortex-a520ae}, @samp{cortex-a710}, @samp{cortex-a715},
 @samp{cortex-a720}, @samp{cortex-a720ae}, @samp{ampere1}, @samp{ampere1a},
 @samp{ampere1b}, @samp{ampere1c}, @samp{cobalt-100}, @samp{apple-m1},
-@samp{apple-m2}, @samp{apple-m3}, @samp{apple-m4}, @samp{apple-m5}, @samp{c1-nano},
-@samp{c1-pro}, @samp{c1-premium} @samp{c1-ultra} and @samp{native}.
+@samp{apple-m2}, @samp{apple-m3}, @samp{apple-m4}, @samp{apple-m5}, @samp{apple-m6},
+@samp{c1-nano}, @samp{c1-pro}, @samp{c1-premium}, @samp{c1-ultra},
+@samp{c2-pro}, @samp{c2-ultra} and @samp{native}.
 
 The values @samp{cortex-a57.cortex-a53}, @samp{cortex-a72.cortex-a53},
 @samp{cortex-a73.cortex-a35}, @samp{cortex-a73.cortex-a53},
 @samp{cortex-a75.cortex-a55}, @samp{cortex-a76.cortex-a55},
-@samp{apple-m1}, @samp{apple-m2}, @samp{apple-m3}, @samp{gb10} specify that GCC
-should tune for a big.LITTLE system.
+@samp{apple-m1}, @samp{apple-m2}, @samp{apple-m3}, @samp{apple-m4}, @samp{apple-m5},
+@samp{apple-m6}, @samp{gb10} specify that GCC should tune for a big.LITTLE system.
 
 The value @samp{neoverse-512tvb} specifies that GCC should tune
 for Neoverse cores that (a) implement SVE and (b) have a total vector
@@ -22541,10 +22592,42 @@ Compile generic code for GFX11 devices, executable on gfx1100, gfx1101,
 gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1153, gfx1154.
 @end table
 
+@opindex mfixed-waves-per-cu
+@item -mfixed-waves-per-cu=@var{n}
+Limit the register resources used by all functions, both kernel entry
+functions and the functions they call, to one fixed budget chosen so that at
+least @var{n} wavefronts can run at once on each compute unit.  Unlike
+@option{-mmin-waves-per-cu}, this lets functions called from a kernel use more
+registers than the small set they are normally restricted to, but in return
+every kernel reserves the whole budget, whether it needs it or not, because it
+cannot know what the functions it calls will use.  All the code that runs in a
+kernel compiled with this option must be compiled with the same @var{n}, except
+that functions compiled without the option, such as library functions, may
+still be called.  A kernel compiled without the option must not call
+functions compiled with it.  This option cannot be used with
+@option{-mmin-waves-per-cu}.  @var{n} must be between 4 and 40; values above
+the maximum for the selected device are reduced to that maximum, with a
+warning.  With @var{n} of 4, all the registers are available to every function.
+
 @opindex mgang-private-size
 @item -mgang-private-size=@var{bytes}
 Set the amount of local data-share (LDS) memory to reserve for
 gang-private variables.  The default is 512.
+
+@opindex mmin-waves-per-cu
+@item -mmin-waves-per-cu=@var{n}
+Limit the register resources used by kernel entry functions so that at least
+@var{n} wavefronts can run at once on each compute unit.  AMD GPUs have a large
+register file that is divided between the running waves (threads), so
+specifying a larger @var{n} means reducing the register reservation for each.
+This option only sets a minimum; the compiler does not reserve registers if it
+did not need them.  Only register usage is limited; LDS usage may still
+restrict occupancy.  Functions called from a kernel already use a fixed small
+set of registers, so they are not affected.  @var{n} must be between 4 and 40;
+values above the maximum for the selected device are reduced to that maximum,
+with a warning.  The default is 4, which imposes no limit.  In order to run
+more than 16 waves concurrently, on a CU, it must be occupied by multiple teams
+or gangs.
 
 @opindex msram-ecc
 @item -msram-ecc=on
@@ -24461,6 +24544,10 @@ the @code{--with-double=} and @code{--with-long-double=}
 @w{@uref{https://gcc.gnu.org/install/configure.html#avr,,configure options}},
 and the same applies for the default values of the options.
 
+@opindex mfp64lib
+@item -mfp64lib
+Link fp64lib as the IEEE double back end instead of LibF7.
+
 @opindex mfract-convert-truncate
 @item -mfract-convert-truncate
 Allow to use truncation instead of rounding towards zero for fractional fixed-point types.
@@ -25918,11 +26005,10 @@ specifies that the @code{dllimport} attribute should be ignored.
 
 @opindex mthreads
 @item -mthreads
-Support thread-safe exception handling on MinGW.  Programs that rely
-on thread-safe exception handling must compile and link all code with the
-@option{-mthreads} option.  When compiling, @option{-mthreads} defines
-@option{-D_MT}; when linking, it links in a special thread helper library
-@option{-lmingwthrd} which cleans up per-thread exception-handling data.
+This option was necessary on MinGW for thread-safe exception handling.  The
+support is now unconditional with no extra dependency, and @code{_MT} is
+always defined as with MSVC.  Therefore, this option is now deprecated and
+has no effect.
 
 @opindex municode
 @opindex mno-unicode
@@ -31468,6 +31554,8 @@ Generate code for given RISC-V ISA or profile or a combination of them
 ISAs and profiles must be lower case.
 Examples include @samp{rv64i}, @samp{rv32g},
 @samp{rv32e}, @samp{rv32imaf}, @samp{rva22u64} and @samp{rva23u64}.
+Use @samp{rva20s64} or @samp{rva22s64} to target the supervisor-mode
+profile of RVA20 or RVA22, respectively.
 To combine a named profile with optional RISC-V ISA extensions,
 give the profile first and then append the extension name(s) using
 an underscore as a delimiter (e.g.@:
@@ -31539,9 +31627,10 @@ When @option{-mtune=} is not specified, GCC uses the setting from
 @option{-mtune=native} and @option{-mcpu=native} identify the core the
 compiler is running on, subject to the same restrictions and the same
 caveat about unlike cores as @option{-march=native} above.
-@option{-mcpu=native} additionally selects the detected architecture.  A
-core the compiler has no hardware identification for leaves the tuning at
-its default rather than causing an error.
+@option{-mcpu=native} additionally selects the detected architecture, and
+the detected core as if by @option{-mcpu=}.  A core the compiler has no
+hardware identification for leaves the tuning at its default rather than
+causing an error.
 
 The @samp{size} choice is not intended for use by end-users.  This is used
 when @option{-Os} is specified.  It overrides the instruction cost info
@@ -31635,25 +31724,28 @@ integer load/stores only.
 @opindex mno-strict-align
 @item -mstrict-align
 @itemx -mno-strict-align
-Do not or do generate unaligned memory accesses.  The default is set depending
-on whether the processor we are optimizing for supports fast unaligned access
-or not.
+Do not or do generate unaligned memory accesses.  By default, unaligned
+accesses are generated only if the processor selected by @option{-mcpu}
+supports fast unaligned access.  @option{-mtune} does not change the
+default.
 
 @opindex mscalar-strict-align
 @opindex mno-scalar-strict-align
 @item -mscalar-strict-align
 @itemx -mno-scalar-strict-align
-Do not or do generate unaligned memory accesses.  The default is set depending
-on whether the processor we are optimizing for supports fast unaligned access
-or not.  This is an alias for @option{-mstrict-align}.
+Do not or do generate unaligned memory accesses.  By default, unaligned
+accesses are generated only if the processor selected by @option{-mcpu}
+supports fast unaligned access.  @option{-mtune} does not change the
+default.  This is an alias for @option{-mstrict-align}.
 
 @opindex mvector-strict-align
 @opindex mno-vector-strict-align
 @item -mvector-strict-align
 @itemx -mno-vector-strict-align
 Do not or do generate unaligned vector memory accesses.  The default is set
-to off unless the processor we are optimizing for explicitly supports
-element-misaligned vector memory access.
+to off unless the processor selected by @option{-mcpu} supports
+element-misaligned vector memory access.  @option{-mtune} does not change
+the default.
 
 @opindex mzilsd-word-align
 @item -mzilsd-word-align
@@ -31668,6 +31760,30 @@ The precedence among @option{-mzilsd-word-align},
 @option{-mzilsd-strict-align}, @option{-mstrict-align},
 @option{-mno-strict-align}, @option{-mscalar-strict-align}, and
 @option{-mno-scalar-strict-align} is determined by the last one specified.
+
+@opindex mfix-sifive-mal-9174
+@opindex mno-fix-sifive-mal-9174
+@opindex mfix-sifive-mal-9191
+@opindex mno-fix-sifive-mal-9191
+@item -mfix-sifive-mal-9174
+@itemx -mno-fix-sifive-mal-9174
+@itemx -mfix-sifive-mal-9191
+@itemx -mno-fix-sifive-mal-9191
+Enable or disable the workaround for SiFive erratum MAL-9174, also known
+as MAL-9191, which keeps the destination of a vector indexed load from
+overlapping its index.  On the affected cores, a trap in the middle of
+such a load can clobber the index, so the load reads from the wrong
+address when it is restarted.
+
+By default, the workarounds for the errata of the processor selected by
+@option{-mcpu} are enabled, along with the ones given by the
+@option{--with-errata} configure option.  @option{-mtune} has no effect
+on them.  The errata of each processor are:
+
+@table @samp
+@item sifive-p870-d
+@samp{sifive-mal-9174} (also @samp{sifive-mal-9191})
+@end table
 
 @opindex mmax-vectorization
 @opindex mno-max-vectorization
@@ -31797,9 +31913,10 @@ count does not exceed a tune-specific threshold are unrolled, and the
 unroll factor is capped by a tune-specific parameter.  This gives better
 utilization of the instruction decoding pipeline without enlarging bigger
 loops.  You can disable it with @option{-mno-unroll-only-small-loops}; it
-is also turned off when @option{-funroll-loops} or
-@option{-funroll-all-loops} is explicitly enabled, so that an explicit
-unrolling request applies to loops of any size.
+is also not applied when @option{-funroll-loops} or
+@option{-funroll-all-loops} is explicitly enabled, or, per loop, when
+@option{-fprofile-use} provides profile feedback, so that an unrolling
+request applies to loops of any size.
 
 @opindex mrvv-vector-bits
 @item -mrvv-vector-bits=@var{value}
@@ -32262,6 +32379,28 @@ The default for @option{-mfloat128-hardware} is enabled on PowerPC
 Linux systems using the ISA 3.0 instruction set, and disabled on other
 systems.
 
+
+@opindex mfloat16
+@opindex mno-float16
+@item -mfloat16
+@itemx -mno-float16
+Enable/disable both the @code{_Float16} and @code{__bf16} keywords
+for using 16-bit floating point.
+
+The @code{_Float16} keyword is for IEEE 16-bit floating point and GCC
+generates either software emulation for IEEE 16-bit floating point or
+hardware instructions.
+
+The @code{__bf16} keyword is for Google brain 16-bit floating
+point and GCC generates either software emulation for Google brain
+16-bit floating point or hardware instructions.
+
+At the current time, 16-bit floating point support is experimental,
+and support may be changed in future releases.
+
+The configuration option @option{--with-powerpc-float16} controls
+whether @option{-mfloat16} is enabled by default.
+
 @opindex m32
 @opindex m64
 @item -m32
@@ -32300,14 +32439,23 @@ constants in the TOC and @option{-mno-sum-in-toc} forces GCC to
 generate code to calculate the sum of an address and a constant at
 run time instead of putting that sum into the TOC@.  You may specify one
 or both of these options.  Each causes GCC to produce very slightly
-slower and larger code at the expense of conserving TOC space.
+slower and larger code at the expense of conserving TOC space.  These
+options are intended for the small code model; with the medium or large
+code models the TOC space available for allocation is much larger and
+they are not needed.
 
-If you still run out of space in the TOC even when you specify both of
-these options, specify @option{-mminimal-toc} instead.  This option causes
-GCC to make only one TOC entry for every file.  When you specify this
-option, GCC produces code that is slower and larger but which
-uses extremely little TOC space.  You may wish to use this option
-only on files that contain less frequently-executed code.
+If you are using the small code model and still run out of space in the
+TOC even when you specify both of these options, specify
+@option{-mminimal-toc} instead.  This option causes GCC to make only one
+TOC entry for every file.  When you specify this option, GCC produces
+code that is slower and larger but which uses extremely little TOC space.
+You may wish to use this option only on files that contain less
+frequently-executed code.  @option{-mminimal-toc} implies
+@option{-mcmodel=small}; it is not supported together with
+@option{-mcmodel=medium} or @option{-mcmodel=large}.  On 64-bit Linux,
+the medium code model is the default and already supports a much larger TOC.
+On AIX, where the larger code models are not available, @option{-mminimal-toc}
+remains useful for reducing TOC usage.
 
 @opindex maix64
 @opindex maix32
@@ -35431,14 +35579,14 @@ AVXIFMA, AVXVNNIINT8, AVXNECONVERT, CMPCCXADD, AVXVNNIINT16, SHA512, SM3 and
 SM4 instruction set support.
 
 @item novalake
-Intel Nova Lake CPU with 64-bit extensions, MOVBE, MMX, SSE, SSE2, SSE3,
-SSSE3, SSE4.1, SSE4.2, POPCNT, CX16,
-AES, PREFETCHW, PCLMUL, RDRND, XSAVE, XSAVEC,
-XSAVES, XSAVEOPT, FSGSBASE, PTWRITE, RDPID, SGX, GFNI-SSE, CLWB, MOVDIRI,
-MOVDIR64B, WAITPKG, ADCX, AVX, AVX2, BMI, BMI2, F16C, FMA, LZCNT, PCONFIG, PKU,
-VAES, VPCLMULQDQ, SERIALIZE, HRESET, AVX-VNNI, UINTR, AVXIFMA, AVXVNNIINT8,
-AVXNECONVERT, CMPCCXADD, AVXVNNIINT16, SHA512, SM3, SM4, PREFETCHI, APX_F,
-AVX10.1, AVX10.2 and MOVRS instruction set support.
+@itemx razorlake
+Intel Nova Lake/Razor Lake CPU with 64-bit extensions, MOVBE, MMX, SSE, SSE2,
+SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, CX16, AES, PREFETCHW, PCLMUL, RDRND,
+XSAVE, XSAVEC, XSAVES, XSAVEOPT, FSGSBASE, PTWRITE, RDPID, SGX, GFNI-SSE, CLWB,
+MOVDIRI, MOVDIR64B, WAITPKG, ADCX, AVX, AVX2, BMI, BMI2, F16C, FMA, LZCNT,
+PCONFIG, PKU, VAES, VPCLMULQDQ, SERIALIZE, HRESET, AVX-VNNI, UINTR, AVXIFMA,
+AVXVNNIINT8, AVXNECONVERT, CMPCCXADD, AVXVNNIINT16, SHA512, SM3, SM4,
+PREFETCHI, APX_F, AVX10.1, AVX10.2 and MOVRS instruction set support.
 
 @item sapphirerapids
 @itemx emeraldrapids
@@ -35486,6 +35634,19 @@ UINTR, AMX-BF16, AMX-TILE, AMX-INT8, AVX-VNNI, AVX512FP16, AVX512BF16, AMX-FP16,
 PREFETCHI, AMX-COMPLEX, AVX10.1-512, AVX-IFMA, AVX-NE-CONVERT, AVX-VNNI-INT16,
 AVX-VNNI-INT8, CMPccXADD, SHA512, SM3, SM4, AVX10.2-512, APX_F, AMX-AVX512,
 AMX-FP8, MOVRS and AMX-MOVRS instruction set support.
+
+@item coralrapids
+Intel Coral Rapids CPU with 64-bit extensions, MOVBE, MMX, SSE, SSE2, SSE3,
+SSSE3, SSE4.1, SSE4.2, POPCNT, CX16, SAHF, FXSR, AVX, XSAVE, PCLMUL, FSGSBASE,
+RDRND, F16C, AVX2, BMI, BMI2, LZCNT, FMA, MOVBE, HLE, RDSEED, ADCX, PREFETCHW,
+AES, CLFLUSHOPT, XSAVEC, XSAVES, SGX, AVX512F, AVX512VL, AVX512BW, AVX512DQ,
+AVX512CD, PKU, AVX512VBMI, AVX512IFMA, SHA, AVX512VNNI, GFNI, VAES, AVX512VBMI2,
+VPCLMULQDQ, AVX512BITALG, RDPID, AVX512VPOPCNTDQ, PCONFIG, WBNOINVD, CLWB,
+MOVDIRI, MOVDIR64B, ENQCMD, CLDEMOTE, PTWRITE, WAITPKG, SERIALIZE, TSXLDTRK,
+UINTR, AMX-BF16, AMX-TILE, AMX-INT8, AVX-VNNI, AVX512FP16, AVX512BF16, AMX-FP16,
+PREFETCHI, AMX-COMPLEX, AVX10.1, AVX-IFMA, AVX-NE-CONVERT, AVX-VNNI-INT16,
+AVX-VNNI-INT8, CMPccXADD, SHA512, SM3, SM4, AVX10.2, APX_F, AMX-AVX512, AMX-FP8,
+MOVRS, AMX-MOVRS, AVX10_VPMLDSABFLYDQ instruction set support.
 
 @item bonnell
 @itemx atom
@@ -36433,6 +36594,53 @@ AVX10.1 and ACEV1 built-in functions and code generation.
 @item -mavx10v1aux
 Support MMX, SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2,
 AVX10.1 and AVX10V1AUX built-in functions and code generation.
+
+@opindex mavx10.3
+@opindex mno-avx10.3
+@item -mavx10.3
+Support MMX, SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2,
+AVX10.1, AVX10.2 and AVX10.3 built-in functions and code generation.
+
+@opindex mavx10bmm
+@opindex mno-avx10bmm
+@item -mavx10bmm
+Support MMX, SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2,
+AVX10.1 and AVX10BMM built-in functions and code generation.
+
+@opindex macev2
+@opindex mno-acev2
+@item -macev2
+Support MMX, SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2,
+AVX10.1, ACEv1 and ACEv2 built-in functions and code generation.
+
+@opindex maceopfp16
+@opindex mno-aceopfp16
+@item -maceopfp16
+Support MMX, SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2,
+AVX10.1, ACEv1 and ACEOPFP16 built-in functions and code generation.
+
+@opindex maceopfp32
+@opindex mno-aceopfp32
+@item -maceopfp32
+Support MMX, SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2,
+AVX10.1, ACEv1 and ACEOPFP32 built-in functions and code generation.
+
+@opindex maceopfp64
+@opindex mno-aceopfp64
+@item -maceopfp64
+Support MMX, SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2,
+AVX10.1, ACEv1 and ACEOPFP64 built-in functions and code generation.
+
+@opindex mavx10vpmldsabflydq
+@opindex mno-avx10vpmldsabflydq
+@item -mavx10vpmldsabflydq
+Support MMX, SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2,
+AVX10.1 and AVX10VPMLDSABFLYDQ built-in functions and code generation.
+
+@opindex muserdoitm
+@opindex mno-userdoitm
+@item -muserdoitm
+Support USER_DOITM built-in functions and code generation.
 @end table
 
 These additional options are available for the x86 processor family.
@@ -37039,32 +37247,43 @@ GCC currently emits calls to @code{vmldExp2}, @code{vmldLn2},
 @code{vmlsSinh4}, @code{vmlsSin4}, @code{vmlsAsinh4}, @code{vmlsAsin4},
 @code{vmlsCosh4}, @code{vmlsCos4}, @code{vmlsAcosh4} and @code{vmlsAcos4} for
 corresponding function type when @option{-mveclibabi=svml} is used,
-@code{amd_vrs4_acosf}, @code{amd_vrs16_acosf}, @code{amd_vrd8_asin},
-@code{amd_vrs4_asinf}, @code{amd_vrs8_asinf}, @code{amd_vrs16_asinf},
-@code{amd_vrd2_atan}, @code{amd_vrd8_atan}, @code{amd_vrs4_atanf},
-@code{amd_vrs8_atanf}, @code{amd_vrs16_atanf}, @code{amd_vrd2_cos},
-@code{amd_vrd4_cos}, @code{amd_vrd8_cos}, @code{amd_vrs4_cosf},
-@code{amd_vrs8_cosf}, @code{amd_vrs16_cosf}, @code{amd_vrs4_coshf},
-@code{amd_vrs8_coshf}, @code{amd_vrd2_erf}, @code{amd_vrd4_erf},
-@code{amd_vrd8_erf}, @code{amd_vrs4_erff}, @code{amd_vrs8_erff},
-@code{amd_vrs16_erff}, @code{amd_vrd2_exp}, @code{amd_vrd4_exp},
-@code{amd_vrd8_exp}, @code{amd_vrs4_expf}, @code{amd_vrs8_expf},
-@code{amd_vrs16_expf}, @code{amd_vrd2_exp10}, @code{amd_vrs4_exp10f},
-@code{amd_vrd2_exp2}, @code{amd_vrd4_exp2}, @code{amd_vrd8_exp2},
-@code{amd_vrs4_exp2f}, @code{amd_vrs8_exp2f}, @code{amd_vrs16_exp2f},
-@code{amd_vrs4_expm1f}, @code{amd_vrd2_log}, @code{amd_vrd4_log},
-@code{amd_vrd8_log}, @code{amd_vrs4_logf}, @code{amd_vrs8_logf},
-@code{amd_vrs16_logf}, @code{amd_vrd2_log10}, @code{amd_vrs4_log10f},
-@code{amd_vrs8_log10f}, @code{amd_vrs16_log10f}, @code{amd_vrd2_log1p},
-@code{amd_vrs4_log1pf}, @code{amd_vrd2_log2}, @code{amd_vrd4_log2},
-@code{amd_vrd8_log2}, @code{amd_vrs4_log2f}, @code{amd_vrs8_log2f},
-@code{amd_vrs16_log2f}, @code{amd_vrd2_pow}, @code{amd_vrd4_pow},
-@code{amd_vrd8_pow}, @code{amd_vrs4_powf}, @code{amd_vrs8_powf},
-@code{amd_vrs16_powf}, @code{amd_vrd2_sin}, @code{amd_vrd4_sin},
-@code{amd_vrd8_sin}, @code{amd_vrs4_sinf}, @code{amd_vrs8_sinf},
-@code{amd_vrs16_sinf}, @code{amd_vrd2_tan}, @code{amd_vrd4_tan},
-@code{amd_vrd8_tan}, @code{amd_vrs16_tanf}, @code{amd_vrs4_tanhf},
-@code{amd_vrs8_tanhf}, @code{amd_vrs16_tanhf} for the corresponding function
+@code{amd_vrd2_acos}, @code{amd_vrd2_asin}, @code{amd_vrd2_atan},
+@code{amd_vrd2_atan2}, @code{amd_vrd2_cbrt}, @code{amd_vrd2_cos},
+@code{amd_vrd2_cosh}, @code{amd_vrd2_erf}, @code{amd_vrd2_erfc},
+@code{amd_vrd2_exp}, @code{amd_vrd2_exp10}, @code{amd_vrd2_exp2},
+@code{amd_vrd2_log}, @code{amd_vrd2_log10}, @code{amd_vrd2_log1p},
+@code{amd_vrd2_log2}, @code{amd_vrd2_pow}, @code{amd_vrd2_sin},
+@code{amd_vrd2_tan}, @code{amd_vrd2_tanh}, @code{amd_vrd4_acos},
+@code{amd_vrd4_asin}, @code{amd_vrd4_atan}, @code{amd_vrd4_atan2},
+@code{amd_vrd4_cos}, @code{amd_vrd4_cosh}, @code{amd_vrd4_erf},
+@code{amd_vrd4_erfc}, @code{amd_vrd4_exp}, @code{amd_vrd4_exp10},
+@code{amd_vrd4_exp2}, @code{amd_vrd4_log}, @code{amd_vrd4_log2},
+@code{amd_vrd4_pow}, @code{amd_vrd4_sin}, @code{amd_vrd4_tan},
+@code{amd_vrd4_tanh}, @code{amd_vrd8_acos}, @code{amd_vrd8_asin},
+@code{amd_vrd8_atan}, @code{amd_vrd8_atan2}, @code{amd_vrd8_cos},
+@code{amd_vrd8_cosh}, @code{amd_vrd8_erf}, @code{amd_vrd8_erfc},
+@code{amd_vrd8_exp}, @code{amd_vrd8_exp10}, @code{amd_vrd8_exp2},
+@code{amd_vrd8_log}, @code{amd_vrd8_log2}, @code{amd_vrd8_pow},
+@code{amd_vrd8_sin}, @code{amd_vrd8_tan}, @code{amd_vrd8_tanh},
+@code{amd_vrs16_acosf}, @code{amd_vrs16_asinf}, @code{amd_vrs16_atanf},
+@code{amd_vrs16_cosf}, @code{amd_vrs16_coshf}, @code{amd_vrs16_erfcf},
+@code{amd_vrs16_erff}, @code{amd_vrs16_exp10f}, @code{amd_vrs16_exp2f},
+@code{amd_vrs16_expf}, @code{amd_vrs16_log10f}, @code{amd_vrs16_log2f},
+@code{amd_vrs16_logf}, @code{amd_vrs16_powf}, @code{amd_vrs16_sinf},
+@code{amd_vrs16_tanf}, @code{amd_vrs16_tanhf}, @code{amd_vrs4_acosf},
+@code{amd_vrs4_asinf}, @code{amd_vrs4_atanf}, @code{amd_vrs4_cbrtf},
+@code{amd_vrs4_cosf}, @code{amd_vrs4_coshf}, @code{amd_vrs4_erfcf},
+@code{amd_vrs4_erff}, @code{amd_vrs4_exp10f}, @code{amd_vrs4_exp2f},
+@code{amd_vrs4_expf}, @code{amd_vrs4_expm1f}, @code{amd_vrs4_log10f},
+@code{amd_vrs4_log1pf}, @code{amd_vrs4_log2f}, @code{amd_vrs4_logf},
+@code{amd_vrs4_powf}, @code{amd_vrs4_sinf}, @code{amd_vrs4_tanf},
+@code{amd_vrs4_tanhf}, @code{amd_vrs8_acosf}, @code{amd_vrs8_asinf},
+@code{amd_vrs8_atanf}, @code{amd_vrs8_cbrtf}, @code{amd_vrs8_cosf},
+@code{amd_vrs8_coshf}, @code{amd_vrs8_erfcf}, @code{amd_vrs8_erff},
+@code{amd_vrs8_exp10f}, @code{amd_vrs8_exp2f}, @code{amd_vrs8_expf},
+@code{amd_vrs8_log10f}, @code{amd_vrs8_log2f}, @code{amd_vrs8_logf},
+@code{amd_vrs8_powf}, @code{amd_vrs8_sinf}, @code{amd_vrs8_tanf},
+and @code{amd_vrs8_tanhf} for the corresponding function
 type when @option{-mveclibabi=aocl} is used, and @code{__vrd2_sin},
 @code{__vrd2_cos}, @code{__vrd2_exp}, @code{__vrd2_log}, @code{__vrd2_log2},
 @code{__vrd2_log10}, @code{__vrs4_sinf}, @code{__vrs4_cosf},
@@ -37770,8 +37989,9 @@ Controls conservative small loop unrolling.  It is enabled by default with
 @option{-O2}, and unrolls loops with less than 4 instructions by 1 time.
 This gives better utilization of the instruction decoding pipeline on modern
 processors.  You can disable this with @option{-mno-unroll-only-small-loops},
-and it is also disabled if the more general options @option{-funroll-loops}
-or @option{-funroll-all-loops} are either enabled or explicitly disabled.
+and it is also not applied if the more general options @option{-funroll-loops}
+or @option{-funroll-all-loops} are either enabled or explicitly disabled,
+or, per loop, when @option{-fprofile-use} provides profile feedback.
 
 @opindex mdispatch-scheduler
 @item -mdispatch-scheduler

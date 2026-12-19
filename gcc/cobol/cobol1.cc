@@ -246,8 +246,11 @@ cobol_langhook_init (void)
     ftype = build_function_type_list (void_type_node,
                                       integer_type_node,
                                       NULL_TREE);
-    gfc_define_builtin ("__builtin_exit", ftype, BUILT_IN_EXIT,
-            "exit", ATTR_TMPURE_NORETURN_NOTHROW_LEAF_COLD_LIST);
+    /* Restore the cold attribute for STOP RUN once PR rtl-optimization/127011
+       is fixed.  For now, keep the PERFORM continuation that falls through
+       to this call out of the cold partition.  */
+    gfc_define_builtin ("__builtin_exit", ftype, BUILT_IN_EXIT, "exit",
+			ATTR_TMPURE_NORETURN_NOTHROW_LEAF_COLD_LIST & ~ECF_COLD);
 
     ftype = build_function_type_list (integer_type_node,
                                       const_char_pointer_type_node,
@@ -587,7 +590,7 @@ cobol_langhook_handle_option (size_t scode,
             exit(1);
             return true;
 
-        case OPT_main_:
+        case OPT_cobol_main_:
             register_main_switch(cobol_main_string);
             return true;
 
@@ -778,6 +781,10 @@ cobol_langhook_handle_option (size_t scode,
 
         case OPT_Wprocedure_not_found:
           cobol_warning(ParUnresolvedProcE, procedure_not_found, warning_as_error);
+          return true;
+
+        case OPT_Wrefmod:
+          cobol_warning(IbmRefmod, cobol_refmod, warning_as_error);
           return true;
 
         case OPT_Wreplace_error:

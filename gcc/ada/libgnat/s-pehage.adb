@@ -2,11 +2,11 @@
 --                                                                          --
 --                         GNAT COMPILER COMPONENTS                         --
 --                                                                          --
---        S Y S T E M . P E R F E C T _ H A S H _ G E N E R A T O R S       --
+--       S Y S T E M . P E R F E C T _ H A S H _ G E N E R A T O R S        --
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---                     Copyright (C) 2002-2026, AdaCore                     --
+--         Copyright (C) 2002-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --

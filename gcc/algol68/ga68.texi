@@ -1306,8 +1306,9 @@ As C @code{unsigned long long} or as C @code{unsigned long} or as C @code{unsign
 As C @code{float}
 @item @code{@B{long} @B{real}}
 As C @code{double}
-@item @code{string} but only as formal parameters of procedures
-Each Algol 68 string formal parameter turns into three parameters in C:
+@item @code{string}
+When used as a formal parameter, each Algol 68 string turns into three
+parameters in C:
 
 @table @code
 @item uint32_t *s
@@ -1317,10 +1318,43 @@ The length of @code{s} in number of characters.
 @item size_t stride
 The distance in bytes between each character in @code{s}.
 @end table
+
+A string yielded by an Algol 68 procedure turns into two additional parameters
+passed to the C function:
+
+@table @code
+@item uint32_t **result
+A pointer to pointer to the returned UCS-4 characters composing the string.
+@item size_t *len
+A pointer to the length of @code{*result} in number of characters.
+@end table
 @item @B{proc} with accepted formal parameter modes and yielded mode
 As the corresponding C functions.
 @item Structs with fields of accepted modes
 As the corresponding C structs.
+@item One dimensional rows of accepted modes
+When used as a formal parameter or yielded by a procedure, each Algol 68 row is
+represented in C as multiple parameters, same as @code{string}.
+
+For example, the row mode @code{[]short int} as a parameter is turned into:
+
+@table @code
+@item short *s
+A pointer to the elements composing the row.
+@item size_t len
+The length of @code{row} in number of elements.
+@item size_t stride
+The distance in bytes between each element in @code{row}.
+@end table
+
+And when yielded by a procedure:
+
+@table @code
+@item short **result
+A pointer to pointer to the returned elements composing the row.
+@item size_t *len
+A pointer to the length of @code{*result} in number of elements.
+@end table
 @end table
 
 @node Comments and pragmats
@@ -2978,6 +3012,7 @@ which is the default.
 * Extended bits operators::            Bits and associated operations.
 * Extended real operators::            Operations on real operands.
 * Extended math procedures::           Mathematical constants and functions.
+* Extended complex operators::         Operations on complex operands.
 @end menu
 
 @node Extended priorities
@@ -3497,6 +3532,18 @@ towards negative infinity.
 An alias for operator @B{entier}.  @xref{Real operators}.
 @end deftypefn
 
+@subsection Checking for NaN and infinities
+
+@deftypefn Operator {} {@B{ISNAN}} {= (@B{l} @B{real} a) @B{bool} }
+@deftypefnx Operator {} {@B{ISNAN}} {= (@B{word} @B{real} a) @B{bool} }
+Monadic operator that yields true when @code{a} is NaN (IEEE 754 notation for mathematically undefined values).
+@end deftypefn
+
+@deftypefn Operator {} {@B{ISINF}} {= (@B{l} @B{real} a) @B{bool} }
+@deftypefnx Operator {} {@B{ISINF}} {= (@B{word} @B{real} a) @B{bool} }
+Monadic operator yielding true whenever @code{a} represents +infinity or -infinity.
+@end deftypefn
+
 @node Extended math procedures
 @section Extended math procedures
 
@@ -3505,6 +3552,21 @@ An alias for operator @B{entier}.  @xref{Real operators}.
 @deftypefn Procedure {} {@B{log}} {= (@B{l} @B{real} a, b) @B{l} @B{real}}
 @deftypefnx Procedure {} {@B{log}} {= (@B{word} @B{real} a, b) @B{word} @B{real}}
 Procedure that calculates the base ten logarithm of the given arguments.
+@end deftypefn
+
+@node Extended complex operators
+@section Extended complex operators
+
+@subsection Checking for NaN and inifinities
+
+@deftypefn Operator {} {@B{ISNAN}} {= (@B{l} @B{compl} a) @B{bool} }
+@deftypefnx Operator {} {@B{ISNAN}} {= (@B{word} @B{compl} a) @B{bool} }
+Monadic operator that yields true when @code{a} is NaN (IEEE 754 notation for mathematically undefined values).  Complex values are NaN if either of their real or imaginary components are NaN.
+@end deftypefn
+
+@deftypefn Operator {} {@B{ISINF}} {= (@B{l} @B{compl} a) @B{bool} }
+@deftypefnx Operator {} {@B{ISINF}} {= (@B{word} @B{compl} a) @B{bool} }
+Monadic operator yielding true whenever @code{a} represents +infinity or -infinity.  Complex values are are infinite if either their real or imaginary components are infinite.
 @end deftypefn
 
 @node POSIX prelude

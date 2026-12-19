@@ -241,7 +241,7 @@ commonparms (tree p1, tree p2)
 static tree
 original_type (tree t)
 {
-  int quals = cp_type_quals (t);
+  auto quals = cp_type_quals (t);
   while (t != error_mark_node
 	 && TYPE_NAME (t) != NULL_TREE)
     {
@@ -473,6 +473,12 @@ cp_common_type (tree t1, tree t2)
 
       if (subtype == error_mark_node)
 	return subtype;
+      if (TREE_CODE (subtype) == BITINT_TYPE)
+	{
+	  sorry ("%<_Complex _BitInt(%d)%> unsupported",
+		 TYPE_PRECISION (subtype));
+	  subtype = code1 == COMPLEX_TYPE ? subtype1 : subtype2;
+	}
       if (code1 == COMPLEX_TYPE && TREE_TYPE (t1) == subtype)
 	return build_type_attribute_variant (t1, attributes);
       else if (code2 == COMPLEX_TYPE && TREE_TYPE (t2) == subtype)
@@ -580,6 +586,24 @@ cp_common_type (tree t1, tree t2)
 	      tree t = ((TYPE_UNSIGNED (t1) || TYPE_UNSIGNED (t2))
 			? int_n_trees[i].unsigned_type
 			: int_n_trees[i].signed_type);
+	      return build_type_attribute_variant (t, attributes);
+	    }
+	}
+
+      if ((code1 == BITINT_TYPE || code2 == BITINT_TYPE) && code1 != code2)
+	{
+	  /* Prefer any other integral types over bit-precise integer
+	     types.  */
+	  if (TYPE_UNSIGNED (t1) == TYPE_UNSIGNED (t2))
+	    return build_type_attribute_variant (code1 == BITINT_TYPE
+						 ? t2 : t1, attributes);
+	  /* If BITINT_TYPE is unsigned and the other type is signed
+	     non-BITINT_TYPE with the same precision, the latter has higher
+	     rank, so the common type is the corresponding unsigned integer
+	     type.  */
+	  if (TYPE_UNSIGNED (code1 == BITINT_TYPE ? t1 : t2))
+	    {
+	      tree t = c_common_unsigned_type (code1 == BITINT_TYPE ? t2 : t1);
 	      return build_type_attribute_variant (t, attributes);
 	    }
 	}
@@ -719,9 +743,9 @@ composite_pointer_type_r (const op_location_t &location,
 	return error_mark_node;
       result_type = void_type_node;
     }
-  const int q1 = cp_type_quals (pointee1);
-  const int q2 = cp_type_quals (pointee2);
-  const int quals = q1 | q2;
+  const auto q1 = cp_type_quals (pointee1);
+  const auto q2 = cp_type_quals (pointee2);
+  const auto quals = q1 | q2;
   result_type = cp_build_qualified_type (result_type,
 					 (quals | (*add_const
 						   ? TYPE_QUAL_CONST
@@ -987,7 +1011,7 @@ merge_types (tree t1, tree t2)
       /* For two pointers, do this recursively on the target type.  */
       {
 	tree target = merge_types (TREE_TYPE (t1), TREE_TYPE (t2));
-	int quals = cp_type_quals (t1);
+	auto quals = cp_type_quals (t1);
 
 	if (code1 == POINTER_TYPE)
 	  {
@@ -1005,9 +1029,8 @@ merge_types (tree t1, tree t2)
 
     case OFFSET_TYPE:
       {
-	int quals;
 	tree pointee;
-	quals = cp_type_quals (t1);
+	auto quals = cp_type_quals (t1);
 	pointee = merge_types (TYPE_PTRMEM_POINTED_TO_TYPE (t1),
 			       TYPE_PTRMEM_POINTED_TO_TYPE (t2));
 	t1 = build_ptrmem_type (TYPE_PTRMEM_CLASS_TYPE (t1),
@@ -1547,6 +1570,19 @@ structural_comptypes (tree t1, tree t2, int strict)
       /* We don't need or want the attribute comparison.  */
       goto check_alias;
 
+    case BITINT_TYPE:
+      /* Similar to INTEGER_TYPE, just have to compare BITINT_PREC for
+	 dependent bit-precise integers.  */
+      if (TYPE_CANONICAL (t1) != TYPE_CANONICAL (t2))
+	return false;
+      if (TYPE_PRECISION (t1) != TYPE_PRECISION (t2))
+	return false;
+      if (TYPE_PRECISION (t1) == 0
+	  && (TYPE_UNSIGNED (t1) != TYPE_UNSIGNED (t2)
+	      || !cp_tree_equal (BITINT_PREC (t1), BITINT_PREC (t2))))
+	return false;
+      goto check_alias;
+
     case TEMPLATE_TEMPLATE_PARM:
     case BOUND_TEMPLATE_TEMPLATE_PARM:
       if (!comp_template_parms_position (t1, t2))
@@ -1695,6 +1731,13 @@ structural_comptypes (tree t1, tree t2, int strict)
 
     case TYPEOF_TYPE:
       if (!cp_tree_equal (TYPEOF_TYPE_EXPR (t1), TYPEOF_TYPE_EXPR (t2)))
+	return false;
+      break;
+
+    case SPLICE_SCOPE:
+      if (SPLICE_SCOPE_TYPE_P (t1) != SPLICE_SCOPE_TYPE_P (t2))
+	return false;
+      if (!cp_tree_equal (SPLICE_SCOPE_EXPR (t1), SPLICE_SCOPE_EXPR (t2)))
 	return false;
       break;
 
@@ -2805,6 +2848,7 @@ cp_perform_integral_promotions (tree expr, tsubst_flags_t complain)
   tree bitfield_type = is_bitfield_expr_with_lowered_type (expr);
   if (bitfield_type
       && (TREE_CODE (bitfield_type) == ENUMERAL_TYPE
+	  || TREE_CODE (bitfield_type) == BITINT_TYPE
 	  || TYPE_PRECISION (type) > TYPE_PRECISION (integer_type_node)))
     type = bitfield_type;
 
@@ -3070,7 +3114,7 @@ build_class_member_access_expr (cp_expr object, tree member,
     {
       /* A non-static data member.  */
       bool null_object_p;
-      int type_quals;
+      cv_qualifier type_quals;
       tree member_type;
 
       if (INDIRECT_REF_P (object))
@@ -4343,6 +4387,10 @@ cp_build_array_ref (location_t loc, tree array, tree idx,
 			"subscripting array declared %<register%>");
 	}
 
+      if (BITINT_TYPE_P (TREE_TYPE (idx))
+	  && TYPE_PRECISION (TREE_TYPE (idx)) > TYPE_PRECISION (sizetype))
+	idx = fold_convert (sizetype, idx);
+
       type = TREE_TYPE (TREE_TYPE (array));
       rval = build4 (ARRAY_REF, type, array, idx, NULL_TREE, NULL_TREE);
       /* Array ref is const/volatile if the array elements are
@@ -4370,7 +4418,7 @@ cp_build_array_ref (location_t loc, tree array, tree idx,
       ar = first = save_expr (ar);
 
     /* Put the integer in IND to simplify error checking.  */
-    if (TREE_CODE (TREE_TYPE (ar)) == INTEGER_TYPE)
+    if (CP_INTEGRAL_TYPE_P (TREE_TYPE (ar)))
       std::swap (ar, ind);
 
     if (ar == error_mark_node || ind == error_mark_node)
@@ -4382,7 +4430,7 @@ cp_build_array_ref (location_t loc, tree array, tree idx,
 	  error_at (loc, "subscripted value is neither array nor pointer");
 	return error_mark_node;
       }
-    if (TREE_CODE (TREE_TYPE (ind)) != INTEGER_TYPE)
+    if (!CP_INTEGRAL_TYPE_P (TREE_TYPE (ind)))
       {
 	if (complain & tf_error)
 	  error_at (loc, "array subscript is not an integer");
@@ -5788,7 +5836,7 @@ cp_build_binary_op (const op_location_t &location,
 	}
       /* In all other cases except pointer - int, the usual arithmetic
 	 rules apply.  */
-      else if (!(code0 == POINTER_TYPE && code1 == INTEGER_TYPE))
+      else if (!(code0 == POINTER_TYPE && CP_INTEGRAL_CODE_P (code1)))
 	{
 	  common = 1;
 	  break;
@@ -5797,13 +5845,13 @@ cp_build_binary_op (const op_location_t &location,
 	 through.  */
       gcc_fallthrough ();
     case PLUS_EXPR:
-      if ((code0 == POINTER_TYPE || code1 == POINTER_TYPE)
-	  && (code0 == INTEGER_TYPE || code1 == INTEGER_TYPE))
+      if ((code0 == POINTER_TYPE && CP_INTEGRAL_CODE_P (code1))
+	  || (code1 == POINTER_TYPE && CP_INTEGRAL_CODE_P (code0)))
 	{
 	  tree ptr_operand;
 	  tree int_operand;
-	  ptr_operand = ((code0 == POINTER_TYPE) ? op0 : op1);
-	  int_operand = ((code0 == INTEGER_TYPE) ? op0 : op1);
+	  ptr_operand = (code0 == POINTER_TYPE) ? op0 : op1;
+	  int_operand = (code0 == POINTER_TYPE) ? op1 : op0;
 	  if (processing_template_decl)
 	    {
 	      result_type = TREE_TYPE (ptr_operand);
@@ -5866,9 +5914,9 @@ cp_build_binary_op (const op_location_t &location,
 					 op1, non_reference (type1));
 	}
 
-      if ((code0 == INTEGER_TYPE || code0 == REAL_TYPE
+      if ((CP_INTEGRAL_CODE_P (code0) || code0 == REAL_TYPE
 	   || code0 == COMPLEX_TYPE || code0 == VECTOR_TYPE)
-	  && (code1 == INTEGER_TYPE || code1 == REAL_TYPE
+	  && (CP_INTEGRAL_CODE_P (code1) || code1 == REAL_TYPE
 	      || code1 == COMPLEX_TYPE || code1 == VECTOR_TYPE))
 	{
 	  enum tree_code tcode0 = code0, tcode1 = code1;
@@ -5880,9 +5928,9 @@ cp_build_binary_op (const op_location_t &location,
 	  if (tcode1 == COMPLEX_TYPE || tcode1 == VECTOR_TYPE)
 	    tcode1 = TREE_CODE (TREE_TYPE (TREE_TYPE (op1)));
 
-	  if (!((tcode0 == INTEGER_TYPE
+	  if (!(((tcode0 == INTEGER_TYPE || tcode0 == BITINT_TYPE)
 		 || (tcode0 == ENUMERAL_TYPE && code0 == VECTOR_TYPE))
-		&& (tcode1 == INTEGER_TYPE
+		&& ((tcode1 == INTEGER_TYPE || tcode1 == BITINT_TYPE)
 		    || (tcode1 == ENUMERAL_TYPE && code1 == VECTOR_TYPE))))
 	    resultcode = RDIV_EXPR;
 	  else
@@ -5903,7 +5951,7 @@ cp_build_binary_op (const op_location_t &location,
     case BIT_AND_EXPR:
     case BIT_IOR_EXPR:
     case BIT_XOR_EXPR:
-      if ((code0 == INTEGER_TYPE && code1 == INTEGER_TYPE)
+      if ((CP_INTEGRAL_CODE_P (code0) && CP_INTEGRAL_CODE_P (code1))
 	  || (code0 == VECTOR_TYPE && code1 == VECTOR_TYPE
 	      && !VECTOR_FLOAT_TYPE_P (type0)
 	      && !VECTOR_FLOAT_TYPE_P (type1)))
@@ -5919,7 +5967,7 @@ cp_build_binary_op (const op_location_t &location,
 	  && TREE_CODE (TREE_TYPE (type0)) == INTEGER_TYPE
 	  && TREE_CODE (TREE_TYPE (type1)) == INTEGER_TYPE)
 	common = 1;
-      else if (code0 == INTEGER_TYPE && code1 == INTEGER_TYPE)
+      else if (CP_INTEGRAL_CODE_P (code0) && CP_INTEGRAL_CODE_P (code1))
 	{
 	  /* Although it would be tempting to shorten always here, that loses
 	     on some targets, since the modulo instruction is undefined if the
@@ -5981,8 +6029,10 @@ cp_build_binary_op (const op_location_t &location,
 
       if (warn_constant_logical_operand
 	  && (complain & tf_warning)
-	  && (code0 == INTEGER_TYPE || code0 == ENUMERAL_TYPE)
-	  && (code1 == INTEGER_TYPE || code1 == ENUMERAL_TYPE))
+	  && (code0 == INTEGER_TYPE || code0 == BITINT_TYPE
+	      || code0 == ENUMERAL_TYPE)
+	  && (code1 == INTEGER_TYPE || code1 == BITINT_TYPE
+	      || code1 == ENUMERAL_TYPE))
 	{
 	  tree cop0 = fold_for_warn (op0), cop1 = fold_for_warn (op1);
 	  const char *name
@@ -6026,7 +6076,7 @@ cp_build_binary_op (const op_location_t &location,
 
     case RSHIFT_EXPR:
       if (gnu_vector_type_p (type0)
-	  && code1 == INTEGER_TYPE
+	  && CP_INTEGRAL_CODE_P (code1)
 	  && TREE_CODE (TREE_TYPE (type0)) == INTEGER_TYPE)
         {
           result_type = type0;
@@ -6042,7 +6092,7 @@ cp_build_binary_op (const op_location_t &location,
 	  result_type = type0;
 	  converted = 1;
 	}
-      else if (code0 == INTEGER_TYPE && code1 == INTEGER_TYPE)
+      else if (CP_INTEGRAL_CODE_P (code0) && CP_INTEGRAL_CODE_P (code1))
 	{
 	  tree const_op1 = fold_for_warn (op1);
 	  if (TREE_CODE (const_op1) != INTEGER_CST)
@@ -6077,7 +6127,7 @@ cp_build_binary_op (const op_location_t &location,
 
     case LSHIFT_EXPR:
       if (gnu_vector_type_p (type0)
-	  && code1 == INTEGER_TYPE
+	  && CP_INTEGRAL_CODE_P (code1)
           && TREE_CODE (TREE_TYPE (type0)) == INTEGER_TYPE)
         {
           result_type = type0;
@@ -6093,7 +6143,7 @@ cp_build_binary_op (const op_location_t &location,
 	  result_type = type0;
 	  converted = 1;
 	}
-      else if (code0 == INTEGER_TYPE && code1 == INTEGER_TYPE)
+      else if (CP_INTEGRAL_CODE_P (code0) && CP_INTEGRAL_CODE_P (code1))
 	{
 	  tree const_op0 = fold_for_warn (op0);
 	  if (TREE_CODE (const_op0) != INTEGER_CST)
@@ -6170,10 +6220,10 @@ cp_build_binary_op (const op_location_t &location,
       }
 
       build_type = boolean_type_node;
-      if ((code0 == INTEGER_TYPE || code0 == REAL_TYPE
-	   || code0 == COMPLEX_TYPE || code0 == ENUMERAL_TYPE)
-	  && (code1 == INTEGER_TYPE || code1 == REAL_TYPE
-	      || code1 == COMPLEX_TYPE || code1 == ENUMERAL_TYPE))
+      if ((INTEGRAL_CODE_P (code0) || code0 == REAL_TYPE
+	   || code0 == COMPLEX_TYPE)
+	  && (INTEGRAL_CODE_P (code1) || code1 == REAL_TYPE
+	      || code1 == COMPLEX_TYPE))
 	short_compare = 1;
       else if (((code0 == POINTER_TYPE || TYPE_PTRDATAMEM_P (type0))
 		&& null_ptr_cst_p (orig_op1))
@@ -6231,7 +6281,7 @@ cp_build_binary_op (const op_location_t &location,
       else if (null_ptr_cst_p (orig_op0) && null_ptr_cst_p (orig_op1))
 	/* One of the operands must be of nullptr_t type.  */
         result_type = TREE_TYPE (nullptr_node);
-      else if (code0 == POINTER_TYPE && code1 == INTEGER_TYPE)
+      else if (code0 == POINTER_TYPE && CP_INTEGRAL_CODE_P (code1))
 	{
 	  result_type = type0;
 	  if (complain & tf_error)
@@ -6240,7 +6290,7 @@ cp_build_binary_op (const op_location_t &location,
           else
             return error_mark_node;
 	}
-      else if (code0 == INTEGER_TYPE && code1 == POINTER_TYPE)
+      else if (CP_INTEGRAL_CODE_P (code0) && code1 == POINTER_TYPE)
 	{
 	  result_type = type1;
 	  if (complain & tf_error)
@@ -6428,8 +6478,8 @@ cp_build_binary_op (const op_location_t &location,
 
     case MAX_EXPR:
     case MIN_EXPR:
-      if ((code0 == INTEGER_TYPE || code0 == REAL_TYPE)
-	   && (code1 == INTEGER_TYPE || code1 == REAL_TYPE))
+      if ((CP_INTEGRAL_CODE_P (code0) || code0 == REAL_TYPE)
+	  && (CP_INTEGRAL_CODE_P (code1) || code1 == REAL_TYPE))
 	shorten = 1;
       else if (code0 == POINTER_TYPE && code1 == POINTER_TYPE)
 	result_type = composite_pointer_type (location,
@@ -6537,10 +6587,8 @@ cp_build_binary_op (const op_location_t &location,
 	  return build_vec_cmp (resultcode, result_type, op0, op1);
 	}
       build_type = boolean_type_node;
-      if ((code0 == INTEGER_TYPE || code0 == REAL_TYPE
-	   || code0 == ENUMERAL_TYPE)
-	   && (code1 == INTEGER_TYPE || code1 == REAL_TYPE
-	       || code1 == ENUMERAL_TYPE))
+      if ((INTEGRAL_CODE_P (code0) || code0 == REAL_TYPE)
+	  && (INTEGRAL_CODE_P (code1) || code1 == REAL_TYPE))
 	short_compare = 1;
       else if (code0 == POINTER_TYPE && code1 == POINTER_TYPE)
 	result_type = composite_pointer_type (location,
@@ -6556,7 +6604,7 @@ cp_build_binary_op (const op_location_t &location,
 		      "integer zero (%qT and %qT)", type0, type1);
 	  return error_mark_node;
 	}
-      else if (code0 == POINTER_TYPE && code1 == INTEGER_TYPE)
+      else if (code0 == POINTER_TYPE && CP_INTEGRAL_CODE_P (code1))
 	{
 	  result_type = type0;
 	  if (complain & tf_error)
@@ -6565,7 +6613,7 @@ cp_build_binary_op (const op_location_t &location,
 	  else
             return error_mark_node;
 	}
-      else if (code0 == INTEGER_TYPE && code1 == POINTER_TYPE)
+      else if (CP_INTEGRAL_CODE_P (code0) && code1 == POINTER_TYPE)
 	{
 	  result_type = type1;
 	  if (complain & tf_error)
@@ -6609,10 +6657,9 @@ cp_build_binary_op (const op_location_t &location,
       break;
     }
 
-  if (((code0 == INTEGER_TYPE || code0 == REAL_TYPE || code0 == COMPLEX_TYPE
-	|| code0 == ENUMERAL_TYPE)
-       && (code1 == INTEGER_TYPE || code1 == REAL_TYPE
-	   || code1 == COMPLEX_TYPE || code1 == ENUMERAL_TYPE)))
+  if ((INTEGRAL_CODE_P (code0) || code0 == REAL_TYPE || code0 == COMPLEX_TYPE)
+      && (INTEGRAL_CODE_P (code1) || code1 == REAL_TYPE
+	  || code1 == COMPLEX_TYPE))
     arithmetic_types_p = 1;
   else
     {
@@ -6978,6 +7025,8 @@ cp_build_binary_op (const op_location_t &location,
   if (! converted)
     {
       warning_sentinel w (warn_sign_conversion, short_compare);
+      warning_sentinel w_attr (warn_conversion_attribute,
+			       (common || shorten == -1) && !short_compare);
       if (!same_type_p (TREE_TYPE (op0), result_type))
 	op0 = cp_convert_and_check (result_type, op0, complain);
       if (!same_type_p (TREE_TYPE (op1), result_type))
@@ -7301,6 +7350,78 @@ build_x_clmulg (location_t loc, vec<tree, va_gc> *args,
     {
       exp = build_min_non_dep_call_vec (exp, NULL, args);
       CALL_EXPR_IFN (exp) = IFN_CLMUL;
+    }
+  return exp;
+}
+
+/* Build __builtin_bitcompressg (ARG1, ARG2) or
+   __builtin_bitexpandg (ARG1, ARG2).  */
+tree
+build_x_bitcompressg_bitexpandg (location_t loc, internal_fn ifn,
+				 vec<tree, va_gc> *args,
+				 tsubst_flags_t complain)
+{
+  const char *name
+    = (ifn == IFN_BITCOMPRESS
+       ? "__builtin_bitcompressg" : "__builtin_bitexpandg");
+  if (args->length () != 2)
+    {
+      if (complain & tf_error)
+	error_at (loc, "wrong number of arguments to %qs", name);
+      return error_mark_node;
+    }
+  tree arg1 = (*args)[0];
+  tree arg2 = (*args)[1];
+  if (error_operand_p (arg1) || error_operand_p (arg2))
+    return error_mark_node;
+  if (type_dependent_expression_p (arg1)
+      || type_dependent_expression_p (arg2))
+    {
+      tree exp = build_min_nt_call_vec (NULL, args);
+      CALL_EXPR_IFN (exp) = ifn;
+      return exp;
+    }
+  tree type = TYPE_MAIN_VARIANT (TREE_TYPE (arg1));
+  if (!INTEGRAL_TYPE_P (type))
+    {
+      if (complain & tf_error)
+	error_at (loc, "%qs operand not an integral type", name);
+      return error_mark_node;
+    }
+  if (TREE_CODE (type) == ENUMERAL_TYPE)
+    {
+      if (complain & tf_error)
+	error_at (loc, "argument %u in call to function "
+		       "%qs has enumerated type", 1, name);
+      return error_mark_node;
+    }
+  if (TREE_CODE (type) == BOOLEAN_TYPE)
+    {
+      if (complain & tf_error)
+	error_at (loc, "argument %u in call to function "
+		       "%qs has boolean type", 1, name);
+      return error_mark_node;
+    }
+  if (!TYPE_UNSIGNED (type))
+    {
+      if (complain & tf_error)
+	error_at (loc, "argument 1 in call to function "
+		       "%qs has signed type", name);
+      return error_mark_node;
+    }
+  if (!same_type_p (type, TYPE_MAIN_VARIANT (TREE_TYPE (arg2))))
+    {
+      if (complain & tf_error)
+	error_at (loc, "arguments 1 and 2 to function %qs "
+		       "have different types %qT and %qT",
+		  name, type, TYPE_MAIN_VARIANT (TREE_TYPE (arg2)));
+      return error_mark_node;
+    }
+  tree exp = build_call_expr_internal_loc (loc, ifn, type, 2, arg1, arg2);
+  if (processing_template_decl)
+    {
+      exp = build_min_non_dep_call_vec (exp, NULL, args);
+      CALL_EXPR_IFN (exp) = ifn;
     }
   return exp;
 }
@@ -9875,7 +9996,8 @@ cp_build_c_cast (location_t loc, tree type, tree expr,
     }
 
   if (TYPE_PTR_P (type)
-      && TREE_CODE (TREE_TYPE (value)) == INTEGER_TYPE
+      && (TREE_CODE (TREE_TYPE (value)) == INTEGER_TYPE
+	  || TREE_CODE (TREE_TYPE (value)) == BITINT_TYPE)
       /* Casting to an integer of smaller size is an error detected elsewhere.  */
       && TYPE_PRECISION (type) > TYPE_PRECISION (TREE_TYPE (value))
       /* Don't warn about converting any constant.  */
@@ -12191,7 +12313,8 @@ ptr_reasonably_similar (const_tree to, const_tree from)
 	  && vector_types_convertible_p (to, from, false))
 	return true;
 
-      if (TREE_CODE (to) == INTEGER_TYPE
+      if ((TREE_CODE (to) == INTEGER_TYPE
+	   || TREE_CODE (to) == BITINT_TYPE)
 	  && TYPE_PRECISION (to) == TYPE_PRECISION (from))
 	return true;
 
@@ -12248,10 +12371,11 @@ comp_ptr_ttypes_const (tree to, tree from, compare_bounds_t cb)
 /* Returns the type qualifiers for this type, including the qualifiers on the
    elements for an array type.  */
 
-int
+cv_qualifier
 cp_type_quals (const_tree type)
 {
-  int quals;
+  cv_qualifier quals;
+  addr_space_t as;
   /* This CONST_CAST is okay because strip_array_types returns its
      argument unmodified and we assign it to a const_tree.  */
   type = strip_array_types (const_cast<tree> (type));
@@ -12259,7 +12383,10 @@ cp_type_quals (const_tree type)
       /* Quals on a FUNCTION_TYPE are memfn quals.  */
       || TREE_CODE (type) == FUNCTION_TYPE)
     return TYPE_UNQUALIFIED;
-  quals = TYPE_QUALS (type);
+
+  std::tie (quals, as) = TYPE_QUALS (type).split ();
+  /* No address space support yet.  */
+  gcc_assert (ADDR_SPACE_GENERIC_P (as));
   /* METHOD and REFERENCE_TYPEs should never have quals.  */
   gcc_assert ((TREE_CODE (type) != METHOD_TYPE
 	       && !TYPE_REF_P (type))
@@ -12286,11 +12413,18 @@ type_memfn_rqual (const_tree type)
 /* Returns the function-cv-quals for TYPE, which must be a FUNCTION_TYPE or
    METHOD_TYPE.  */
 
-int
+cv_qualifier
 type_memfn_quals (const_tree type)
 {
   if (TREE_CODE (type) == FUNCTION_TYPE)
-    return TYPE_QUALS (type);
+    {
+      cv_qualifier quals;
+      addr_space_t as;
+      std::tie (quals, as) = TYPE_QUALS (type).split ();
+      /* No address space support yet.  */
+      gcc_assert (ADDR_SPACE_GENERIC_P (as));
+      return quals;
+    }
   else if (TREE_CODE (type) == METHOD_TYPE)
     return cp_type_quals (class_of_this_parm (type));
   else
@@ -12349,7 +12483,7 @@ cp_has_mutable_p (const_tree type)
    initializer is non-constant.  */
 
 void
-cp_apply_type_quals_to_decl (int type_quals, tree decl)
+cp_apply_type_quals_to_decl (cv_qualifier type_quals, tree decl)
 {
   tree type = TREE_TYPE (decl);
 
@@ -12382,8 +12516,8 @@ cp_apply_type_quals_to_decl (int type_quals, tree decl)
 static void
 casts_away_constness_r (tree *t1, tree *t2, tsubst_flags_t complain)
 {
-  int quals1;
-  int quals2;
+  cv_qualifier quals1;
+  cv_qualifier quals2;
 
   /* [expr.const.cast]
 
@@ -12644,6 +12778,60 @@ check_literal_operator_args (const_tree decl,
 
       return true;
     }
+}
+
+/* Finish a BITINT_TYPE with precision PREC.  */
+
+tree
+finish_bitint (location_t loc, tree prec, bool unsignedp,
+	       tsubst_flags_t complain)
+{
+  if (!type_dependent_expression_p (prec))
+    prec = build_converted_constant_expr (size_type_node, prec, complain);
+  prec = fold_non_dependent_expr (prec, complain, true);
+  if (error_operand_p (prec))
+    return error_mark_node;
+  if (TREE_CODE (prec) == INTEGER_CST)
+    {
+      if (integer_zerop (prec))
+	{
+	  if (complain & tf_error)
+	    error_at (loc, "%<_BitInt%> argument %qE is not a positive "
+			   "integer constant expression", prec);
+	  return error_mark_node;
+	}
+      else if (wi::to_widest (prec) > WIDE_INT_MAX_PRECISION - 1)
+	{
+	  if (complain & tf_error)
+	    error_at (loc, "%<_BitInt%> argument %qE is larger than "
+			   "%<BITINT_MAXWIDTH%> %qd",
+		      prec, (int) WIDE_INT_MAX_PRECISION - 1);
+	  return error_mark_node;
+	}
+      unsigned int p = tree_to_uhwi (prec);
+      struct bitint_info info;
+      if (!targetm.c.bitint_type_info (p, &info))
+	{
+	  if (complain & tf_error)
+	    sorry_at (loc, "%<_BitInt(%d)%> is not supported on this "
+			   "target", p);
+	  return error_mark_node;
+	}
+      return build_bitint_type (p, unsignedp);
+    }
+  else if (!value_dependent_expression_p (prec))
+    {
+      if (complain & tf_error)
+	error_at (loc, "%<_BitInt%> argument is not an integer "
+		       "constant expression");
+      return error_mark_node;
+    }
+  tree ret = make_node (BITINT_TYPE);
+  TYPE_PRECISION (ret) = 0;
+  TYPE_UNSIGNED (ret) = unsignedp;
+  BITINT_PREC (ret) = prec;
+  SET_TYPE_STRUCTURAL_EQUALITY (ret);
+  return ret;
 }
 
 /* Always returns false since unlike C90, C++ has no concept of implicit

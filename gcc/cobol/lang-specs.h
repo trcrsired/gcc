@@ -34,6 +34,7 @@
     {".CBL", "@cobol", 0, 0, 0},
     {"@cobol",
         "cobol1 %i %(cc1_options) "
+        "%{cobol-main=*} "
         "%{I*} %{B*} %{D*} %{E} %{M} %{fmax-errors*} %{fsyntax-only*} "
         "%{idirafter}"
         "%{fcobol-exceptions*} "
@@ -82,6 +83,7 @@
 	"%{Wvalue-clause} %{Wno-value-clause} "
 	"%{Winspect-trailing} %{Wno-inspect-trailing} "
 	"%{Wlength-of} %{Wno-length-of} "
+	"%{Wrefmod} %{Wno-refmod} "
 	"%{Wlevel-1-occurs} %{Wno-level-1-occurs} "
 	"%{Wlevel-78} %{Wno-level-78} "
 	"%{Wlevel-78-defined} %{Wno-level-78-defined} "

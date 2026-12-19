@@ -1,10 +1,10 @@
 ------------------------------------------------------------------------------
 --                                                                          --
---                  GNAT RUN-TIME LIBRARY (GNARL) COMPONENTS                --
+--                 GNAT RUN-TIME LIBRARY (GNARL) COMPONENTS                 --
 --                                                                          --
---                 S Y S T E M . T A S K I N G . Q U E U I N G              --
+--               S Y S T E M . T A S K I N G . Q U E U I N G                --
 --                                                                          --
---                                  B o d y                                 --
+--                                 B o d y                                  --
 --                                                                          --
 --         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --

@@ -270,6 +270,11 @@ This includes GNAT tools such as @command{gnatmake} and
 @command{gnatlink}, since the Ada front end is written in Ada and
 uses some GNAT-specific extensions.
 
+You may set the @env{ADAC} environment variable to use a compiler driver
+other than @env{CC} to compile the Ada (stage1, if bootstrapping) front
+end. @env{GNATMAKE} and @env{GNATBIND} environment variables may need to
+be set as well.
+
 In order to build a cross compiler, it is strongly recommended to install
 the new compiler as native first, and then use it to build the cross
 compiler. Other native compiler versions may work but this is not guaranteed and
@@ -1923,6 +1928,19 @@ Produce code conforming to version 20191213.
 @end table
 In the absence of this configuration option the default version is 20191213.
 
+@item --with-errata=@var{list}
+On RISC-V targets, enable the workarounds for the hardware errata in the
+comma-separated @var{list} by default, as if the matching
+@option{-mfix-@var{erratum}} options were given.  @var{list} can also be
+@samp{all} for every erratum GCC knows about, or @samp{none}, which is the
+default.  The @option{-mno-fix-@var{erratum}} options still disable them.
+The errata GCC knows about are:
+@table @code
+@item sifive-mal-9174
+@itemx sifive-mal-9191
+See @option{-mfix-sifive-mal-9174}.
+@end table
+
 @item --enable-__cxa_atexit
 Define if you want to use @code{__cxa_atexit}, rather than @code{atexit},
 to register C++ destructors for local statics and global objects.
@@ -2304,8 +2322,8 @@ to look up installations paths in the registry using the following key:
 @option{--enable-win32-registry=@var{key}} option.  Vendors and distributors
 who use custom installers are encouraged to provide a different key,
 perhaps one comprised of vendor name and GCC version number, to
-avoid conflict with existing installations.  This feature is enabled
-by default, and can be disabled by @option{--disable-win32-registry}
+avoid conflict with existing installations.  This feature is disabled
+by default, and can be enabled by @option{--enable-win32-registry}
 option.  This option has no effect on the other hosts.
 
 @item --nfp

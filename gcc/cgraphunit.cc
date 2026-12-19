@@ -1026,14 +1026,12 @@ walk_polymorphic_call_targets (hash_set<void *> *reachable_call_targets,
   void *cache_token;
   bool final;
   vec <cgraph_node *>targets
-    = possible_polymorphic_call_targets
-	(edge, &final, &cache_token);
+    = possible_polymorphic_call_targets (edge, false, &final, &cache_token);
 
   if (cache_token != NULL && !reachable_call_targets->add (cache_token))
     {
       if (symtab->dump_file)
-	dump_possible_polymorphic_call_targets
-	  (symtab->dump_file, edge);
+	dump_possible_polymorphic_call_targets (symtab->dump_file, edge, false);
 
       for (i = 0; i < targets.length (); i++)
 	{
@@ -2691,6 +2689,12 @@ cgraph_node::create_wrapper (cgraph_node *target)
   expand_thunk (this, false, true);
   DECL_IGNORED_P (decl) = ignored_p;
   thunk_info::remove (this);
+
+  if (target->assume_function)
+    {
+      assume_function = true;
+      DECL_STRUCT_FUNCTION (decl)->assume_function = true;
+    }
 
   /* Inline summary set-up.  */
   analyze ();

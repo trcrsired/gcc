@@ -19,32 +19,16 @@ You should have received a copy of the GNU General Public License
 along with GCC; see the file COPYING3.  If not see
 <http://www.gnu.org/licenses/>.  */
 
-/* Enable -municode feature and support optional pthread support.  */
+/* Based on gcc/config/mingw/mingw32.h */
+
+/* Enable -municode feature.  */
 
 #undef CPP_SPEC
-#define CPP_SPEC "%{posix:-D_POSIX_SOURCE} %{mthreads:-D_MT} " \
-		 "%{municode:-DUNICODE} " \
-		 "%{" SPEC_PTHREAD1 ":-D_REENTRANT} " \
-		 "%{" SPEC_PTHREAD2 ":-U_REENTRANT} " \
-		 "%{mcrtdll=crtdll*:-U__MSVCRT__ -D__CRTDLL__} " \
-		 "%{mcrtdll=msvcrt10*:-D__MSVCRT_VERSION__=0x100} " \
-		 "%{mcrtdll=msvcrt20*:-D__MSVCRT_VERSION__=0x200} " \
-		 "%{mcrtdll=msvcrt40*:-D__MSVCRT_VERSION__=0x400} " \
-		 "%{mcrtdll=msvcr40*:-D__MSVCRT_VERSION__=0x400} " \
-		 "%{mcrtdll=msvcrtd*:-D__MSVCRT_VERSION__=0x600} " \
-		 "%{mcrtdll=msvcrt-os*:-D__MSVCRT_VERSION__=0x700} " \
-		 "%{mcrtdll=msvcr70*:-D__MSVCRT_VERSION__=0x700} " \
-		 "%{mcrtdll=msvcr71*:-D__MSVCRT_VERSION__=0x701} " \
-		 "%{mcrtdll=msvcr80*:-D__MSVCRT_VERSION__=0x800} " \
-		 "%{mcrtdll=msvcr90*:-D__MSVCRT_VERSION__=0x900} " \
-		 "%{mcrtdll=msvcr100*:-D__MSVCRT_VERSION__=0xA00} " \
-		 "%{mcrtdll=msvcr110*:-D__MSVCRT_VERSION__=0xB00} " \
-		 "%{mcrtdll=msvcr120*:-D__MSVCRT_VERSION__=0xC00} " \
-		 "%{mcrtdll=ucrt*:-D_UCRT} "
+#define CPP_SPEC "%{municode:-DUNICODE} " MINGW32_CPP_SPEC
 
 #undef REAL_LIBGCC_SPEC
 #define REAL_LIBGCC_SPEC \
-  "%{mthreads:-lmingwthrd} -lmingw32 \
+   "-lmingw32 \
    " SHARED_LIBGCC_SPEC " \
    -lmingwex %{!mcrtdll=*:-lmsvcrt} %{mcrtdll=*:-l%*} \
    -lkernel32 " MCFGTHREAD_SPEC
@@ -71,14 +55,6 @@ along with GCC; see the file COPYING3.  If not see
 #undef ASM_SPEC
 #define ASM_SPEC "%{m32:--32} %{m64:--64}"
 
-#undef LIB_SPEC
-#define LIB_SPEC "%{pg:-lgmon} %{" SPEC_PTHREAD1 ":-lpthread} " \
-		 "%{" SPEC_PTHREAD2 ": } " \
-		 "%{mwindows:-lgdi32 -lcomdlg32} " \
-     "%{fvtable-verify=preinit:-lvtv -lpsapi; \
-        fvtable-verify=std:-lvtv -lpsapi} " \
-		 "-ladvapi32 -lshell32 -luser32 -lkernel32"
-
 #undef SPEC_32
 #undef SPEC_64
 #if TARGET_64BIT_DEFAULT
@@ -87,15 +63,6 @@ along with GCC; see the file COPYING3.  If not see
 #else
 #define SPEC_32 "!m64"
 #define SPEC_64 "m64"
-#endif
-
-#undef SUB_LINK_ENTRY32
-#undef SUB_LINK_ENTRY64
-#define SUB_LINK_ENTRY32 "-e _DllMainCRTStartup@12"
-#if defined(USE_MINGW64_LEADING_UNDERSCORES)
-#define SUB_LINK_ENTRY64 "-e _DllMainCRTStartup"
-#else
-#define SUB_LINK_ENTRY64 "-e DllMainCRTStartup"
 #endif
 
 #undef SUB_LINK_SPEC
@@ -116,14 +83,6 @@ along with GCC; see the file COPYING3.  If not see
   "%{!shared:%{!mdll:%{" SPEC_32 ":--large-address-aware}}}"
 #else
 # define LINK_SPEC_LARGE_ADDR_AWARE ""
-#endif
-
-#undef LINK_SPEC_DISABLE_DYNAMICBASE
-#if HAVE_LD_PE_DISABLE_DYNAMICBASE
-# define LINK_SPEC_DISABLE_DYNAMICBASE \
-  "%{!shared:%{!mdll:%{no-pie:--disable-dynamicbase}}}"
-#else
-# define LINK_SPEC_DISABLE_DYNAMICBASE ""
 #endif
 
 #undef LINK_SPEC

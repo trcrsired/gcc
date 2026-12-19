@@ -168,4 +168,20 @@
 
 #include <acev1intrin.h>
 
+#include <avx10_3int4fp4intrin.h>
+
+#include <avx10_3cvtbf16intrin.h>
+
+#include <avx10_3vpinterleaveintrin.h>
+
+#include <acev2intrin.h>
+
+#include <aceopfp16intrin.h>
+
+#include <aceopfp32intrin.h>
+
+#include <aceopfp64intrin.h>
+
+#include <avx10vpmldsabflydqintrin.h>
+
 #endif /* _IMMINTRIN_H_INCLUDED */

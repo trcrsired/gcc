@@ -51,6 +51,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "builtins.h"
 #include "contracts.h"
 #include "analyzer/analyzer-language.h"
+#include "spellcheck.h"
 
 
 /* The lexer.  */
@@ -299,10 +300,6 @@ int cp_unevaluated_operand;
    probe does not by itself suppress capture
    ([expr.prim.lambda.capture]/7).  */
 int cp_unevaluated_typeid_cutoff;
-
-/* Nonzero if we are parsing a reflect-expression and shouldn't strip
-   using-declarations.  */
-bool cp_preserve_using_decl;
 
 #if ENABLE_ANALYZER
 
@@ -1340,6 +1337,7 @@ cp_keyword_starts_decl_specifier_p (enum rid keyword)
     case RID_DOUBLE:
     CASE_RID_FLOATN_NX:
     case RID_VOID:
+    case RID_BITINT:
       /* CV qualifiers.  */
     case RID_CONST:
     case RID_VOLATILE:
@@ -2281,7 +2279,9 @@ enum
   /* When parsing a consteval declarator.  */
   CP_PARSER_FLAGS_CONSTEVAL = 0x80,
   /* When parsing a parameter declaration.  */
-  CP_PARSER_FLAGS_PARAMETER = 0x100
+  CP_PARSER_FLAGS_PARAMETER = 0x100,
+  /* When parsing trailing-return-type.  */
+  CP_PARSER_FLAGS_IN_TRAILING_RETURN = 0x200
 };
 
 /* This type is used for parameters and variables which hold
@@ -2636,11 +2636,11 @@ static tree cp_parser_compound_statement
 static void cp_parser_statement_seq_opt
   (cp_parser *, tree);
 static tree cp_parser_selection_statement
-  (cp_parser *, bool *, vec<tree> *);
+  (cp_parser *, bool *, vec<tree> *, tree);
 static tree cp_parser_condition
   (cp_parser *, enum rid);
 static tree cp_parser_iteration_statement
-  (cp_parser *, bool *, bool, tree, bool);
+  (cp_parser *, bool *, bool, tree, bool, tree);
 static bool cp_parser_init_statement
   (cp_parser *, tree *decl);
 static tree cp_parser_for
@@ -2654,7 +2654,7 @@ static void do_range_for_auto_deduction
 static tree cp_range_for_member_function
   (tree, tree, tsubst_flags_t);
 static tree cp_parser_expansion_statement
-  (cp_parser *, bool *);
+  (cp_parser *, bool *, tree);
 static tree cp_parser_jump_statement
   (cp_parser *, tree &);
 static void cp_parser_declaration_statement
@@ -2766,7 +2766,7 @@ static cp_declarator *cp_parser_direct_declarator
   (cp_parser *, cp_parser_declarator_kind, cp_parser_flags, int *, bool, bool,
    bool);
 static enum tree_code cp_parser_ptr_operator
-  (cp_parser *, tree *, cp_cv_quals *, tree *);
+  (cp_parser *, tree *, cp_cv_quals *, tree *, bool = false);
 static cp_cv_quals cp_parser_cv_qualifier_seq_opt
   (cp_parser *);
 static cp_virt_specifiers cp_parser_virt_specifier_seq_opt
@@ -2776,7 +2776,7 @@ static cp_ref_qualifier cp_parser_ref_qualifier_opt
 static tree cp_parser_tx_qualifier_opt
   (cp_parser *);
 static tree cp_parser_late_return_type_opt
-  (cp_parser *, cp_declarator *, tree &, tree);
+  (cp_parser *);
 static tree cp_parser_declarator_id
   (cp_parser *, bool);
 static tree cp_parser_type_id
@@ -2786,7 +2786,7 @@ static tree cp_parser_template_type_arg
 static tree cp_parser_trailing_type_id (cp_parser *);
 static tree cp_parser_type_id_1
   (cp_parser *, cp_parser_flags, bool, bool, location_t *, bool *);
-static void cp_parser_type_specifier_seq
+static bool cp_parser_type_specifier_seq
   (cp_parser *, cp_parser_flags, bool, bool, cp_decl_specifier_seq *);
 static tree cp_parser_parameter_declaration_clause
   (cp_parser *, cp_parser_flags, bool);
@@ -3032,7 +3032,7 @@ enum pragma_context {
   pragma_compound
 };
 static bool cp_parser_pragma
-  (cp_parser *, enum pragma_context, bool *);
+  (cp_parser *, enum pragma_context, bool *, tree);
 
 /* Objective-C++ Productions */
 
@@ -3076,7 +3076,8 @@ static tree cp_parser_objc_struct_declaration
 /* Utility Routines */
 
 static cp_expr cp_parser_lookup_name
-  (cp_parser *, tree, enum tag_types, int, bool, bool, tree *, location_t);
+  (cp_parser *, tree, enum tag_types, int, bool, bool, tree *, location_t,
+   bool = false);
 static tree cp_parser_lookup_name_simple
   (cp_parser *, tree, location_t);
 static tree cp_parser_maybe_treat_template_as_class
@@ -4882,6 +4883,9 @@ cp_parser_new (cp_lexer *lexer)
 
   /* We haven't yet seen an 'extern "C"'.  */
   parser->innermost_linkage_specification_location = UNKNOWN_LOCATION;
+
+  parser->loop_names = NULL;
+  parser->loop_names_hash = NULL;
 
   return parser;
 }
@@ -8795,6 +8799,8 @@ cp_parser_postfix_expression (cp_parser *parser, bool address_p, bool cast_p,
     case RID_BUILTIN_OPERATOR_NEW:
     case RID_BUILTIN_OPERATOR_DELETE:
     case RID_BUILTIN_BSWAPG:
+    case RID_BUILTIN_BITCOMPRESSG:
+    case RID_BUILTIN_BITEXPANDG:
     case RID_BUILTIN_BITREVERSEG:
     case RID_BUILTIN_CLMULG:
       {
@@ -8931,6 +8937,18 @@ cp_parser_postfix_expression (cp_parser *parser, bool address_p, bool cast_p,
 	  case RID_BUILTIN_CLMULG:
 	    postfix_expression
 	      = build_x_clmulg (loc, vec, tf_warning_or_error);
+	    break;
+
+	  case RID_BUILTIN_BITCOMPRESSG:
+	    postfix_expression
+	      = build_x_bitcompressg_bitexpandg (loc, IFN_BITCOMPRESS,
+						 vec, tf_warning_or_error);
+	    break;
+
+	  case RID_BUILTIN_BITEXPANDG:
+	    postfix_expression
+	      = build_x_bitcompressg_bitexpandg (loc, IFN_BITEXPAND,
+						 vec, tf_warning_or_error);
 	    break;
 
 	  default:
@@ -10346,12 +10364,19 @@ cp_parser_reflection_name (cp_parser *parser)
     cp_parser_error (parser, "%<template%> must follow a nested-name-"
 		     "specifier");
 
-  auto s = make_temp_override (cp_preserve_using_decl, true);
   /* Look for the identifier.  */
   location_t loc = cp_lexer_peek_token (parser->lexer)->location;
   tree name = cp_parser_identifier (parser);
-  tree decl = cp_parser_lookup_name_simple (parser, name, loc);
-  if (name != error_mark_node && decl == error_mark_node)
+  tree ambiguous_decls;
+  tree decl = cp_parser_lookup_name (parser, name, none_type,
+				     /*is_template=*/false,
+				     /*is_namespace=*/false,
+				     /*check_dependency=*/true,
+				     &ambiguous_decls, loc,
+				     /*keep_using=*/true);
+  if (name != error_mark_node
+      && decl == error_mark_node
+      && ambiguous_decls == NULL_TREE)
     cp_parser_name_lookup_error (parser, name, decl, NLE_NULL, loc);
 
   /* If lookup finds a class member of an anonymous union, R represents
@@ -10395,12 +10420,26 @@ cp_parser_reflect_expression (cp_parser *parser)
   /* We don't know what this might be.  Try and see what works.  */
   cp_parser_parse_tentatively (parser);
   tree t = cp_parser_reflection_name (parser);
-  if (TREE_CODE (t) == TYPE_DECL && !cp_parser_error_occurred (parser))
-    /* Need to call cp_parser_type_id, because say
-	using A = int;
-	^^A &
-       should parse the type id rather than reflection-name.  */
-    cp_parser_simulate_error (parser);
+  tree name = NULL_TREE;
+  cp_token *after_name = NULL;
+  if (TREE_CODE (strip_using_decl (t)) == TYPE_DECL
+      && !cp_parser_error_occurred (parser))
+    {
+      /* Need to call cp_parser_type_id, because say
+	 using A = int;
+	 ^^A &
+	 should parse the type id rather than reflection-name.
+	 In case of
+	 namespace B { struct S {}; }; using B::S;
+	 ^^S should be rejected but ^^S * should be accepted
+	 as ^^ type-id.  */
+      cp_parser_simulate_error (parser);
+      if (TREE_CODE (t) == USING_DECL)
+	{
+	  name = t;
+	  after_name = cp_lexer_peek_token (parser->lexer);
+	}
+    }
   /* For ^^tmpl<args>, looking for a nested-name-specifier in
      cp_parser_reflection_name above creates a CPP_TEMPLATE_ID which
      makes cp_parser_identifier cause a parser error.  So we don't
@@ -10412,14 +10451,21 @@ cp_parser_reflect_expression (cp_parser *parser)
 
   bool type_alias_p;
   {
-    auto tdfm =
-      make_temp_override (parser->type_definition_forbidden_message,
-			  G_("types may not be defined in %<^^%> expression"));
+    auto tdfm
+      = make_temp_override (parser->type_definition_forbidden_message,
+			    G_("types may not be defined in %<^^%> "
+			       "expression"));
     t = cp_parser_type_id_1 (parser, CP_PARSER_FLAGS_NONE, false, false,
 			     nullptr, &type_alias_p);
   }
   if (cp_parser_parse_definitely (parser))
     {
+      /* Make sure namespace B { struct S {}; }; using B::S; ^^S
+	 is rejected if we have parsed exactly the same tokens as
+	 reflection-name parsed.  */
+      if (cp_lexer_peek_token (parser->lexer) == after_name)
+	return get_reflection (loc, name);
+
       /* With using A = int; ^^A is a type alias but ^^const A or ^^A & or
 	 ^^A const is not.  With template<typename T> using B = C <T>;
 	 ^^B <int> is a type alias though.  */
@@ -10442,19 +10488,33 @@ cp_parser_reflect_expression (cp_parser *parser)
     /* [expr.reflect] The id-expression of a reflect-expression is
        an unevaluated operand.  */
     cp_unevaluated u;
+    tree ambiguous_decls = NULL_TREE;
+    bool id_failed = false;
     tree id = cp_parser_id_expression (parser,
 				       /*template_keyword_p=*/false,
 				       /*check_dependency_p=*/true,
 				       /*template_p=*/nullptr,
 				       /*declarator_p=*/false,
 				       /*optional_p=*/false);
+    if (!cp_parser_parse_definitely (parser))
+      {
+	id = error_mark_node;
+	id_failed = true;
+      }
     /* Lookup the name we got back from the id-expression.  */
     if (identifier_p (id))
-      t = cp_parser_lookup_name_simple (parser, id, loc);
+      t = cp_parser_lookup_name (parser, id, none_type,
+				 /*is_template=*/false,
+				 /*is_namespace=*/false,
+				 /*check_dependency=*/true,
+				 &ambiguous_decls, loc,
+				 /*keep_using=*/true);
     else
       t = id;
     /* We couldn't look ID up, harrumph.  */
-    if (id != error_mark_node && t == error_mark_node)
+    if (id != error_mark_node
+	&& t == error_mark_node
+	&& ambiguous_decls == NULL_TREE)
       cp_parser_name_lookup_error (parser, id, t, NLE_NULL, loc);
     /* We don't finish_id_expression here because we don't know in what
        context this reflection will be used (address, class member access,
@@ -10471,7 +10531,7 @@ cp_parser_reflect_expression (cp_parser *parser)
       t = finish_template_variable (t);
     else if (is_overloaded_fn (t))
       t = baselink_for_fns (t, /*ignore_current_class_p=*/true);
-    if (cp_parser_parse_definitely (parser))
+    if (!id_failed)
       return get_reflection (loc, t);
   }
 
@@ -13105,6 +13165,8 @@ cp_parser_lambda_expression (cp_parser* parser,
     bool saved_in_declarator_p = parser->in_declarator_p;
     auto parmlist_sentinel
       = make_temp_override (processing_template_parmlist, 0);
+    auto oln = make_temp_override (parser->loop_names, NULL);
+    auto olnh = make_temp_override (parser->loop_names_hash, NULL);
 
     parser->num_template_parameter_lists = 0;
     parser->in_statement = 0;
@@ -14013,6 +14075,7 @@ cp_parser_lambda_body (cp_parser* parser, tree lambda_expr)
   auto oafp = make_temp_override (parser->omp_attrs_forbidden_p, false);
   vec<tree> omp_privatization_save;
   save_omp_privatization_clauses (omp_privatization_save);
+
   /* Clear this in case we're in the middle of a default argument.  */
   parser->local_variables_forbidden_p = 0;
   parser->in_function_body = true;
@@ -14407,6 +14470,42 @@ cp_parser_handle_directive_omp_attributes (cp_parser *parser, tree *pattrs,
   parser->omp_declare_simd->attribs[!start] = pattrs;
 }
 
+/* Return a statement before optional series of LABEL_EXPR/CASE_LABEL_EXPRs.
+   Instead of collecting vectors of labels before each stmt just in case
+   the statement would be iteration or switch statement for named loops,
+   we just remember last emitted statement and let the iteration/switch
+   statement search backwards in cur_stmt_list until that stmt for loop
+   names if any.  */
+
+static tree
+get_before_labels ()
+{
+  if (!building_stmt_list_p ())
+    return NULL_TREE;
+  tree_stmt_iterator tsi = tsi_last (cur_stmt_list);
+  if (tsi_end_p (tsi))
+    return NULL_TREE;
+  return tsi_stmt (tsi);
+}
+
+static void cp_release_loop_names (cp_parser *, int);
+
+/* RAII for C++29 to revert loop labels.  */
+struct loop_names_sentinel
+{
+  loop_names_sentinel (cp_parser *parser)
+    : p (parser), len (vec_safe_length (parser->loop_names)) {}
+  ~loop_names_sentinel ()
+  {
+    unsigned l = vec_safe_length (p->loop_names);
+    if (l > len)
+      cp_release_loop_names (p, l - len);
+  }
+private:
+  cp_parser *p;
+  unsigned len;
+};
+
 /* Parse a statement.
 
    statement:
@@ -14466,6 +14565,8 @@ cp_parser_statement (cp_parser* parser, tree in_statement_expr,
   /* A copy of IN_COMPOUND which is set to false after seeing a label.
      This matters for certain pragmas.  */
   bool in_compound_for_pragma = in_compound;
+  tree before_labels = get_before_labels ();
+  loop_names_sentinel lns (parser);
 
  restart:
   if (if_p != NULL)
@@ -14573,7 +14674,8 @@ cp_parser_statement (cp_parser* parser, tree in_statement_expr,
 	case RID_IF:
 	case RID_SWITCH:
 	  std_attrs = process_stmt_hotness_attribute (std_attrs, attrs_loc);
-	  statement = cp_parser_selection_statement (parser, if_p, chain);
+	  statement = cp_parser_selection_statement (parser, if_p, chain,
+						     before_labels);
 	  break;
 
 	case RID_WHILE:
@@ -14581,7 +14683,8 @@ cp_parser_statement (cp_parser* parser, tree in_statement_expr,
 	case RID_FOR:
 	  std_attrs = process_stmt_hotness_attribute (std_attrs, attrs_loc);
 	  statement = cp_parser_iteration_statement (parser, if_p, false,
-						     NULL_TREE, false);
+						     NULL_TREE, false,
+						     before_labels);
 	  break;
 
 	case RID_TEMPLATE:
@@ -14590,7 +14693,8 @@ cp_parser_statement (cp_parser* parser, tree in_statement_expr,
 	    {
 	      std_attrs = process_stmt_hotness_attribute (std_attrs,
 							  attrs_loc);
-	      statement = cp_parser_expansion_statement (parser, if_p);
+	      statement = cp_parser_expansion_statement (parser, if_p,
+							 before_labels);
 	    }
 	  break;
 
@@ -14719,11 +14823,11 @@ cp_parser_statement (cp_parser* parser, tree in_statement_expr,
 	 require a real statement and must go back and read one.  */
       if (in_compound_for_pragma)
 	{
-	  if (cp_parser_pragma (parser, pragma_compound, if_p)
+	  if (cp_parser_pragma (parser, pragma_compound, if_p, before_labels)
 	      && parser->omp_for_parse_state)
 	    check_omp_intervening_code (parser);
 	}
-      else if (!cp_parser_pragma (parser, pragma_stmt, if_p))
+      else if (!cp_parser_pragma (parser, pragma_stmt, if_p, before_labels))
 	do_restart = true;
       else if (parser->omp_for_parse_state)
 	check_omp_intervening_code (parser);
@@ -14901,6 +15005,8 @@ mangle_metadirective_region_label (cp_parser *parser, tree name)
   return name;
 }
 
+static void cp_update_loop_names_hash (cp_parser *, int);
+
 /* Parse the label for a labeled-statement, i.e.
 
    label:
@@ -15004,7 +15110,9 @@ cp_parser_label_for_labeled_statement (cp_parser* parser, tree attributes)
     default:
       /* Anything else must be an ordinary label.  */
       cp_expr identifier = cp_parser_identifier (parser);
-      if (in_expansion_stmt && identifier != error_mark_node)
+      if (in_expansion_stmt
+	  && identifier != error_mark_node
+	  && cxx_dialect < cxx29)
 	{
 	  error_at (token->location,
 		    "identifier label %qE in %<template for%> body",
@@ -15020,6 +15128,20 @@ cp_parser_label_for_labeled_statement (cp_parser* parser, tree attributes)
 	  FALLTHROUGH_LABEL_P (label) = fallthrough_p;
 	  if (!warning_enabled_at (input_location, OPT_Wunused_label))
 	    suppress_warning (label, OPT_Wunused_label);
+	  if (cxx_dialect >= cxx29 && vec_safe_length (parser->loop_names))
+	    {
+	      /* In C++29 we allow multiple labels with the same name.
+		 If we are inside of some labeled iteration, expansion or
+		 switch statement, we need to track all other labeled
+		 statements in case they are break identifier; or
+		 continue identifier; or some statements with sub-statements
+		 which could contain those.  So, instead of tracking labels
+		 lazily in that case track them when they appear and
+		 use RAII in cp_parser_statement to undo the tracking.  */
+	      vec_safe_push (parser->loop_names, label);
+	      if (vec_safe_length (parser->loop_names) > 16)
+		cp_update_loop_names_hash (parser, 1);
+	    }
 	}
       break;
     }
@@ -15401,6 +15523,363 @@ cp_parser_init_statement_p (cp_parser *parser)
   return ret == -1;
 }
 
+/* Helper for cp_get_loop_names and cp_parser_label_for_labeled_statement.
+   Update parser->loop_names_hash from parser->loop_names.  NUM is the
+   number of labels added to parser->loop_names in the last batch.  */
+
+static void
+cp_update_loop_names_hash (cp_parser *parser, int num)
+{
+  unsigned int first = 0;
+  tree l, c = NULL_TREE;
+  if (parser->loop_names_hash == NULL)
+    hash_map_maybe_create <hm_ggc> (parser->loop_names_hash);
+  else
+    first = vec_safe_length (parser->loop_names) - num;
+  for (unsigned int i = first;
+       vec_safe_iterate (parser->loop_names, i, &l); ++i)
+    {
+      if (c == NULL_TREE)
+	{
+	  tree l2;
+	  for (unsigned j = i;
+	       vec_safe_iterate (parser->loop_names, j, &l2); ++j)
+	    if (LABEL_DECL_LOOP_NAME (l2)
+		|| LABEL_DECL_SWITCH_NAME (l2))
+	      {
+		c = l2;
+		break;
+	      }
+	  if (c == NULL_TREE)
+	    {
+	      /* This case is only possible in C++29 and later modes.
+		 In C++26 and earlier, labels are unique in a function
+		 and aren't added to parser->loop_names with the
+		 exception of iterating/expansion/switch stmt names.
+		 So, there will be always either LABEL_DECL_LOOP_NAME
+		 or LABEL_DECL_SWITCH_NAME at the end.  While for
+		 C++29 once we add some labels we add any labels
+		 temporarily and those then don't have any terminator.  */
+	      gcc_assert (cxx_dialect >= cxx29);
+	      c = void_node;
+	    }
+	}
+      tree &slot
+	= parser->loop_names_hash->get_or_insert (DECL_NAME (l));
+      slot = tree_cons (l, c, slot);
+      if (l == c)
+	c = NULL_TREE;
+    }
+}
+
+/* Search for loop or switch names.  BEFORE_LABELS is last statement before
+   possible labels and SWITCH_P true for a switch, false for loops.
+   Searches through last statements in cur_stmt_list, stops when seeing
+   BEFORE_LABELs, or statement other than LABEL_EXPR or CASE_LABEL_EXPR.
+   Returns the canonical loop/switch name LABEL_DECL if any were found,
+   otherwise NULL_TREE.
+   This function has two different modes of operation.  One is used
+   always in C++26 or older or when parser->loop_names is empty
+   in C++29 or newer.  In that case discovered labels are pushed
+   into parser->loop_names.  The other mode is for C++29 when already
+   some labels are in parser->loop_names.  In that case
+   cp_parser_label_for_labeled_statement pushes any labels to the vector
+   and if needed to parser->loop_names_hash as well and this function just
+   needs to mark those labels as corresponding to the loop/switch.  */
+
+static tree
+cp_get_loop_names (cp_parser *parser, tree before_labels, bool switch_p)
+{
+  if (!building_stmt_list_p ()
+      || !STATEMENT_LIST_HAS_LABEL (cur_stmt_list)
+      || before_labels == void_list_node)
+    return NULL_TREE;
+
+  /* True if this is above mentioned second mode.  */
+  bool already_added
+    = cxx_dialect >= cxx29 && !vec_safe_is_empty (parser->loop_names);
+  int num = 0;
+  tree last = NULL_TREE;
+  for (tree_stmt_iterator tsi = tsi_last (cur_stmt_list);
+       !tsi_end_p (tsi); tsi_prev (&tsi))
+    {
+      tree stmt = tsi_stmt (tsi);
+      if (stmt == before_labels)
+	break;
+      else if (TREE_CODE (stmt) == LABEL_EXPR)
+	{
+	  if (last == NULL_TREE)
+	    last = LABEL_EXPR_LABEL (stmt);
+	  else
+	    {
+	      if (!already_added)
+		vec_safe_push (parser->loop_names, LABEL_EXPR_LABEL (stmt));
+	      ++num;
+	    }
+	}
+      else if (TREE_CODE (stmt) != CASE_LABEL_EXPR
+	       && TREE_CODE (stmt) != DEBUG_BEGIN_STMT
+	       && TREE_CODE (stmt) != PREDICT_EXPR)
+	break;
+    }
+  if (last)
+    {
+      LABEL_DECL_SWITCH_NAME (last) = switch_p;
+      LABEL_DECL_LOOP_NAME (last) = !switch_p;
+      ++num;
+      if (!already_added)
+	vec_safe_push (parser->loop_names, last);
+      else
+	{
+	  unsigned i = vec_safe_length (parser->loop_names) - num;
+	  tree prev = (*parser->loop_names)[i - 1];
+	  if (!LABEL_DECL_SWITCH_NAME (prev) && !LABEL_DECL_LOOP_NAME (prev))
+	    {
+	      /* In C++29 mode where duplicate labels are possible, if the
+		 previous last label isn't either of switch or loop name,
+		 mark it as neither by setting both flags on it.  */
+	      LABEL_DECL_SWITCH_NAME (prev) = 1;
+	      LABEL_DECL_LOOP_NAME (prev) = 1;
+	    }
+	}
+      if (already_added && parser->loop_names_hash)
+	{
+	  /* In the C++29 mode where labels are pushed by
+	     cp_parser_label_for_labeled_statement if loop_names_hash
+	     exists, labels will have TREE_VALUE of void_node (which
+	     means they aren't names of any loop or switch statement,
+	     but some other statement.  Fix that up here, so that they
+	     are marked with TREE_VALUE of last (i.e. whatever label
+	     we record for the named loop or switch statement).  */
+	  unsigned i = vec_safe_length (parser->loop_names) - num;
+	  tree l;
+	  for (; vec_safe_iterate (parser->loop_names, i, &l); ++i)
+	    {
+	      tree *slot
+		= parser->loop_names_hash->get (DECL_NAME (l));
+	      gcc_assert (slot);
+	      /* This loop is needed in case some labels name the
+		 same loop or switch statement multiple times.  */
+	      while (TREE_VALUE (*slot) == last)
+		slot = &TREE_CHAIN (*slot);
+	      gcc_assert (TREE_VALUE (*slot) == void_node);
+	      TREE_VALUE (*slot) = last;
+	    }
+	}
+      else if (vec_safe_length (parser->loop_names) > 16)
+	cp_update_loop_names_hash (parser, num);
+    }
+  return last;
+}
+
+/* Undoes what get_loop_names did when it returned NUM_NAMES.  */
+
+static void
+cp_release_loop_names (cp_parser *parser, int num_names)
+{
+  unsigned len = vec_safe_length (parser->loop_names) - num_names;
+  if (parser->loop_names_hash)
+    {
+      if (len <= 16)
+	parser->loop_names_hash = NULL;
+      else
+	{
+	  unsigned int i;
+	  tree l;
+	  FOR_EACH_VEC_SAFE_ELT_REVERSE (parser->loop_names, i, l)
+	    {
+	      tree *slot = parser->loop_names_hash->get (DECL_NAME (l));
+	      if (TREE_CHAIN (*slot))
+		*slot = TREE_CHAIN (*slot);
+	      else
+		parser->loop_names_hash->remove (DECL_NAME (l));
+	      if (i == len)
+		break;
+	    }
+	}
+    }
+  if (len && cxx_dialect >= cxx29)
+    {
+      tree label;
+      for (unsigned i = len;
+	   vec_safe_iterate (parser->loop_names, i, &label); ++i)
+	if (LABEL_DECL_LOOP_NAME (label) && LABEL_DECL_SWITCH_NAME (label))
+	  {
+	    LABEL_DECL_LOOP_NAME (label) = 0;
+	    LABEL_DECL_SWITCH_NAME (label) = 0;
+	  }
+    }
+  vec_safe_truncate (parser->loop_names, len);
+}
+
+/* Finish processing of break or continue identifier operand.
+   NAME is the identifier operand of break or continue and
+   IS_BREAK is true iff it is break stmt.  Returns the operand
+   to use for BREAK_STMT or CONTINUE_STMT, either NULL_TREE or
+   canonical loop/switch name LABEL_DECL.  */
+
+static tree
+finish_bc_name (cp_parser *parser, location_t loc, tree name, bool is_break)
+{
+  tree label = NULL_TREE, lab = NULL_TREE;
+  if (cxx_dialect < cxx29)
+    pedwarn (loc, OPT_Wc__29_extensions,
+	     "%qs statement with an identifier only available with "
+	     "%<-std=c++2d%> or %<-std=gnu++2d%>",
+	     is_break ? "break" : "continue");
+
+  if (vec_safe_length (parser->loop_names))
+    {
+      unsigned int i;
+      tree l, c = NULL_TREE;
+      if (parser->loop_names_hash)
+	{
+	  if (tree *val = parser->loop_names_hash->get (name))
+	    {
+	      lab = TREE_PURPOSE (*val);
+	      label = TREE_VALUE (*val);
+	      if (cxx_dialect >= cxx29)
+		{
+		  if (label == void_node
+		      || (LABEL_DECL_LOOP_NAME (label)
+			  && LABEL_DECL_SWITCH_NAME (label)))
+		    {
+		      l = lab;
+		      goto non_loop_switch;
+		    }
+		}
+	    }
+	}
+      else
+	FOR_EACH_VEC_SAFE_ELT_REVERSE (parser->loop_names, i, l)
+	  {
+	    if (LABEL_DECL_LOOP_NAME (l)
+		|| LABEL_DECL_SWITCH_NAME (l))
+	      c = l;
+	    gcc_checking_assert (c || cxx_dialect >= cxx29);
+	    if (DECL_NAME (l) == name)
+	      {
+		if (cxx_dialect >= cxx29)
+		  {
+		    if (c == NULL_TREE
+			|| (LABEL_DECL_LOOP_NAME (c)
+			    && LABEL_DECL_SWITCH_NAME (c)))
+		      {
+		       non_loop_switch:
+			auto_diagnostic_group d;
+			if (is_break)
+			  error_at (loc, "%<break%> statement operand %qE "
+					 "does not refer to a containing "
+					 "named loop or %<switch%>", name);
+			else
+			  error_at (loc, "%<continue%> statement operand %qE "
+					 "does not refer to a containing "
+					 "named loop",
+				    name);
+			inform (DECL_SOURCE_LOCATION (l),
+				"refers to label %qE labeling some other "
+				"statement", name);
+			return NULL_TREE;
+		      }
+		  }
+		label = c;
+		lab = l;
+		break;
+	      }
+	  }
+      if (label)
+	TREE_USED (lab) = 1;
+    }
+  if (label == NULL_TREE)
+    {
+      auto_diagnostic_group d;
+      auto_vec<const char *> candidates;
+      unsigned int i;
+      tree l, c = NULL_TREE;
+      lab = maybe_lookup_label (name);
+      if (!lab && vec_safe_length (parser->loop_names))
+	FOR_EACH_VEC_SAFE_ELT_REVERSE (parser->loop_names, i, l)
+	  {
+	    if (LABEL_DECL_LOOP_NAME (l)
+		|| LABEL_DECL_SWITCH_NAME (l))
+	      c = l;
+	    gcc_checking_assert (c || cxx_dialect >= cxx29);
+	    if (cxx_dialect >= cxx29)
+	      {
+		if (c == NULL_TREE
+		    || (LABEL_DECL_LOOP_NAME (c)
+			&& LABEL_DECL_SWITCH_NAME (c)))
+		  continue;
+	      }
+	    if (is_break || LABEL_DECL_LOOP_NAME (c))
+	      candidates.safe_push (IDENTIFIER_POINTER (DECL_NAME (l)));
+	}
+      const char *hint = find_closest_string (IDENTIFIER_POINTER (name),
+					      &candidates);
+      if (hint)
+	{
+	  gcc_rich_location richloc (loc);
+	  richloc.add_fixit_replace (hint);
+	  if (is_break)
+	    error_at (&richloc, "%<break%> statement operand %qE does not "
+				"refer to a containing named loop or "
+				"%<switch%>; did you mean %qs?", name, hint);
+	  else
+	    error_at (&richloc, "%<continue%> statement operand %qE does not "
+				"refer to a containing named loop; "
+				"did you mean %qs?", name, hint);
+	}
+      else if (is_break)
+	error_at (loc, "%<break%> statement operand %qE does not refer to a "
+		       "containing named loop or %<switch%>", name);
+      else
+	error_at (loc, "%<continue%> statement operand %qE does not refer to "
+		       "a containing named loop", name);
+      if (lab && DECL_INITIAL (lab) != NULL_TREE)
+	inform (DECL_SOURCE_LOCATION (lab),
+		"refers to label %qE labeling some other statement", name);
+      else if (lab)
+	inform (DECL_SOURCE_LOCATION (lab),
+		"label %qE referenced earlier from here", name);
+    }
+  else if (!LABEL_DECL_LOOP_NAME (label) && !is_break)
+    {
+      auto_diagnostic_group d;
+      error_at (loc, "%<continue%> statement operand %qE refers to a named "
+		     "%<switch%>", name);
+      inform (DECL_SOURCE_LOCATION (label), "%<switch%> name defined here");
+      label = NULL_TREE;
+    }
+  else if (!LABEL_DECL_LOOP_SWITCH_NAME_VALID (label))
+    {
+      auto_diagnostic_group d;
+      if (LABEL_DECL_LOOP_NAME (label))
+	{
+	  error_at (loc, "%qs statement operand %qE refers to a loop outside "
+			 "of its body", is_break ? "break" : "continue", name);
+	  inform (DECL_SOURCE_LOCATION (label), "loop name defined here");
+	}
+      else
+	{
+	  error_at (loc, "%<break%> statement operand %qE refers to a "
+			 "%<switch%> outside of its body", name);
+	  inform (DECL_SOURCE_LOCATION (label),
+		  "%<switch%> name defined here");
+	}
+      label = NULL_TREE;
+    }
+  else if (label == parser->loop_names->last ()
+	   && (parser->in_statement & IN_NAMED_STMT) != 0)
+    /* If it is just a fancy reference to the innermost construct, handle it
+       just like break; or continue; though tracking cheaply what is the
+       innermost loop for continue when nested in switches would require
+       another global variable and updating it.  */
+    label = NULL_TREE;
+  else
+    LABEL_DECL_LOOP_SWITCH_NAME_USED (label) = 1;
+  return label;
+}
+
 /* Parse a selection-statement.
 
    selection-statement:
@@ -15420,7 +15899,7 @@ cp_parser_init_statement_p (cp_parser *parser)
 
 static tree
 cp_parser_selection_statement (cp_parser* parser, bool *if_p,
-			       vec<tree> *chain)
+			       vec<tree> *chain, tree before_labels)
 {
   cp_token *token;
   enum rid keyword;
@@ -15442,8 +15921,11 @@ cp_parser_selection_statement (cp_parser* parser, bool *if_p,
       {
 	tree statement;
 	tree condition;
+	tree switch_name = NULL_TREE;
 
 	bool cx = false;
+	if (keyword == RID_SWITCH)
+	  switch_name = cp_get_loop_names (parser, before_labels, true);
 	if (keyword == RID_IF
 	    && cp_lexer_next_token_is_keyword (parser->lexer,
 					       RID_CONSTEXPR))
@@ -15567,7 +16049,11 @@ cp_parser_selection_statement (cp_parser* parser, bool *if_p,
 	    IF_STMT_CONSTEXPR_P (statement) = cx;
 	  }
 	else
-	  statement = begin_switch_stmt ();
+	  {
+	    statement = begin_switch_stmt ();
+	    if (switch_name)
+	      SWITCH_STMT_NAME (statement) = switch_name;
+	  }
 
 	/* Parse the optional init-statement.  */
 	if (cp_parser_init_statement_p (parser))
@@ -15730,6 +16216,13 @@ cp_parser_selection_statement (cp_parser* parser, bool *if_p,
 	    in_statement = parser->in_statement;
 	    parser->in_switch_statement_p = true;
 	    parser->in_statement |= IN_SWITCH_STMT;
+	    if (switch_name)
+	      {
+		LABEL_DECL_LOOP_SWITCH_NAME_VALID (switch_name) = 1;
+		parser->in_statement |= IN_NAMED_STMT;
+	      }
+	    else
+	      parser->in_statement &= ~IN_NAMED_STMT;
 	    cp_parser_implicitly_scoped_statement (parser, if_p,
 						   guard_tinfo);
 	    parser->in_switch_statement_p = in_switch_statement_p;
@@ -15737,6 +16230,15 @@ cp_parser_selection_statement (cp_parser* parser, bool *if_p,
 
 	    /* Now we're all done with the switch-statement.  */
 	    finish_switch_stmt (statement);
+
+	    if (switch_name)
+	      {
+		LABEL_DECL_LOOP_SWITCH_NAME_VALID (switch_name) = 0;
+		if (!LABEL_DECL_LOOP_SWITCH_NAME_USED (switch_name))
+		  SWITCH_STMT_NAME (statement) = NULL_TREE;
+		else
+		  SWITCH_STMT_NO_BREAK_P (statement) = 0;
+	      }
 	  }
 
 	return statement;
@@ -16686,7 +17188,7 @@ cp_range_for_member_function (tree range, tree identifier,
 
 static tree
 cp_parser_iteration_statement (cp_parser* parser, bool *if_p, bool ivdep,
-			       tree unroll, bool novector)
+			       tree unroll, bool novector, tree before_labels)
 {
   cp_token *token;
   enum rid keyword;
@@ -16699,6 +17201,7 @@ cp_parser_iteration_statement (cp_parser* parser, bool *if_p, bool ivdep,
   if (!token)
     return error_mark_node;
 
+  tree loop_name = cp_get_loop_names (parser, before_labels, false);
   guard_tinfo = get_token_indent_info (token);
 
   /* Remember whether or not we are already within an iteration
@@ -16724,6 +17227,8 @@ cp_parser_iteration_statement (cp_parser* parser, bool *if_p, bool ivdep,
 
 	/* Begin the while-statement.  */
 	statement = begin_while_stmt ();
+	if (loop_name)
+	  WHILE_NAME (statement) = loop_name;
 	/* Look for the `('.  */
 	matching_parens parens;
 	parens.require_open (parser);
@@ -16734,10 +17239,21 @@ cp_parser_iteration_statement (cp_parser* parser, bool *if_p, bool ivdep,
 	parens.require_close (parser);
 	/* Parse the dependent statement.  */
 	parser->in_statement = IN_ITERATION_STMT;
+	if (loop_name)
+	  {
+	    LABEL_DECL_LOOP_SWITCH_NAME_VALID (loop_name) = 1;
+	    parser->in_statement |= IN_NAMED_STMT;
+	  }
 	bool prev = note_iteration_stmt_body_start ();
 	cp_parser_already_scoped_statement (parser, if_p, guard_tinfo);
 	note_iteration_stmt_body_end (prev);
 	parser->in_statement = in_statement;
+	if (loop_name)
+	  {
+	    LABEL_DECL_LOOP_SWITCH_NAME_VALID (loop_name) = 0;
+	    if (!LABEL_DECL_LOOP_SWITCH_NAME_USED (loop_name))
+	      WHILE_NAME (statement) = NULL_TREE;
+	  }
 	/* We're done with the while-statement.  */
 	finish_while_stmt (statement);
       }
@@ -16751,11 +17267,19 @@ cp_parser_iteration_statement (cp_parser* parser, bool *if_p, bool ivdep,
 	statement = begin_do_stmt ();
 	/* Parse the body of the do-statement.  */
 	parser->in_statement = IN_ITERATION_STMT;
+	if (loop_name)
+	  {
+	    LABEL_DECL_LOOP_SWITCH_NAME_VALID (loop_name) = 1;
+	    parser->in_statement |= IN_NAMED_STMT;
+	    DO_NAME (statement) = loop_name;
+	  }
 	bool prev = note_iteration_stmt_body_start ();
 	cp_parser_implicitly_scoped_statement (parser, NULL, guard_tinfo);
 	note_iteration_stmt_body_end (prev);
 	parser->in_statement = in_statement;
 	finish_do_body (statement);
+	if (loop_name)
+	  LABEL_DECL_LOOP_SWITCH_NAME_VALID (loop_name) = 0;
 	/* Look for the `while' keyword.  */
 	cp_parser_require_keyword (parser, RID_WHILE, RT_WHILE);
 	/* Look for the `('.  */
@@ -16763,6 +17287,8 @@ cp_parser_iteration_statement (cp_parser* parser, bool *if_p, bool ivdep,
 	parens.require_open (parser);
 	/* Parse the expression.  */
 	expression = cp_parser_expression (parser);
+	if (loop_name && !LABEL_DECL_LOOP_SWITCH_NAME_USED (loop_name))
+	  DO_NAME (statement) = NULL_TREE;
 	/* We're done with the do-statement.  */
 	finish_do_stmt (expression, statement, ivdep, unroll, novector);
 	/* Look for the `)'.  */
@@ -16785,10 +17311,30 @@ cp_parser_iteration_statement (cp_parser* parser, bool *if_p, bool ivdep,
 
 	/* Parse the body of the for-statement.  */
 	parser->in_statement = IN_ITERATION_STMT;
+	if (loop_name)
+	  {
+	    LABEL_DECL_LOOP_SWITCH_NAME_VALID (loop_name) = 1;
+	    parser->in_statement |= IN_NAMED_STMT;
+	    if (TREE_CODE (statement) == FOR_STMT)
+	      FOR_NAME (statement) = loop_name;
+	    else
+	      RANGE_FOR_NAME (statement) = loop_name;
+	  }
 	bool prev = note_iteration_stmt_body_start ();
 	cp_parser_already_scoped_statement (parser, if_p, guard_tinfo);
 	note_iteration_stmt_body_end (prev);
 	parser->in_statement = in_statement;
+	if (loop_name)
+	  {
+	    LABEL_DECL_LOOP_SWITCH_NAME_VALID (loop_name) = 0;
+	    if (!LABEL_DECL_LOOP_SWITCH_NAME_USED (loop_name))
+	      {
+		if (TREE_CODE (statement) == FOR_STMT)
+		  FOR_NAME (statement) = NULL_TREE;
+		else
+		  RANGE_FOR_NAME (statement) = NULL_TREE;
+	      }
+	  }
 
 	/* We're done with the for-statement.  */
 	finish_for_stmt (statement);
@@ -16892,7 +17438,8 @@ cp_parser_init_statement (cp_parser *parser, tree *decl)
      { expression-list }  */
 
 static tree
-cp_parser_expansion_statement (cp_parser* parser, bool *if_p)
+cp_parser_expansion_statement (cp_parser* parser, bool *if_p,
+			       tree before_labels)
 {
   /* Peek at the next token.  */
   cp_token *token = cp_lexer_peek_token (parser->lexer);
@@ -16915,6 +17462,7 @@ cp_parser_expansion_statement (cp_parser* parser, bool *if_p)
   unsigned char in_statement = parser->in_statement;
   /* And whether we are already in expansion-statement.  */
   auto save_in_expansion_stmt = in_expansion_stmt;
+  tree loop_name = cp_get_loop_names (parser, before_labels, false);
 
   /* Look for the `('.  */
   matching_parens parens;
@@ -16923,7 +17471,7 @@ cp_parser_expansion_statement (cp_parser* parser, bool *if_p)
   tree init;
   tree scope = begin_template_for_scope (&init);
 
-  /* Maybe parse the optional init-statement in a expansion-statement.  */
+  /* Maybe parse the optional init-statement in an expansion-statement.  */
   if (cp_parser_range_based_for_with_init_p (parser)
       /* Checked for diagnostic purposes only.  */
       && cp_lexer_next_token_is_not (parser->lexer, CPP_SEMICOLON))
@@ -17005,7 +17553,8 @@ cp_parser_expansion_statement (cp_parser* parser, bool *if_p)
   in_expansion_stmt = true;
 
   tree r = build_stmt (token->location, TEMPLATE_FOR_STMT, NULL_TREE,
-		       NULL_TREE, NULL_TREE, NULL_TREE, NULL_TREE);
+		       NULL_TREE, NULL_TREE, NULL_TREE, NULL_TREE,
+		       loop_name);
 
   current_binding_level->this_entity = r;
   TEMPLATE_FOR_INIT_STMT (r) = init;
@@ -17032,12 +17581,22 @@ cp_parser_expansion_statement (cp_parser* parser, bool *if_p)
 
   /* Parse the body of the expansion-statement.  */
   parser->in_statement = IN_EXPANSION_STMT;
+  if (loop_name)
+    {
+      LABEL_DECL_LOOP_SWITCH_NAME_VALID (loop_name) = 1;
+      parser->in_statement |= IN_NAMED_STMT;
+    }
   bool prev = note_iteration_stmt_body_start ();
   cp_parser_already_scoped_statement (parser, if_p, guard_tinfo);
   note_iteration_stmt_body_end (prev);
   parser->in_statement = in_statement;
   in_expansion_stmt = save_in_expansion_stmt;
-
+  if (loop_name)
+    {
+      LABEL_DECL_LOOP_SWITCH_NAME_VALID (loop_name) = 0;
+      if (!LABEL_DECL_LOOP_SWITCH_NAME_USED (loop_name))
+	TEMPLATE_FOR_NAME (r) = NULL_TREE;
+    }
   TEMPLATE_FOR_BODY (r) = do_poplevel (TEMPLATE_FOR_BODY (r));
 
   if (outside_of_template)
@@ -17107,7 +17666,7 @@ cp_parser_jump_statement (cp_parser* parser, tree &std_attrs)
   switch (keyword)
     {
     case RID_BREAK:
-      in_statement = parser->in_statement & ~IN_IF_STMT;
+      in_statement = parser->in_statement & ~(IN_IF_STMT | IN_NAMED_STMT);
       switch (in_statement)
 	{
 	case 0:
@@ -17118,21 +17677,36 @@ cp_parser_jump_statement (cp_parser* parser, tree &std_attrs)
 		      || in_statement == IN_ITERATION_STMT
 		      || in_statement == IN_EXPANSION_STMT);
 	  statement = finish_break_stmt ();
+	  if (cp_lexer_next_token_is (parser->lexer, CPP_NAME))
+	    {
+	      cp_token *tok = cp_lexer_peek_token (parser->lexer);
+	      tree label = finish_bc_name (parser, tok->location, tok->u.value,
+					   true);
+	      cp_lexer_consume_token (parser->lexer);
+	      if (label && TREE_CODE (statement) == BREAK_STMT)
+		BREAK_NAME (statement) = label;
+	    }
 	  if (in_statement == IN_ITERATION_STMT)
 	    break_maybe_infinite_loop ();
 	  break;
 	case IN_OMP_BLOCK:
 	  error_at (token->location, "invalid exit from OpenMP structured block");
+	  in_statement = 0;
 	  break;
 	case IN_OMP_FOR:
 	  error_at (token->location, "break statement used with OpenMP for loop");
+	  in_statement = 0;
 	  break;
 	}
+      if (in_statement == 0 && cp_lexer_next_token_is (parser->lexer, CPP_NAME))
+	cp_lexer_consume_token (parser->lexer);
       cp_parser_require (parser, CPP_SEMICOLON, RT_SEMICOLON);
       break;
 
     case RID_CONTINUE:
-      switch (parser->in_statement & ~(IN_SWITCH_STMT | IN_IF_STMT))
+      in_statement
+	= parser->in_statement & ~(IN_SWITCH_STMT | IN_IF_STMT | IN_NAMED_STMT);
+      switch (in_statement)
 	{
 	case 0:
 	  error_at (token->location, "continue statement not within a loop");
@@ -17142,13 +17716,25 @@ cp_parser_jump_statement (cp_parser* parser, tree &std_attrs)
 	case IN_EXPANSION_STMT:
 	case IN_OMP_FOR:
 	  statement = finish_continue_stmt ();
+	  if (cp_lexer_next_token_is (parser->lexer, CPP_NAME))
+	    {
+	      cp_token *tok = cp_lexer_peek_token (parser->lexer);
+	      tree label = finish_bc_name (parser, tok->location, tok->u.value,
+					   false);
+	      cp_lexer_consume_token (parser->lexer);
+	      if (label)
+		CONTINUE_NAME (statement) = label;
+	    }
 	  break;
 	case IN_OMP_BLOCK:
 	  error_at (token->location, "invalid exit from OpenMP structured block");
+	  in_statement = 0;
 	  break;
 	default:
 	  gcc_unreachable ();
 	}
+      if (in_statement == 0 && cp_lexer_next_token_is (parser->lexer, CPP_NAME))
+	cp_lexer_consume_token (parser->lexer);
       cp_parser_require (parser, CPP_SEMICOLON, RT_SEMICOLON);
       break;
 
@@ -17853,7 +18439,8 @@ cp_parser_declaration (cp_parser* parser, tree prefix_attrs)
 		{
 		  gcc_assert (cp_lexer_next_token_is (parser->lexer,
 						      CPP_PRAGMA));
-		  cp_parser_pragma (parser, pragma_external, NULL);
+		  cp_parser_pragma (parser, pragma_external, NULL,
+				    void_list_node);
 		}
 	      cp_lexer_destroy (lexer);
 	    }
@@ -18049,7 +18636,7 @@ cp_parser_toplevel_declaration (cp_parser* parser)
        nested declaration cannot, so this is done here and not in
        cp_parser_declaration.  (A #pragma at block scope is
        handled in cp_parser_statement.)  */
-    cp_parser_pragma (parser, pragma_external, NULL);
+    cp_parser_pragma (parser, pragma_external, NULL, void_list_node);
   else
     /* Parse the declaration itself.  */
     cp_parser_declaration (parser, NULL_TREE);
@@ -22852,6 +23439,14 @@ cp_parser_type_specifier (cp_parser* parser,
 
      nested-name-specifier(opt) template-name
 
+   C++29 extension:
+
+   simple-type-specifier:
+     bit-precise-int-type-specifier
+
+   bit-precise-int-type-specifier:
+     _BitInt ( constant-expression )
+
    computed-type-specifier:
      decltype-specifier
      pack-index-specifier
@@ -22970,6 +23565,38 @@ cp_parser_simple_type_specifier (cp_parser* parser,
     case RID_VOID:
       type = void_type_node;
       break;
+    case RID_BITINT:
+      {
+	location_t loc = token->location;
+	if (cxx_dialect < cxx29 && pedantic)
+	  pedwarn (loc, OPT_Wc__29_extensions,
+		   "%<_BitInt%> only available with "
+		   "%<-std=c++2d%> or %<-std=gnu++2d%>");
+	/* Consume the `_BitInt' token.  */
+	cp_lexer_consume_token (parser->lexer);
+	matching_parens parens;
+	if (!parens.require_open (parser))
+	  return error_mark_node;
+        auto gr = make_temp_override (parser->greater_than_is_operator_p,
+				      true);
+	tree prec
+	  = cp_parser_constant_expression (parser,
+					   /*allow_non_constant_p=*/false,
+					   /*non_constant_p=*/nullptr,
+					   /*strict_p=*/true);
+	if (!parens.require_close (parser))
+	  cp_parser_skip_to_closing_parenthesis (parser, /*recovering=*/true,
+						 /*or_comma=*/false,
+						 /*consume_paren=*/true);
+	if (check_for_bare_parameter_packs (prec))
+	  prec = error_mark_node;
+	type = finish_bitint (loc, prec, false, tf_warning_or_error);
+	set_and_check_decl_spec_loc (decl_specs, ds_bitint, token);
+	if (decl_specs)
+	  cp_parser_set_decl_spec_type (decl_specs, type, token,
+					/*type_definition_p=*/false);
+	return type;
+      }
 
     case RID_AUTO:
       maybe_warn_cpp0x (CPP0X_AUTO);
@@ -26925,7 +27552,8 @@ cp_parser_declarator (cp_parser* parser,
   code = cp_parser_ptr_operator (parser,
 				 &class_type,
 				 &cv_quals,
-				 &std_attributes);
+				 &std_attributes,
+				 flags & CP_PARSER_FLAGS_IN_TRAILING_RETURN);
 
   /* If that worked, then we have a ptr-operator.  */
   if (cp_parser_parse_definitely (parser))
@@ -27129,7 +27757,6 @@ cp_parser_direct_declarator (cp_parser* parser,
 	      if (member_p || cp_parser_parse_definitely (parser))
 		{
 		  cp_cv_quals cv_quals;
-		  cp_virt_specifiers virt_specifiers;
 		  cp_ref_qualifier ref_qual;
 		  tree exception_specification;
 		  tree late_return;
@@ -27173,6 +27800,8 @@ cp_parser_direct_declarator (cp_parser* parser,
 
 		  attrs = cp_parser_std_attribute_spec_seq (parser);
 
+		  late_return = cp_parser_late_return_type_opt (parser);
+
 		  cp_omp_declare_simd_data odsd;
 		  if ((flag_openmp || flag_openmp_simd)
 		      && declarator
@@ -27183,25 +27812,41 @@ cp_parser_direct_declarator (cp_parser* parser,
 		      cp_parser_handle_directive_omp_attributes (parser, pa,
 								 &odsd, false);
 		    }
-
-		  /* In here, we handle cases where attribute is used after
-		     the function declaration.  For example:
-		     void func (int x) __attribute__((vector(..)));  */
-		  tree gnu_attrs = NULL_TREE;
-		  tree requires_clause = NULL_TREE;
-		  late_return
-		    = cp_parser_late_return_type_opt (parser, declarator,
-						      requires_clause, params);
-
+		  if (parser->omp_declare_simd
+		      && declarator && declarator->kind == cdk_id)
+		    declarator->attributes
+		      = (cp_parser_late_parsing_omp_declare_simd
+			 (parser, declarator->attributes, params));
+		  if (parser->oacc_routine
+		      && declarator && declarator->kind == cdk_id)
+		    declarator->attributes
+		      = (cp_parser_late_parsing_oacc_routine
+			 (parser, declarator->attributes));
 		  cp_finalize_omp_declare_simd (parser, &odsd);
 
-		  /* Parse the virt-specifier-seq.  */
-		  virt_specifiers = cp_parser_virt_specifier_seq_opt (parser);
-
+		  /* These do not apply to a trailing return type, only the
+		     primary function declarator.  Really they're not even in
+		     the declarator nonterminal (rather init-declarator
+		     /member-declarator/function-definition), but parsing them
+		     here keeps helps with function parameter scope and
+		     diagnostic quality.  Note that this will still attach
+		     these to the (non-trailing) return type of a function, and
+		     grokdeclarator will need to untangle that.  */
+		  tree requires_clause = NULL_TREE;
+		  cp_virt_specifiers virt_specifiers = VIRT_SPEC_UNSPECIFIED;
 		  tree contract_specifiers = NULL_TREE;
-		  if (flag_contracts)
-		    contract_specifiers
-		      = cp_parser_function_contract_specifier_seq (parser);
+		  if (!(flags & CP_PARSER_FLAGS_IN_TRAILING_RETURN))
+		    {
+		      requires_clause = cp_parser_requires_clause_opt (parser,
+								       false);
+
+		      virt_specifiers
+			= cp_parser_virt_specifier_seq_opt (parser);
+
+		      if (flag_contracts)
+			contract_specifiers
+			  = cp_parser_function_contract_specifier_seq (parser);
+		    }
 
 		  location_t parens_loc = make_location (parens_start,
 							 parens_start,
@@ -27219,7 +27864,6 @@ cp_parser_direct_declarator (cp_parser* parser,
 						     contract_specifiers,
 						     attrs,
 						     parens_loc);
-		  declarator->attributes = gnu_attrs;
 		  declarator->parameter_pack_p |= pack_expansion_p;
 		  /* Any subsequent parameter lists are to do with
 		     return type, so are not those of the declared
@@ -27701,7 +28345,8 @@ static enum tree_code
 cp_parser_ptr_operator (cp_parser* parser,
 			tree* type,
 			cp_cv_quals *cv_quals,
-			tree *attributes)
+			tree *attributes,
+			bool in_trailing_return/*=false*/)
 {
   enum tree_code code = ERROR_MARK;
   cp_token *token;
@@ -27741,6 +28386,11 @@ cp_parser_ptr_operator (cp_parser* parser,
       if (attributes != NULL)
 	*attributes = attrs;
     }
+  else if (in_trailing_return
+	   && cp_maybe_function_contract_specifier (parser))
+    /* If this is a function-contract-specifier in trailing return
+       type, we don't have a ptr-operator.  */
+    cp_parser_error (parser, "expected ptr-operator");
   else
     {
       /* Try the pointer-to-member case.  */
@@ -28076,38 +28726,17 @@ parsing_function_declarator ()
 
    -> trailing-type-specifier-seq abstract-declarator(opt)
 
-   Returns the type indicated by the type-id.
-
-   In addition to this, parse any queued up #pragma omp declare simd
-   clauses, and #pragma acc routine clauses.
-
-   QUALS is either a bitmask of cv_qualifiers or -1 for a non-member
-   function.  */
+   Returns the type indicated by the type-id.  */
 
 static tree
-cp_parser_late_return_type_opt (cp_parser *parser, cp_declarator *declarator,
-				tree &requires_clause, tree parms)
+cp_parser_late_return_type_opt (cp_parser *parser)
 {
   cp_token *token;
   tree type = NULL_TREE;
-  bool declare_simd_p = (parser->omp_declare_simd
-			 && declarator
-			 && declarator->kind == cdk_id);
-
-  bool oacc_routine_p = (parser->oacc_routine
-			 && declarator
-			 && declarator->kind == cdk_id);
 
   /* Peek at the next token.  */
   token = cp_lexer_peek_token (parser->lexer);
   /* A late-specified return type is indicated by an initial '->'. */
-  if (token->type != CPP_DEREF
-      && token->keyword != RID_REQUIRES
-      && !(token->type == CPP_NAME
-	   && token->u.value == ridpointers[RID_REQUIRES])
-      && !(declare_simd_p || oacc_routine_p))
-    return NULL_TREE;
-
   if (token->type == CPP_DEREF)
     {
       /* Consume the ->.  */
@@ -28135,19 +28764,6 @@ cp_parser_late_return_type_opt (cp_parser *parser, cp_declarator *declarator,
 
       type = cp_parser_trailing_type_id (parser);
     }
-
-  /* Function declarations may be followed by a trailing
-     requires-clause.  */
-  requires_clause = cp_parser_requires_clause_opt (parser, false);
-
-  if (declare_simd_p)
-    declarator->attributes
-      = cp_parser_late_parsing_omp_declare_simd (parser, declarator->attributes,
-						 parms);
-  if (oacc_routine_p)
-    declarator->attributes
-      = cp_parser_late_parsing_oacc_routine (parser,
-					     declarator->attributes);
 
   return type;
 }
@@ -28226,10 +28842,11 @@ cp_parser_type_id_1 (cp_parser *parser, cp_parser_flags flags,
   cp_declarator *abstract_declarator;
 
   /* Parse the type-specifier-seq.  */
-  cp_parser_type_specifier_seq (parser, flags,
-				/*is_declaration=*/false,
-				is_trailing_return,
-				&type_specifier_seq);
+  bool contract_seen
+    = cp_parser_type_specifier_seq (parser, flags,
+				    /*is_declaration=*/false,
+				    is_trailing_return,
+				    &type_specifier_seq);
   if (type_location)
     *type_location = type_specifier_seq.locations[ds_type_spec];
 
@@ -28246,19 +28863,27 @@ cp_parser_type_id_1 (cp_parser *parser, cp_parser_flags flags,
   if (type_specifier_seq.type == error_mark_node)
     return error_mark_node;
 
-  /* There might or might not be an abstract declarator.  */
-  cp_parser_parse_tentatively (parser);
-  /* Look for the declarator.  */
-  abstract_declarator
-    = cp_parser_declarator (parser, CP_PARSER_DECLARATOR_ABSTRACT,
-			    CP_PARSER_FLAGS_NONE, NULL,
-			    /*parenthesized_p=*/NULL,
-			    /*member_p=*/false,
-			    /*friend_p=*/false,
-			    /*static_p=*/false);
-  /* Check to see if there really was a declarator.  */
-  if (!cp_parser_parse_definitely (parser))
+  /* There might or might not be an abstract declarator.  Don't do this
+     if cp_parser_type_specifier_seq found function-contract-specifier.  */
+  if (contract_seen)
     abstract_declarator = nullptr;
+  else
+    {
+      cp_parser_parse_tentatively (parser);
+      /* Look for the declarator.  */
+      abstract_declarator
+	= cp_parser_declarator (parser, CP_PARSER_DECLARATOR_ABSTRACT,
+				is_trailing_return
+				? CP_PARSER_FLAGS_IN_TRAILING_RETURN
+				: CP_PARSER_FLAGS_NONE, NULL,
+				/*parenthesized_p=*/NULL,
+				/*member_p=*/false,
+				/*friend_p=*/false,
+				/*static_p=*/false);
+      /* Check to see if there really was a declarator.  */
+      if (!cp_parser_parse_definitely (parser))
+	abstract_declarator = nullptr;
+    }
 
   /* If we found * or & and similar after the type-specifier, it's not
      a type alias.  */
@@ -28387,9 +29012,12 @@ cp_parser_trailing_type_id (cp_parser *parser)
    If IS_TRAILING_RETURN is true, we are in a trailing-return-type,
    i.e. we've just seen "->".
 
-   Sets *TYPE_SPECIFIER_SEQ to represent the sequence.  */
+   Sets *TYPE_SPECIFIER_SEQ to represent the sequence.
 
-static void
+   Returns true if IS_TRAILING_RETURN and type-specifier-seq is
+   followed by function-contract-specifier.  */
+
+static bool
 cp_parser_type_specifier_seq (cp_parser* parser,
 			      cp_parser_flags flags,
 			      bool is_declaration,
@@ -28452,10 +29080,17 @@ cp_parser_type_specifier_seq (cp_parser* parser,
 	}
 
       /* We might have contract specifiers after a trailing return.  */
-      if (seen_type_specifier
+      if (flag_contracts
+	  && seen_type_specifier
 	  && is_trailing_return
+	  && (type_specifier_seq->type
+	      || decl_spec_seq_has_spec_p (type_specifier_seq, ds_long)
+	      || decl_spec_seq_has_spec_p (type_specifier_seq, ds_short)
+	      || decl_spec_seq_has_spec_p (type_specifier_seq, ds_unsigned)
+	      || decl_spec_seq_has_spec_p (type_specifier_seq, ds_signed)
+	      || decl_spec_seq_has_spec_p (type_specifier_seq, ds_complex))
 	  && cp_maybe_function_contract_specifier (parser))
-	break;
+	return true;
 
       /* record the token of the beginning of the type specifier seq,
          for error reporting purposes*/
@@ -28486,7 +29121,7 @@ cp_parser_type_specifier_seq (cp_parser* parser,
 	      parser->in_declarator_p = in_decl;
 
 	      type_specifier_seq->type = error_mark_node;
-	      return;
+	      return false;
 	    }
 	  /* If subsequent type-specifiers could not be found, the
 	     type-specifier-seq is complete.  */
@@ -28513,6 +29148,7 @@ cp_parser_type_specifier_seq (cp_parser* parser,
       if (is_declaration && !is_cv_qualifier)
 	flags |= CP_PARSER_FLAGS_NO_USER_DEFINED_TYPES;
     }
+  return false;
 }
 
 /* Return whether the function currently being declared has an associated
@@ -31369,7 +32005,8 @@ cp_parser_member_specification_opt (cp_parser* parser)
 	  /* Accept #pragmas at class scope.  */
 	  if (token->type == CPP_PRAGMA)
 	    {
-	      cp_parser_pragma (parser, pragma_member, NULL);
+	      cp_parser_pragma (parser, pragma_member, NULL,
+				void_list_node);
 	      break;
 	    }
 
@@ -34476,6 +35113,45 @@ cp_parser_late_contracts (cp_parser *parser, tree fndecl)
   update_fn_contract_specifiers (fndecl, contracts);
 }
 
+/* Parse assertion control specifier.
+
+  assertion-control-specifier :
+    < id-expression >  */
+
+static tree
+cp_parser_assertion_control_specifier (cp_parser *parser)
+{
+  cp_parser_require (parser, CPP_LESS, RT_LESS);
+  bool is_template;
+  location_t loc = cp_lexer_peek_token (parser->lexer)->location;
+  tree id = cp_parser_id_expression (parser,
+				     /*template_keyword_p=*/false,
+				     /*check_dependency_p=*/true,
+				     /*template_p=*/&is_template,
+				     /*declarator_p=*/false,
+				     /*optional_p=*/false);
+  if (identifier_p (id))
+    {
+      tree ambiguous_decls;
+      tree decl = cp_parser_lookup_name (parser, id, none_type, is_template,
+					 /*is_namespace=*/false,
+					 /*check_dependency=*/true,
+					 &ambiguous_decls, loc);
+      if (decl == error_mark_node
+	  && ambiguous_decls == NULL_TREE
+	  && parser->scope != error_mark_node)
+	cp_parser_name_lookup_error (parser, id, decl, NLE_NULL, loc);
+      else if (is_template && VAR_P (decl))
+	check_template_keyword (decl);
+      id = decl;
+    }
+  parser->scope = NULL_TREE;
+  parser->object_scope = NULL_TREE;
+  parser->qualifying_scope = NULL_TREE;
+  cp_parser_require_end_of_template_parameter_list (parser);
+  return id;
+}
+
 static tree
 cp_parser_contract_assert (cp_parser *parser, cp_token *token)
 {
@@ -34491,6 +35167,10 @@ cp_parser_contract_assert (cp_parser *parser, cp_token *token)
 
   token = cp_lexer_consume_token (parser->lexer);
   location_t loc = token->location;
+
+  tree enforced = NULL_TREE;
+  if (cp_lexer_next_token_is (parser->lexer, CPP_LESS))
+    enforced = cp_parser_assertion_control_specifier (parser);
 
   location_t attrs_loc = cp_lexer_peek_token (parser->lexer)->location;
   tree std_attrs = cp_parser_std_attribute_spec_seq (parser);
@@ -34520,8 +35200,8 @@ cp_parser_contract_assert (cp_parser *parser, cp_token *token)
   gcc_checking_assert (scope_chain && scope_chain->bindings
 		       && scope_chain->bindings->kind == sk_contract);
   /* Build the contract.  */
-  tree contract = grok_contract (cont_assert, /*mode*/NULL_TREE,
-			    /*result*/NULL_TREE, condition, loc);
+  tree contract = grok_contract (cont_assert, /*mode*/enforced,
+				 /*result*/NULL_TREE, condition, loc);
   processing_postcondition = old_pc;
   pop_bindings_and_leave_scope ();
 
@@ -34572,12 +35252,29 @@ cp_maybe_function_contract_specifier (cp_parser *parser)
   if (!contract_name)
     return NULL_TREE;
 
-  size_t n = 2;
+  bool has_control = false;
+  iloc_sentinel ils (input_location);
+  if (cp_lexer_nth_token_is (parser->lexer, 2, CPP_LESS))
+    {
+      has_control = true;
+      cp_parser_parse_tentatively (parser);
+      cp_lexer_consume_token (parser->lexer);
+      if (!cp_parser_skip_entire_template_parameter_list (parser))
+	contract_name = NULL_TREE;
+    }
+
+  size_t n = 2 - has_control;
   if (cp_nth_tokens_can_be_std_attribute_p (parser, n))
     n = cp_parser_skip_std_attribute_spec_seq (parser, n);
-  if (cp_lexer_nth_token_is (parser->lexer, n, CPP_OPEN_PAREN))
-    return contract_name;
-  return NULL_TREE;
+  if (!cp_lexer_nth_token_is (parser->lexer, n, CPP_OPEN_PAREN))
+    contract_name = NULL_TREE;
+  if (has_control)
+    {
+      if (cp_parser_error_occurred (parser))
+	contract_name = NULL_TREE;
+      cp_parser_abort_tentative_parse (parser);
+    }
+  return contract_name;
 }
 
 /* Parse a contract specifier.
@@ -34586,9 +35283,11 @@ cp_maybe_function_contract_specifier (cp_parser *parser)
     precondition-specifier
     postcondition-specifier
   precondition-specifier :
-    pre attribute-specifier-seqopt ( conditional-expression )
+    pre assertion-control-specifieropt attribute-specifier-seqopt
+      ( conditional-expression )
   postcondition-specifier :
-    post attribute-specifier-seqopt ( result-name-introduceropt conditional-expression )
+    post assertion-control-specifieropt attribute-specifier-seqopt
+      ( result-name-introduceropt conditional-expression )
   result-name-introducer :
     attributed-identifier :
 
@@ -34606,6 +35305,10 @@ cp_parser_function_contract_specifier (cp_parser *parser)
   cp_lexer_consume_token (parser->lexer);
   location_t loc = token->location;
   bool postcondition_p = id_equal (contract_name, "post");
+
+  tree enforced = NULL_TREE;
+  if (cp_lexer_next_token_is (parser->lexer, CPP_LESS))
+    enforced = cp_parser_assertion_control_specifier (parser);
 
   location_t attrs_loc = cp_lexer_peek_token (parser->lexer)->location;
   tree std_attrs = cp_parser_std_attribute_spec_seq (parser);
@@ -34664,7 +35367,7 @@ cp_parser_function_contract_specifier (cp_parser *parser)
       /* And its corresponding contract.  */
       if (identifier)
 	identifier.maybe_add_location_wrapper ();
-      contract = grok_contract (contract_name, /*mode*/NULL_TREE, identifier,
+      contract = grok_contract (contract_name, /*mode*/enforced, identifier,
 				condition, loc);
     }
   else
@@ -34691,7 +35394,7 @@ cp_parser_function_contract_specifier (cp_parser *parser)
 	}
       cp_expr condition = cp_parser_conditional_expression (parser);
       /* Build the contract.  */
-      contract = grok_contract (contract_name, /*mode*/NULL_TREE, result,
+      contract = grok_contract (contract_name, /*mode*/enforced, result,
 				condition, loc);
       if (identifier)
 	--processing_template_decl;
@@ -36066,7 +36769,9 @@ prefer_type_arg (tag_types tag_type)
 
    If AMBIGUOUS_DECLS is non-NULL, *AMBIGUOUS_DECLS is set to a
    TREE_LIST of candidates if name-lookup results in an ambiguity, and
-   NULL_TREE otherwise.  */
+   NULL_TREE otherwise.
+
+   If KEEP_USING is true, name lookup will preserve USING_DECLs.  */
 
 static cp_expr
 cp_parser_lookup_name (cp_parser *parser, tree name,
@@ -36075,10 +36780,17 @@ cp_parser_lookup_name (cp_parser *parser, tree name,
 		       bool is_namespace,
 		       bool check_dependency,
 		       tree *ambiguous_decls,
-		       location_t name_location)
+		       location_t name_location,
+		       bool keep_using/*=false*/)
 {
   tree decl;
   tree object_type = parser->context->object_type;
+  /* Prepare the want flags.  */
+  const auto want_using = (keep_using ? LOOK_want::KEEP_USING
+			   : LOOK_want::NORMAL);
+  const auto want = prefer_type_arg (tag_type) | want_using;
+  const auto want_ns = LOOK_want::NAMESPACE | want_using;
+  const auto want_type = LOOK_want::TYPE | want_using;
 
   /* Assume that the lookup will be unambiguous.  */
   if (ambiguous_decls)
@@ -36176,8 +36888,7 @@ cp_parser_lookup_name (cp_parser *parser, tree name,
 	     may be instantiated during name lookup.  In that case,
 	     errors may be issued.  Even if we rollback the current
 	     tentative parse, those errors are valid.  */
-	  decl = lookup_qualified_name (parser->scope, name,
-					prefer_type_arg (tag_type),
+	  decl = lookup_qualified_name (parser->scope, name, want,
 					/*complain=*/true);
 
 	  /* 3.4.3.1: In a lookup in which the constructor is an acceptable
@@ -36198,8 +36909,7 @@ cp_parser_lookup_name (cp_parser *parser, tree name,
 	      && DECL_SELF_REFERENCE_P (decl)
 	      && same_type_p (DECL_CONTEXT (decl), parser->scope))
 	    decl = lookup_qualified_name (parser->scope, ctor_identifier,
-					  prefer_type_arg (tag_type),
-					  /*complain=*/true);
+					  want, /*complain=*/true);
 
 	  if (pushed_scope)
 	    pop_scope (pushed_scope);
@@ -36258,7 +36968,7 @@ cp_parser_lookup_name (cp_parser *parser, tree name,
 	decl = lookup_member (object_type,
 			      name,
 			      /*protect=*/2,
-			      /*prefer_type=*/tag_type != none_type,
+			      want,
 			      tf_warning_or_error);
       else
 	decl = NULL_TREE;
@@ -36273,13 +36983,13 @@ cp_parser_lookup_name (cp_parser *parser, tree name,
       else if (!decl)
 	/* Look it up in the enclosing context.  DR 141: When looking for a
 	   template-name after -> or ., only consider class templates.  */
-	decl = lookup_name (name, is_namespace ? LOOK_want::NAMESPACE
+	decl = lookup_name (name, is_namespace ? want_ns
 			    /* DR 141: When looking in the
 			       current enclosing context for a
 			       template-name after -> or ., only
 			       consider class templates.  */
-			    : is_template ? LOOK_want::TYPE
-			    : prefer_type_arg (tag_type));
+			    : is_template ? want_type
+			    : want);
 
       /* If we did unqualified lookup of a dependent member-qualified name and
 	 found something, do we want to use it?  P1787 clarified that we need
@@ -36310,8 +37020,7 @@ cp_parser_lookup_name (cp_parser *parser, tree name,
     }
   else
     {
-      decl = lookup_name (name, is_namespace ? LOOK_want::NAMESPACE
-			  : prefer_type_arg (tag_type));
+      decl = lookup_name (name, is_namespace ? want_ns : want);
       parser->qualifying_scope = NULL_TREE;
       parser->object_scope = NULL_TREE;
     }
@@ -36916,6 +37625,8 @@ cp_parser_function_definition_after_declarator (cp_parser* parser,
   cp_binding_level* implicit_template_scope
     = parser->implicit_template_scope;
   parser->implicit_template_scope = 0;
+  auto oln = make_temp_override (parser->loop_names, NULL);
+  auto olnh = make_temp_override (parser->loop_names_hash, NULL);
 
   saved_in_function_body = parser->in_function_body;
   parser->in_function_body = true;
@@ -38497,6 +39208,7 @@ set_and_check_decl_spec_loc (cp_decl_specifier_seq *decl_specs,
 	    "__complex",
 	    "constinit",
 	    "consteval",
+	    "_BitInt",
 	    "this"
 	  };
 	  gcc_rich_location richloc (location);
@@ -38835,11 +39547,13 @@ cp_parser_skip_to_end_of_template_parameter_list (cp_parser* parser)
 
 	case CPP_OPEN_PAREN:
 	case CPP_OPEN_SQUARE:
+	case CPP_OPEN_SPLICE:
 	  ++nesting_depth;
 	  break;
 
 	case CPP_CLOSE_PAREN:
 	case CPP_CLOSE_SQUARE:
+	case CPP_CLOSE_SPLICE:
 	  if (nesting_depth-- == 0)
 	    return false;
 	  break;
@@ -40850,7 +41564,7 @@ cp_parser_objc_interstitial_code (cp_parser* parser)
     cp_parser_linkage_specification (parser, NULL_TREE);
   /* Handle #pragma, if any.  */
   else if (token->type == CPP_PRAGMA)
-    cp_parser_pragma (parser, pragma_objc_icode, NULL);
+    cp_parser_pragma (parser, pragma_objc_icode, NULL, void_list_node);
   /* Allow stray semicolons.  */
   else if (token->type == CPP_SEMICOLON)
     cp_lexer_consume_token (parser->lexer);
@@ -48192,11 +48906,155 @@ cp_parser_omp_structured_block (cp_parser *parser, bool *if_p)
 static void
 cp_parser_omp_allocate (cp_parser *parser, cp_token *pragma_tok)
 {
-  tree allocator = NULL_TREE;
-  tree alignment = NULL_TREE;
-  location_t loc = pragma_tok->location;
-  tree nl = cp_parser_omp_var_list (parser, OMP_CLAUSE_ALLOCATE, NULL_TREE);
+  tree nl = cp_parser_omp_var_list (parser, OMP_CLAUSE_ERROR, NULL_TREE);
 
+  /* Make diagnostics emit in forward order.  */
+  nl = nreverse (nl);
+
+  const tree directive_ctx = current_scope ();
+  {
+    auto var_is_in_scope = [&] (tree var_decl)
+      {
+	/* (OpenMP 6.0 311:11-12) An allocate directive must appear in the same
+	   scope as the declarations of each of its list items and must follow
+	   all such declarations.
+
+	   Note that it states declarations, not definitions, thus we can rely
+	   on VAR_DECL's CP_DECL_CONTEXT.  This will correctly reject an
+	   allocate directive applied to a definition in a different scope.  */
+	if (!DECL_DECLARES_FUNCTION_P (directive_ctx))
+	  return CP_DECL_CONTEXT (var_decl) == directive_ctx;
+	/* This is O(n^2), caching names during traversal might be better.  */
+	for (tree block_var = current_binding_level->names;
+	     block_var != NULL_TREE;
+	     block_var = DECL_CHAIN (block_var))
+	  if (block_var == var_decl)
+	    return true;
+	return false;
+      };
+    hash_map<tree, location_t> seen_args;
+    /* The head might have an error and need to be removed.  */
+    tree *chain = &nl;
+    for (tree node = nl; node != NULL_TREE; node = TREE_CHAIN (node))
+      {
+	const tree var = TREE_PURPOSE (node);
+	const tree arg_loc_wrapper = TREE_VALUE (node);
+	const location_t arg_loc = EXPR_LOCATION (arg_loc_wrapper);
+
+	gcc_assert (var && var != error_mark_node);
+	/* Diagnose duplicate vars passed to the allocate directive.  */
+	if (location_t const *const orig_loc = seen_args.get (var))
+	  {
+	    auto_diagnostic_group d;
+	    /* If we could just get the location of the comma a fixit
+	       hint would be viable here.  */
+	    error_at (arg_loc,
+		      "%qD already appeared as list item in this directive",
+		      var);
+	    inform (*orig_loc, "appeared first here");
+	    /* Remove the node.  */
+	    *chain = TREE_CHAIN (node);
+	    continue;
+	  }
+	seen_args.put (var, arg_loc);
+
+	/* Diagnose parameters passed to the allocate directive.  */
+	if (TREE_CODE (var) == PARM_DECL)
+	  {
+	    auto_diagnostic_group d;
+	    error_at (arg_loc,
+		      "function parameter %qD may not appear as list item in "
+		      "an %<allocate%> directive", var);
+	    inform (DECL_SOURCE_LOCATION (var),
+		    "parameter %qD declared here", var);
+	    /* Remove the node.  */
+	    *chain = TREE_CHAIN (node);
+	    continue;
+	  }
+
+	/* Do this before checking if the var was used in another allocate
+	   directive, as the latter diagnostic implies that removing the var
+	   from the previous directive would fix the problem.  */
+	if (!var_is_in_scope (var))
+	  {
+	    auto_diagnostic_group d;
+	    error_at (arg_loc,
+		      "%<allocate%> directive must be in the same scope as "
+		      "%qD", var);
+	    inform (DECL_SOURCE_LOCATION (var), "declared here");
+	    /* Remove the node.  */
+	    *chain = TREE_CHAIN (node);
+	    continue;
+	  }
+
+	tree attr = lookup_attribute ("omp allocate",
+				      DECL_ATTRIBUTES (var));
+	if (attr)
+	  {
+	    auto_diagnostic_group d;
+	    error_at (arg_loc,
+		      "%qD already appeared as list item in an "
+		      "%<allocate%> directive", var);
+	    const location_t old_arg_loc = [&] ()
+	      {
+		tree attr_value = TREE_VALUE (attr);
+		if (TREE_CODE (attr_value) == NOP_EXPR)
+		  return EXPR_LOCATION (attr_value);
+		/* If the previous directive that has this var as an arg was
+		   already finished by finish_omp_allocate, attr_value is a
+		   tree_list instead.  */
+		gcc_assert (TREE_CODE (attr_value) == TREE_LIST);
+		/* In this case the location wrapper is stored differently.  */
+		return EXPR_LOCATION (TREE_CHAIN (attr_value));
+	      } (); /* IILE.  */
+	    inform (old_arg_loc,
+		    "%qD previously appeared here", var);
+	    /* Remove the node.  */
+	    *chain = TREE_CHAIN (node);
+	  }
+	else
+	  {
+	    /* Mark the variable as having appeared in an allocate directive.
+	       Do this even if any of the clauses are dependent, we need to
+	       know this variable appeared in a directive before instantiation
+	       to emit correct diagnostics.  Stash the arg's location here for
+	       better diagnostics.
+
+	       There is a lot of subtle complexity here because the directive
+	       syntactically appears after the declarations of its arguments,
+	       so processing this directive only starts after the arguments
+	       have been processed.  This much is obvious, the issue is adding
+	       an attribute to each VAR_DECL after they have been processed is
+	       fairly intrusive, we need to take care to not break invariants
+	       that those processes set up.  In particular, attributes are
+	       ordered by dependency, dependent first, non-dependent after.
+	       There are parts of the compiler that expect this ordering.  If
+	       we naively chain the "omp allocate" attr to the front it will
+	       effectively shadow dependent attributes, and if we chain it to
+	       the end we will overwrite data in non-dependent attributes.
+	       The solution is to chain it after the last dependent attribute,
+	       this is still fairly brittle but that is the consequence of this
+	       feature.  */
+	    {
+	      tree *const attr_chain = [&] ()
+		{
+		  tree *p = &DECL_ATTRIBUTES (var);
+		  while (*p != NULL_TREE && ATTR_IS_DEPENDENT (*p))
+		    p = &TREE_CHAIN (*p);
+		  return p;
+		} (); /* IILE.  */
+	      *attr_chain = tree_cons (get_identifier ("omp allocate"),
+				       arg_loc_wrapper,
+				       *attr_chain);
+	    }
+	    /* Keep the node.  */
+	    chain = &TREE_CHAIN (node);
+	  }
+      }
+  }
+
+  cp_expr allocator = NULL_TREE;
+  cp_expr alignment = NULL_TREE;
   do
     {
       if (cp_lexer_next_token_is (parser->lexer, CPP_COMMA)
@@ -48217,70 +49075,34 @@ cp_parser_omp_allocate (cp_parser *parser, cp_token *pragma_tok)
 	}
       if (!parens.require_open (parser))
 	break;
-      tree expr = cp_parser_assignment_expression (parser);
+      cp_expr expr = cp_parser_assignment_expression (parser);
+      expr.maybe_add_location_wrapper ();
       if (p[2] == 'i' && alignment)
 	{
 	  error_at (cloc, "too many %qs clauses", "align");
 	  break;
 	}
       else if (p[2] == 'i')
-	{
-	  if (expr != error_mark_node)
-	    alignment = expr;
-	  /* FIXME: Remove when adding check to semantics.cc; cf FIXME below. */
-	  if (alignment
-	      && !type_dependent_expression_p (alignment)
-	      && !INTEGRAL_TYPE_P (TREE_TYPE (alignment)))
-	    {
-	      error_at (cloc, "%<align%> clause argument needs to be "
-			      "positive constant power of two integer "
-			      "expression");
-	      alignment = NULL_TREE;
-	    }
-	  else if (alignment)
-	    {
-	      alignment = mark_rvalue_use (alignment);
-	      if (!processing_template_decl)
-		{
-		  alignment = maybe_constant_value (alignment);
-		  if (TREE_CODE (alignment) != INTEGER_CST
-		      || !tree_fits_uhwi_p (alignment)
-		      || !integer_pow2p (alignment))
-		    {
-		      error_at (cloc, "%<align%> clause argument needs to be "
-				      "positive constant power of two integer "
-				      "expression");
-		      alignment = NULL_TREE;
-		    }
-		}
-	    }
-	}
+	alignment = expr;
       else if (allocator)
 	{
 	  error_at (cloc, "too many %qs clauses", "allocator");
 	  break;
 	}
       else
-	{
-	  if (expr != error_mark_node)
-	    allocator = expr;
-	}
+	allocator = expr;
       parens.require_close (parser);
     } while (true);
   cp_parser_require_pragma_eol (parser, pragma_tok);
 
-  if (allocator || alignment)
-    for (tree c = nl; c != NULL_TREE; c = OMP_CLAUSE_CHAIN (c))
-      {
-	OMP_CLAUSE_ALLOCATE_ALLOCATOR (c) = allocator;
-	OMP_CLAUSE_ALLOCATE_ALIGN (c) = alignment;
-      }
+  /* We can still diagnose some things about allocator/alignment even if nl
+     is NULL_TREE.  */
 
-  /* FIXME: When implementing properly, delete the align/allocate expr error
-     check above and add one in semantics.cc (to properly handle templates).
-     Base this on the allocator/align modifiers check for the 'allocate' clause
-     in semantics.cc's finish_omp_clauses.  */
-  sorry_at (loc, "%<#pragma omp allocate%> not yet supported");
+  finish_omp_allocate (pragma_tok->location,
+		       nl,
+		       allocator,
+		       alignment,
+		       directive_ctx);
 }
 
 /* OpenMP 2.5:
@@ -50546,7 +51368,7 @@ cp_parser_omp_loop_nest (cp_parser *parser, bool *if_p)
 	    }
 	  break;
 	default:
-	  cp_parser_pragma (parser, pragma_stmt, NULL);
+	  cp_parser_pragma (parser, pragma_stmt, NULL, void_list_node);
 	  break;
 	}
       if (transform == NULL_TREE)
@@ -53874,7 +54696,7 @@ cp_parser_omp_declare_simd (cp_parser *parser, cp_token *pragma_tok,
   if (first_p)
     {
       while (cp_lexer_next_token_is (parser->lexer, CPP_PRAGMA))
-	cp_parser_pragma (parser, context, NULL);
+	cp_parser_pragma (parser, context, NULL, void_list_node);
       switch (context)
 	{
 	case pragma_external:
@@ -55231,7 +56053,7 @@ cp_maybe_parse_omp_decl (tree decl, tree d)
   /* Move the current source position to that of the first token in the
      new lexer.  */
   cp_lexer_set_source_position_from_token (lexer->next_token);
-  cp_parser_pragma (parser, pragma_external, NULL);
+  cp_parser_pragma (parser, pragma_external, NULL, void_list_node);
 
   return true;
 }
@@ -56109,7 +56931,7 @@ cp_parser_omp_metadirective (cp_parser *parser, cp_token *pragma_tok,
       tree directive = push_stmt_list ();
       tree directive_stmt = begin_compound_stmt (0);
 
-      cp_parser_pragma (parser, pragma_compound, if_p);
+      cp_parser_pragma (parser, pragma_compound, if_p, void_list_node);
       finish_compound_stmt (directive_stmt);
       directive = pop_stmt_list (directive);
 
@@ -57591,9 +58413,6 @@ cp_parser_omp_construct (cp_parser *parser, cp_token *pragma_tok, bool *if_p)
     case PRAGMA_OACC_WAIT:
       stmt = cp_parser_oacc_wait (parser, pragma_tok);
       break;
-    case PRAGMA_OMP_ALLOCATE:
-      cp_parser_omp_allocate (parser, pragma_tok);
-      return;
     case PRAGMA_OMP_ATOMIC:
       cp_parser_omp_atomic (parser, pragma_tok, false);
       return;
@@ -58056,7 +58875,8 @@ cp_parser_pragma_novector (cp_parser *parser, cp_token *pragma_tok)
    regular lexer.  */
 
 static bool
-cp_parser_pragma (cp_parser *parser, enum pragma_context context, bool *if_p)
+cp_parser_pragma (cp_parser *parser, enum pragma_context context, bool *if_p,
+		  tree before_labels)
 {
   cp_token *pragma_tok;
   unsigned int id;
@@ -58303,7 +59123,9 @@ cp_parser_pragma (cp_parser *parser, enum pragma_context context, bool *if_p)
       cp_parser_omp_construct (parser, pragma_tok, if_p);
       return true;
     case PRAGMA_OMP_ALLOCATE:
+      /* The allocate directive is not a construct.  */
       cp_parser_omp_allocate (parser, pragma_tok);
+      /* EOL is handled in cp_parser_omp_allocate, don't break.  */
       return false;
     case PRAGMA_OACC_ATOMIC:
     case PRAGMA_OACC_CACHE:
@@ -58490,7 +59312,8 @@ cp_parser_pragma (cp_parser *parser, enum pragma_context context, bool *if_p)
 	    cp_parser_error (parser, "for, while or do statement expected");
 	    return false;
 	  }
-	cp_parser_iteration_statement (parser, if_p, ivdep, unroll, novector);
+	cp_parser_iteration_statement (parser, if_p, ivdep, unroll, novector,
+				       before_labels);
 	return true;
       }
 

@@ -346,16 +346,6 @@
    (V16HI "exp_8")
    (V32QI "exp_16")])
 
-
-;; This attribute is used to form an immediate operand constraint using
-;; "const_<bitimm256>_operand".
-(define_mode_attr bitimm256
-  [(V32QI "uimm3")
-   (V16HI  "uimm4")
-   (V8SI  "uimm5")
-   (V4DI  "uimm6")])
-
-
 ;; Half modes of all LASX vector modes, in lower-case.
 (define_mode_attr lasxhalf [(V32QI "v16qi")  (V16HI "v8hi")
              (V8SI "v4si")  (V4DI  "v2di")
@@ -573,7 +563,16 @@
 	    (match_operand:V4DI 1 "register_operand" "f")
 	    (parallel [(match_operand 2 "const_0_to_3_operand" "")]))))]
   "ISA_HAS_LASX"
-  "xvpickve2gr.d<u>\t%0,%u1,%2"
+{
+  HOST_WIDE_INT val = INTVAL (operands[2]);
+
+  if (val == 0)
+    return "movfr2gr.d\t%0,%1";
+  else if (val == 1)
+    return "vpickve2gr.d\t%0,%w1,%2";
+
+  return "xvpickve2gr.d<u>\t%0,%u1,%2";
+}
   [(set_attr "type" "simd_copy")
    (set_attr "mode" "V4DI")])
 
@@ -1156,7 +1155,7 @@
 (define_insn "lasx_xvbitclri_<lasxfmt>"
   [(set (match_operand:ILASX 0 "register_operand" "=f")
 	(unspec:ILASX [(match_operand:ILASX 1 "register_operand" "f")
-		       (match_operand 2 "const_<bitimm256>_operand" "")]
+		       (match_operand 2 "const_<bitimm>_operand" "")]
 		      UNSPEC_LASX_XVBITCLRI))]
   "ISA_HAS_LASX"
   "xvbitclri.<lasxfmt>\t%u0,%u1,%2"
@@ -1176,7 +1175,7 @@
 (define_insn "lasx_xvbitrevi_<lasxfmt>"
   [(set (match_operand:ILASX 0 "register_operand" "=f")
 	(unspec:ILASX [(match_operand:ILASX 1 "register_operand" "f")
-		       (match_operand 2 "const_<bitimm256>_operand" "")]
+		       (match_operand 2 "const_<bitimm>_operand" "")]
 		     UNSPEC_LASX_XVBITREVI))]
   "ISA_HAS_LASX"
   "xvbitrevi.<lasxfmt>\t%u0,%u1,%2"
@@ -1220,7 +1219,7 @@
 (define_insn "lasx_xvbitseti_<lasxfmt>"
   [(set (match_operand:ILASX 0 "register_operand" "=f")
 	(unspec:ILASX [(match_operand:ILASX 1 "register_operand" "f")
-		       (match_operand 2 "const_<bitimm256>_operand" "")]
+		       (match_operand 2 "const_<bitimm>_operand" "")]
 		      UNSPEC_LASX_XVBITSETI))]
   "ISA_HAS_LASX"
   "xvbitseti.<lasxfmt>\t%u0,%u1,%2"
@@ -2000,7 +1999,7 @@
 (define_insn "lasx_xvsat_s_<lasxfmt>"
   [(set (match_operand:ILASX 0 "register_operand" "=f")
 	(unspec:ILASX [(match_operand:ILASX 1 "register_operand" "f")
-		      (match_operand 2 "const_<bitimm256>_operand" "")]
+		      (match_operand 2 "const_<bitimm>_operand" "")]
 		     UNSPEC_LASX_XVSAT_S))]
   "ISA_HAS_LASX"
   "xvsat.<lasxfmt>\t%u0,%u1,%2"
@@ -2010,7 +2009,7 @@
 (define_insn "lasx_xvsat_u_<lasxfmt_u>"
   [(set (match_operand:ILASX 0 "register_operand" "=f")
 	(unspec:ILASX [(match_operand:ILASX 1 "register_operand" "f")
-		       (match_operand 2 "const_<bitimm256>_operand" "")]
+		       (match_operand 2 "const_<bitimm>_operand" "")]
 		      UNSPEC_LASX_XVSAT_U))]
   "ISA_HAS_LASX"
   "xvsat.<lasxfmt_u>\t%u0,%u1,%2"
@@ -2077,7 +2076,7 @@
   [(set_attr "type" "simd_shift")
    (set_attr "mode" "<MODE>")])
 
-(define_insn "lasx_xvssub_s_<lasxfmt>"
+(define_insn "sssub<mode>3"
   [(set (match_operand:ILASX 0 "register_operand" "=f")
 	(ss_minus:ILASX (match_operand:ILASX 1 "register_operand" "f")
 		       (match_operand:ILASX 2 "register_operand" "f")))]
@@ -2086,7 +2085,7 @@
   [(set_attr "type" "simd_int_arith")
    (set_attr "mode" "<MODE>")])
 
-(define_insn "lasx_xvssub_u_<lasxfmt_u>"
+(define_insn "ussub<mode>3"
   [(set (match_operand:ILASX 0 "register_operand" "=f")
 	(us_minus:ILASX (match_operand:ILASX 1 "register_operand" "f")
 		       (match_operand:ILASX 2 "register_operand" "f")))]
@@ -2512,7 +2511,7 @@
 (define_insn "lasx_xvsllwil_s_<dlasxfmt>_<lasxfmt>"
   [(set (match_operand:<VDMODE256> 0 "register_operand" "=f")
 	(unspec:<VDMODE256> [(match_operand:ILASX_WHB 1 "register_operand" "f")
-			     (match_operand 2 "const_<bitimm256>_operand" "")]
+			     (match_operand 2 "const_<bitimm>_operand" "")]
 			    UNSPEC_LASX_XVSLLWIL_S))]
   "ISA_HAS_LASX"
   "xvsllwil.<dlasxfmt>.<lasxfmt>\t%u0,%u1,%2"
@@ -2522,7 +2521,7 @@
 (define_insn "lasx_xvsllwil_u_<dlasxfmt_u>_<lasxfmt_u>"
   [(set (match_operand:<VDMODE256> 0 "register_operand" "=f")
 	(unspec:<VDMODE256> [(match_operand:ILASX_WHB 1 "register_operand" "f")
-			     (match_operand 2 "const_<bitimm256>_operand" "")]
+			     (match_operand 2 "const_<bitimm>_operand" "")]
 			    UNSPEC_LASX_XVSLLWIL_U))]
   "ISA_HAS_LASX"
   "xvsllwil.<dlasxfmt_u>.<lasxfmt_u>\t%u0,%u1,%2"
@@ -3109,17 +3108,45 @@
   [(set_attr "type" "simd_splat")
    (set_attr "mode" "<MODE>")])
 
-(define_insn "lasx_xvpickve2gr_w<u>"
+(define_insn "lasx_xvpickve2gr_wu"
   [(set (match_operand:SI 0 "register_operand" "=r")
-	(any_extend:SI
+	(zero_extend:SI
 	  (vec_select:SI
 	    (match_operand:V8SI 1 "register_operand" "f")
 	    (parallel [(match_operand 2 "const_0_to_7_operand" "")]))))]
   "ISA_HAS_LASX"
-  "xvpickve2gr.w<u>\t%0,%u1,%2"
+{
+  HOST_WIDE_INT val = INTVAL (operands[2]);
+
+  if (val <= 3)
+    return "vpickve2gr.wu\t%0,%w1,%2";
+
+  return "xvpickve2gr.wu\t%0,%u1,%2";
+}
   [(set_attr "type" "simd_copy")
    (set_attr "mode" "V8SI")])
 
+(define_insn "lasx_xvpickve2gr_w"
+  [(set (match_operand:SI 0 "register_operand" "=r")
+       (sign_extend:SI
+	 (vec_select:SI
+	   (match_operand:V8SI 1 "register_operand" "f")
+	   (parallel [(match_operand 2 "const_0_to_7_operand" "")]))))]
+  "ISA_HAS_LASX"
+{
+  HOST_WIDE_INT val = INTVAL (operands[2]);
+
+  if (val == 0)
+    return "movfr2gr.s\t%0,%1";
+  else if (val == 1)
+    return "movfrh2gr.s\t%0,%1";
+  else if (val == 2 || val == 3)
+    return "vpickve2gr.w\t%0,%w1,%2";
+
+  return "xvpickve2gr.w\t%0,%u1,%2";
+}
+  [(set_attr "type" "simd_copy")
+   (set_attr "mode" "V8SI")])
 
 (define_insn "lasx_xvmskgez_b"
   [(set (match_operand:V32QI 0 "register_operand" "=f")
@@ -3570,9 +3597,9 @@
    (const_int zero_one)]
   "ISA_HAS_LASX"
 {
-  rtx (*fn_even) (rtx, rtx, rtx) =
+rtx_insn *(*fn_even) (rtx, rtx, rtx) =
 gen_lasx_xv<optab>wev_<dlasxfmt>_<lasxfmt><u>;
-  rtx (*fn_odd) (rtx, rtx, rtx) =
+rtx_insn *(*fn_odd) (rtx, rtx, rtx) =
 gen_lasx_xv<optab>wod_<dlasxfmt>_<lasxfmt><u>;
   loongarch_expand_vec_widen_hilo (operands[0], operands[1], operands[2],
                         <zero_one>, fn_even, fn_odd);
@@ -3587,9 +3614,9 @@ gen_lasx_xv<optab>wod_<dlasxfmt>_<lasxfmt><u>;
    (const_int zero_one)]
   "ISA_HAS_LASX"
 {
-  rtx (*fn_even) (rtx, rtx, rtx) =
+rtx_insn *(*fn_even) (rtx, rtx, rtx) =
 gen_lasx_xvmulwev_<dlasxfmt>_<lasxfmt><u>;
-  rtx (*fn_odd) (rtx, rtx, rtx) =
+rtx_insn *(*fn_odd) (rtx, rtx, rtx) =
 gen_lasx_xvmulwod_<dlasxfmt>_<lasxfmt><u>;
   loongarch_expand_vec_widen_hilo (operands[0], operands[1], operands[2],
                         <zero_one>, fn_even, fn_odd);

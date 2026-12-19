@@ -719,17 +719,6 @@ scev_dfs::add_to_evolution_1 (tree chrec_before, tree to_add, gimple *at_stmt)
 	  to_add = chrec_convert (type, to_add, at_stmt);
 	  right = chrec_convert_rhs (type, right, at_stmt);
 	  right = chrec_fold_plus (chrec_type (right), right, to_add);
-	  /* When we have an evolution in a non-wrapping type and
-	     in the process of accumulating CHREC_RIGHT there was
-	     overflow this indicates in the association that happened
-	     in building the CHREC clearly involved UB.  Avoid this.
-	     In building a CHREC we basically turn (a + INCR1) + INCR2
-	     into a + (INCR1 + INCR2) which is not always valid.
-	     Note this check only catches few invalid cases.  */
-	  if ((INTEGRAL_TYPE_P (type) && ! TYPE_OVERFLOW_WRAPS (type))
-	      && TREE_CODE (right) == INTEGER_CST
-	      && TREE_OVERFLOW (right))
-	    return chrec_dont_know;
 	  return build_polynomial_chrec (var, left, right);
 	}
       else
@@ -1222,24 +1211,25 @@ scev_dfs::follow_ssa_edge_expr (gimple *at_stmt, tree expr,
       /* At this level of abstraction, the program is just a set
 	 of GIMPLE_ASSIGNs and PHI_NODEs.  In principle there is no
 	 other def to be handled.  */
-      if (!is_gimple_assign (def))
+      gassign *assign = dyn_cast<gassign *> (def);
+      if (!assign)
 	return t_false;
 
-      code = gimple_assign_rhs_code (def);
+      code = gimple_assign_rhs_code (assign);
       switch (get_gimple_rhs_class (code))
 	{
 	case GIMPLE_BINARY_RHS:
-	  rhs0 = gimple_assign_rhs1 (def);
-	  rhs1 = gimple_assign_rhs2 (def);
+	  rhs0 = gimple_assign_rhs1 (assign);
+	  rhs1 = gimple_assign_rhs2 (assign);
 	  break;
 	case GIMPLE_UNARY_RHS:
 	case GIMPLE_SINGLE_RHS:
-	  rhs0 = gimple_assign_rhs1 (def);
+	  rhs0 = gimple_assign_rhs1 (assign);
 	  break;
 	default:
 	  return t_false;
 	}
-      type = TREE_TYPE (gimple_assign_lhs (def));
+      type = TREE_TYPE (gimple_assign_lhs (assign));
       at_stmt = def;
     }
   else
@@ -1424,7 +1414,7 @@ simplify_peeled_chrec (class loop *loop, tree arg, tree init_cond,
 {
   aff_tree aff1, aff2;
   tree ev, left, right, type, step_val;
-  hash_map<tree, name_expansion *> *peeled_chrec_map = NULL;
+  name_expansion_cache_t peeled_chrec_map = NULL;
 
   tree local_nowrap_bound = NULL_TREE;
   tree *bound = nullptr;
@@ -3349,13 +3339,18 @@ derive_simple_iv_with_niters (tree ev, tree *niters)
   if (TYPE_PRECISION (inner_type) >= TYPE_PRECISION (type))
     return ev;
 
+  int inner_sign = tree_int_cst_sign_bit (step);
+  tree inner_sign_type = signed_or_unsigned_type_for (!inner_sign, inner_type);
+
   /* Type conversion in "(type) {inner_base, inner_step}_loop" can be
      folded only if inner iv won't overflow.  We compute the maximum
      number the inner iv can iterate before overflowing and return the
      simplified affine iv.  */
   ev = build_polynomial_chrec (CHREC_VARIABLE (inner_ev),
 			       fold_convert (type, init),
-			       fold_convert (type, step));
+			       fold_convert (type,
+					     fold_convert (inner_sign_type,
+							   step)));
   *niters = get_niter_type_bound (inner_type, init, step);
   return ev;
 }
@@ -3942,9 +3937,8 @@ analyze_and_compute_bitop_with_inv_effect (class loop* loop, tree phidef,
     phidef = op0 & op1
     if op0 is an invariant, it could change to
     phidef = op0 & inv.  */
-  gimple *def;
-  def = SSA_NAME_DEF_STMT (phidef);
-  if (!(is_gimple_assign (def)
+  auto def = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (phidef));
+  if (!(def
       && ((code = gimple_assign_rhs_code (def)), true)
       && (code == BIT_AND_EXPR || code == BIT_IOR_EXPR
 	  || code == BIT_XOR_EXPR)))
@@ -4138,7 +4132,8 @@ final_value_replacement_loop (class loop *loop)
 	 expressible, but in fact final value of RES can be replaced by
 	 RES & CONSTANT where CONSTANT all ones with bit {0,3,6,9,... ,63}
 	 being cleared, similar for BIT_IOR_EXPR/BIT_XOR_EXPR.  */
-      else if (tree_fits_uhwi_p (niter)
+      else if (integer_zerop (niter_desc.may_be_zero)
+	       && tree_fits_uhwi_p (niter)
 	       && (niter_num = tree_to_uhwi (niter)) != 0
 	       && niter_num < TYPE_PRECISION (TREE_TYPE (phidef))
 	       && (bit_def

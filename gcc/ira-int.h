@@ -124,6 +124,13 @@ struct ira_loop_tree_node
      (defined only for the pressure classes).  */
   int reg_pressure[N_REG_CLASSES];
 
+  /* Maximal number of registers of given register class needed by the
+     pseudos living through one call inside the loop, counting only
+     calls that clobber a register of the class (defined only for the
+     pressure classes).  Unlike REG_PRESSURE it does not include the
+     subloops until they are marked for removal.  */
+  int call_crossing_pressure[N_REG_CLASSES];
+
   /* Numbers of allocnos referred or living in the loop node (except
      for its subloops).  */
   bitmap all_allocnos;
@@ -171,6 +178,10 @@ extern ira_loop_tree_node_t ira_bb_nodes;
 /* All nodes representing loops are referred through the following
    array.  */
 extern ira_loop_tree_node_t ira_loop_nodes;
+
+/* True if the target can keep a loop of the current function with low
+   register pressure as a region (see flatten_cost_keep_p).  */
+extern bool ira_flatten_cost_p;
 
 /* Two access macros to the nodes representing loops.  */
 #if defined ENABLE_IRA_CHECKING && (GCC_VERSION >= 2007)
@@ -269,14 +280,19 @@ struct ira_object
    another allocno.  */
 struct ira_dependent_filter
 {
-  /* Filter ID and MODE of this (dependent) op.  */
+  /* Filter ID, MODE, SUBREG_BYTE, AND SUBREG_MODE of this (dependent) op.  */
   int id;
   machine_mode mode : MACHINE_MODE_BITSIZE;
+  poly_int64 subreg_byte;
+  machine_mode subreg_mode;
 
-  /* Allocno, hard regno and mode of the referenced op.  */
+  /* Allocno, hard regno, mode and subreg_byte as well as subreg_mode of the
+     referenced op.  */
   ira_allocno_t ref_allocno;
   unsigned int ref_hard_regno;
   machine_mode ref_mode : MACHINE_MODE_BITSIZE;
+  poly_int64 ref_subreg_byte;
+  machine_mode ref_subreg_mode;
 
   struct ira_dependent_filter *next;
 };
@@ -1102,8 +1118,9 @@ extern void ira_finish_allocno_live_ranges (void);
 extern void ira_implicitly_set_insn_hard_regs (HARD_REG_SET *,
 					       alternative_mask);
 extern void ira_add_dependent_filter (ira_allocno_t, int,
-				      machine_mode, ira_allocno_t,
-				      unsigned int, machine_mode);
+				      machine_mode, poly_int64, machine_mode,
+				      ira_allocno_t, unsigned int,
+				      machine_mode, poly_int64, machine_mode);
 
 /* ira-conflicts.cc */
 extern void ira_debug_conflicts (bool);

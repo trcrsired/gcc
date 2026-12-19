@@ -136,7 +136,7 @@ team_malloc (size_t size)
        : "=v"(result) : "v"(TEAM_ARENA_FREE), "v"(size), "e"(1L) : "memory");
 
   /* Handle OOM.  */
-  if (result + size > *(void * __lds *)TEAM_ARENA_END)
+  if ((void *) ((char *) result + size) > *(void * __lds *)TEAM_ARENA_END)
     {
       /* While this is experimental, let's make sure we know when OOM
 	 happens.  */
@@ -153,7 +153,7 @@ team_malloc (size_t size)
 static inline void * __attribute__((malloc))
 team_malloc_cleared (size_t size)
 {
-  char *result = team_malloc (size);
+  void *result = team_malloc (size);
 
   /* Clear the allocated memory.  */
   __builtin_memset (result, 0, size);
@@ -506,7 +506,7 @@ struct gomp_team_state
 
 struct target_mem_desc;
 
-enum gomp_icvs
+enum gomp_icvs : uint8_t
 {
    GOMP_ICV_NTEAMS = 1,
    GOMP_ICV_SCHEDULE = 2,
@@ -1090,7 +1090,7 @@ static inline struct gomp_thread *gomp_thread (void)
 extern pthread_key_t gomp_tls_key;
 static inline struct gomp_thread *gomp_thread (void)
 {
-  return pthread_getspecific (gomp_tls_key);
+  return (struct gomp_thread *) pthread_getspecific (gomp_tls_key);
 }
 #endif
 
@@ -1146,7 +1146,8 @@ extern void gomp_display_string (char *, size_t, size_t *, const char *,
 #ifdef LIBGOMP_USE_PTHREADS
 typedef pthread_t gomp_thread_handle;
 #else
-typedef struct {} gomp_thread_handle;
+/* Placeholder; not meaningful for '!LIBGOMP_USE_PTHREADS'.  */
+typedef int gomp_thread_handle;
 #endif
 extern size_t gomp_display_affinity (char *, size_t, const char *,
 				     gomp_thread_handle,
@@ -1595,7 +1596,8 @@ struct gomp_device_descr
    ALLOC. */
 #define gomp_offload_session_new(devicep, alloc)		\
   ({								\
-    void *session = alloc (devicep->session.size);	\
+    struct gomp_offload_session *session			\
+      = (struct gomp_offload_session *) alloc (devicep->session.size); \
     devicep->session.start_func (session, devicep->target_id);	\
     session;							\
   })
@@ -1814,7 +1816,7 @@ gomp_thread_to_pthread_t (struct gomp_thread *thr)
 static inline gomp_thread_handle
 gomp_thread_self (void)
 {
-  return (gomp_thread_handle) {};
+  return 0;
 }
 
 static inline gomp_thread_handle

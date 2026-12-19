@@ -162,7 +162,7 @@ record_loop_dependence (class loop *loop, im_mem_ref *ref,
 			dep_kind kind, dep_state state)
 {
   gcc_assert (state != dep_unknown);
-  unsigned bit = 6 * loop->num + kind * 2 + state == dep_dependent ? 1 : 0;
+  unsigned bit = 6 * loop->num + kind * 2 + (state == dep_dependent);
   bitmap_set_bit (&ref->dep_loop, bit);
 }
 
@@ -262,7 +262,7 @@ static struct
   vec<bitmap_head> all_refs_stored_in_loop;
 
   /* Cache for expanding memory addresses.  */
-  hash_map<tree, name_expansion *> *ttae_cache;
+  name_expansion_cache_t ttae_cache;
 } memory_accesses;
 
 /* Obstack for the bitmaps in the above data structures.  */
@@ -399,8 +399,8 @@ movement_possibility_1 (gimple *stmt)
       ret = MOVE_PRESERVE_EXECUTION;
       lhs = gimple_call_lhs (stmt);
     }
-  else if (is_gimple_assign (stmt))
-    lhs = gimple_assign_lhs (stmt);
+  else if (auto assign = dyn_cast<gassign *> (stmt))
+    lhs = gimple_assign_lhs (assign);
   else
     return MOVE_IMPOSSIBLE;
 
@@ -646,10 +646,11 @@ stmt_cost (gimple *stmt)
   if (gimple_references_memory_p (stmt))
     return LIM_EXPENSIVE;
 
-  if (gimple_code (stmt) != GIMPLE_ASSIGN)
+  auto assign = dyn_cast<gassign *> (stmt);
+  if (!assign)
     return 1;
 
-  enum tree_code code = gimple_assign_rhs_code (stmt);
+  enum tree_code code = gimple_assign_rhs_code (assign);
   switch (code)
     {
     case MULT_EXPR:
@@ -686,7 +687,7 @@ stmt_cost (gimple *stmt)
     case CONSTRUCTOR:
       /* Make vector construction cost proportional to the number
          of elements.  */
-      return CONSTRUCTOR_NELTS (gimple_assign_rhs1 (stmt));
+      return CONSTRUCTOR_NELTS (gimple_assign_rhs1 (assign));
 
     case SSA_NAME:
     case PAREN_EXPR:
@@ -789,7 +790,8 @@ extract_true_false_args_from_phi (basic_block dom, gphi *phi,
 static bool
 shift_needs_mask_p (gimple *stmt, class loop *loop)
 {
-  if (!gimple_needing_rewrite_undefined (stmt, true))
+  if (!is_gimple_assign (stmt)
+      || !gimple_needing_rewrite_undefined (stmt, true))
     return false;
   enum tree_code code = gimple_assign_rhs_code (stmt);
   if ((code != LSHIFT_EXPR
@@ -1050,7 +1052,7 @@ static gimple *
 rewrite_bittest (gimple_stmt_iterator *bsi)
 {
   gassign *stmt;
-  gimple *stmt1;
+  gassign *stmt1;
   gassign *stmt2;
   gimple *use_stmt;
   gcond *cond_stmt;
@@ -1074,8 +1076,8 @@ rewrite_bittest (gimple_stmt_iterator *bsi)
     return stmt;
 
   /* Get at the operands of the shift.  The rhs is TMP1 & 1.  */
-  stmt1 = SSA_NAME_DEF_STMT (gimple_assign_rhs1 (stmt));
-  if (gimple_code (stmt1) != GIMPLE_ASSIGN)
+  stmt1 = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (gimple_assign_rhs1 (stmt)));
+  if (!stmt1)
     return stmt;
 
   /* There is a conversion in between possibly inserted by fold.  */
@@ -1085,8 +1087,8 @@ rewrite_bittest (gimple_stmt_iterator *bsi)
       if (TREE_CODE (t) != SSA_NAME
 	  || !has_single_use (t))
 	return stmt;
-      stmt1 = SSA_NAME_DEF_STMT (t);
-      if (gimple_code (stmt1) != GIMPLE_ASSIGN)
+      stmt1 = dyn_cast<gassign *> (SSA_NAME_DEF_STMT (t));
+      if (!stmt1)
 	return stmt;
     }
 
@@ -1921,7 +1923,7 @@ analyze_memory_references (bool store_motion)
 
 static bool
 mem_refs_may_alias_p (im_mem_ref *mem1, im_mem_ref *mem2,
-		      hash_map<tree, name_expansion *> **ttae_cache,
+		      name_expansion_cache_t *ttae_cache,
 		      bool tbaa_p)
 {
   gcc_checking_assert (mem1->mem.ref != error_mark_node

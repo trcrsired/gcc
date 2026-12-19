@@ -4,7 +4,7 @@
 /* { dg-final { scan-assembler-times "sttilecfg\[ \t]" 1 } } */
 /* { dg-final { scan-assembler-times "tilerelease" 1 } } */
 /* { dg-final { scan-assembler-times "tilezero\[ \t]" 1 } } */
-/* { dg-final { scan-assembler-times "bsrinit\[ \t]" 1 } } */
+/* { dg-final { scan-assembler-times "bsrinit" 1 } } */
 /* { dg-final { scan-assembler-times "bsrmovf\[ \t]" 1 } } */
 /* { dg-final { scan-assembler-times "bsrmovl\[ \t]" 2 } } */
 /* { dg-final { scan-assembler-times "bsrmovh\[ \t]" 2 } } */
@@ -43,7 +43,7 @@ void amxtile ()
 
 void bsr ()
 {
-  _bsr0_init ();
+  _bsr_init ();
   _bsr0_insertfull (a1, a2);
   _bsr0_inserth (a1);
   a1 = _bsr0_extracth ();
@@ -53,12 +53,12 @@ void bsr ()
 
 void cvtrow ()
 {
-  d = _tile_cvtrow_epi32_ps (1, 1);
-  b1 = _tile_cvtrowh_ps_pbh (2, 3);
-  b2 = _tile_cvtrowl_ps_pbh (3, 5);
-  c1 = _tile_cvtrowh_ps_ph (4, 7);
-  c2 = _tile_cvtrowl_ps_ph (5, 9);
-  a1 = _tile_extractrow (6, 2);
+  d = _tile_ace_cvtrow_epi32_ps (1, 1);
+  b1 = _tile_ace_cvtrowh_ps_pbh (2, 3);
+  b2 = _tile_ace_cvtrowl_ps_pbh (3, 5);
+  c1 = _tile_ace_cvtrowh_ps_ph (4, 7);
+  c2 = _tile_ace_cvtrowl_ps_ph (5, 9);
+  a1 = _tile_ace_extractrow (6, 2);
   _tile_insertrow (7, a1, 10);
   _tile_insertcol (2, a2, 11);
 }

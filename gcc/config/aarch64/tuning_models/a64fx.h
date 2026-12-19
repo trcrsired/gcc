@@ -65,8 +65,10 @@ static const advsimd_vec_cost a64fx_advsimd_vector_cost =
   13, /* reduc_f16_cost  */
   13, /* reduc_f32_cost  */
   13, /* reduc_f64_cost  */
+  0, /* reduc_dotprod_cost  */
   13, /* store_elt_extra_cost  */
   13, /* vec_to_scalar_cost  */
+  13, /* vec_deconstruct_lane_cost  */
   4, /* scalar_to_vec_cost  */
   6, /* align_load_cost  */
   6, /* unalign_load_cost  */
@@ -90,8 +92,10 @@ static const sve_vec_cost a64fx_sve_vector_cost =
     13, /* reduc_f16_cost  */
     13, /* reduc_f32_cost  */
     13, /* reduc_f64_cost  */
+    0, /* reduc_dotprod_cost  */
     13, /* store_elt_extra_cost  */
     13, /* vec_to_scalar_cost  */
+    13, /* vec_deconstruct_lane_cost  */
     4, /* scalar_to_vec_cost  */
     6, /* align_load_cost  */
     6, /* unalign_load_cost  */

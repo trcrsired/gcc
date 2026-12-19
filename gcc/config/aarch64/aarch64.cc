@@ -942,6 +942,8 @@ static const attribute_spec aarch64_gnu_attributes[] =
   { "Advanced SIMD type", 1, 1, false, true,  false, true,  NULL, NULL },
   { "SVE type",		  3, 3, false, true,  false, true,  NULL, NULL },
   { "SVE sizeless type",  0, 0, false, true,  false, true,  NULL, NULL },
+  { "cdecl",		  0, 0, false, false, false, false, NULL, NULL },
+  { "stdcall",		  0, 0, false, false, false, false, NULL, NULL },
 #if TARGET_DLLIMPORT_DECL_ATTRIBUTES
   { "dllimport", 0, 0, false, false, false, false, handle_dll_attribute, NULL },
   { "dllexport", 0, 0, false, false, false, false, handle_dll_attribute, NULL },
@@ -1237,6 +1239,11 @@ pure_scalable_type_info::analyze_array (const_tree type)
 pure_scalable_type_info::analysis_result
 pure_scalable_type_info::analyze_record (const_tree type)
 {
+  /* A record that has not been laid out cannot be passed or returned by
+     value.  Its fields have no offsets yet.  */
+  if (!COMPLETE_TYPE_P (type))
+    return ISNT_PST;
+
   for (tree field = TYPE_FIELDS (type); field; field = TREE_CHAIN (field))
     {
       if (TREE_CODE (field) != FIELD_DECL)
@@ -2402,6 +2409,145 @@ aarch64_max_noce_ifcvt_seq_cost (edge e)
 	 * aarch64_tune_params.branch_costs->br_mispredict_factor;
 }
 
+/* Return true if SRC mentions any register in REGS.  */
+
+static bool
+aarch64_noce_mentions_any_p (const vec<rtx> &regs, rtx src)
+{
+  for (rtx r : regs)
+    if (reg_mentioned_p (r, src))
+      return true;
+  return false;
+}
+
+/* Return true if REG is one of the registers in REGS.  */
+
+static bool
+aarch64_noce_reg_in_p (const vec<rtx> &regs, rtx reg)
+{
+  for (rtx r : regs)
+    if (rtx_equal_p (r, reg))
+      return true;
+  return false;
+}
+
+/* Remove REG from REGS if it is there.  */
+
+static void
+aarch64_noce_forget_reg (vec<rtx> &regs, rtx reg)
+{
+  for (unsigned i = 0; i < regs.length (); i++)
+    if (rtx_equal_p (regs[i], reg))
+      {
+	regs.unordered_remove (i);
+	return;
+      }
+}
+
+/* Return true if SEQ, the replacement for the if-region described by
+   IF_INFO, contains a conditional select that updates a register X from a
+   value computed from X, as in
+
+     (set (reg A) (plus (reg X) (reg Y)))
+     (set (reg X) (if_then_else (cond) (reg A) (reg X)))
+
+   where the unmodified value of X may reach the select through a copy, X is
+   live into the loop header, so that its value is carried around the loop
+   containing SEQ, and SEQ computes from X another register that is live
+   into the join block.  Executing such a sequence unconditionally puts the
+   update and the select on the carried dependence on every iteration, and
+   the other value waits for them, whereas a branch only pays for them on
+   the iterations that take it.  If X is the only live register computed
+   from X, the select delays only the next update of X and the cost limit
+   decides.
+
+   The registers computed from X are found conservatively, from the
+   registers mentioned by the source of each set in SEQ.  A set that
+   overwrites a register with a value independent of X removes it.  Only
+   selects that write X, directly or through a temporary that a later move
+   copies into X, and only single-register REG destinations are
+   considered.  For anything else return false, so that the caller
+   converts as it would without this check.  */
+
+static bool
+aarch64_noce_recurrence_p (rtx_insn *seq, const noce_if_info *if_info)
+{
+  bitmap live = df_get_live_in (if_info->join_bb);
+  for (rtx_insn *insn = seq; insn; insn = next_nondebug_insn (insn))
+    {
+      rtx set = single_set (insn);
+      if (!set || GET_CODE (SET_SRC (set)) != IF_THEN_ELSE)
+	continue;
+
+      /* The select can write a temporary that a later move copies into the
+	 register that the loop carries.  */
+      rtx x = SET_DEST (set);
+      for (rtx_insn *move = next_nondebug_insn (insn); move;
+	   move = next_nondebug_insn (move))
+	{
+	  rtx mset = single_set (move);
+	  if (mset && rtx_equal_p (SET_SRC (mset), x))
+	    {
+	      x = SET_DEST (mset);
+	      break;
+	    }
+	}
+      if (!REG_P (x) || REG_NREGS (x) != 1
+	  || !REGNO_REG_SET_P (df_get_live_in (if_info->loop_header),
+				REGNO (x)))
+	continue;
+
+      /* Collect the registers holding the original value of X, and the
+	 registers computed from it, over the sets of SEQ.  UPDATE_P is true
+	 if the select chooses between the original value of X and a value
+	 computed from it.  */
+      auto_vec<rtx> copies;
+      auto_vec<rtx> derived;
+      bool update_p = false;
+      copies.safe_push (x);
+      for (rtx_insn *def = seq; def; def = next_nondebug_insn (def))
+	{
+	  if (def == insn)
+	    {
+	      rtx a = XEXP (SET_SRC (set), 1);
+	      rtx b = XEXP (SET_SRC (set), 2);
+	      update_p = ((aarch64_noce_reg_in_p (copies, a)
+			   && aarch64_noce_reg_in_p (derived, b))
+			  || (aarch64_noce_reg_in_p (copies, b)
+			      && aarch64_noce_reg_in_p (derived, a)));
+	      if (!update_p)
+		break;
+	    }
+	  rtx dset = single_set (def);
+	  if (!dset)
+	    continue;
+	  rtx src = SET_SRC (dset);
+	  bool copy_p = REG_P (src) && aarch64_noce_reg_in_p (copies, src);
+	  bool derived_p = (!copy_p
+			    && (aarch64_noce_mentions_any_p (copies, src)
+				|| aarch64_noce_mentions_any_p (derived, src)));
+	  /* The set overwrites its destination, which then holds a value
+	     that depends on X only if SRC does.  */
+	  aarch64_noce_forget_reg (copies, SET_DEST (dset));
+	  aarch64_noce_forget_reg (derived, SET_DEST (dset));
+	  if (copy_p)
+	    copies.safe_push (SET_DEST (dset));
+	  else if (derived_p)
+	    derived.safe_push (SET_DEST (dset));
+	}
+
+      /* A register other than X that is computed from X and used after SEQ
+	 waits for the update of X.  */
+      if (update_p)
+	for (rtx r : derived)
+	  if (REG_P (r)
+	      && !rtx_equal_p (r, x)
+	      && REGNO_REG_SET_P (live, REGNO (r)))
+	    return true;
+    }
+  return false;
+}
+
 /* Return true if SEQ is a good candidate as a replacement for the
    if-convertible sequence described in IF_INFO.  AArch64 has a range of
    branchless statements and not all of them are potentially problematic.  For
@@ -2411,13 +2557,10 @@ static bool
 aarch64_noce_conversion_profitable_p (rtx_insn *seq,
 				      struct noce_if_info *if_info)
 {
-  /* If not in a loop, just accept all if-conversion as the branch predictor
-     won't have anything to train on.  So assume sequences are essentially
-     unpredictable.  ce1 is in CFG mode still while ce2 is outside.  For ce2
-     accept limited if-conversion based on the shape of the instruction.  */
-  if (current_loops
-      && (!if_info->test_bb->loop_father
-	  || !if_info->test_bb->loop_father->header))
+  /* Outside loops the branch predictor has little history to train on, so
+     treat the branch as unpredictable and accept the sequence when
+     optimizing for speed.  */
+  if (if_info->speed_p && !if_info->loop_header)
     return true;
 
   /* For now we only care about csel speciifcally.  */
@@ -2435,34 +2578,60 @@ aarch64_noce_conversion_profitable_p (rtx_insn *seq,
       && !SUBREG_P (if_info->b))
     is_csel_p = false;
 
-  for (rtx_insn *insn = seq; is_csel_p && insn; insn = NEXT_INSN (insn))
+  /* A CSINC selects between a register and another register plus or minus
+     one, so an increment that feeds a select costs no extra instruction.
+     Treat such a sequence like the cases above, but only if the increment
+     and the select are all it computes apart from comparisons.  An
+     increment elsewhere in a longer sequence says nothing about the rest of
+     it.  */
+  if (is_csel_p)
     {
-      rtx set = single_set (insn);
-      if (!set)
-	continue;
+      /* INC is the destination of a set that adds or subtracts one from a
+	 register, such as R101 in
 
-      rtx src = SET_SRC (set);
-      rtx dst = SET_DEST (set);
-      machine_mode mode = GET_MODE (src);
-      if (GET_MODE_CLASS (mode) != MODE_INT)
-	continue;
+	   (set (reg:SI 101) (plus:SI (reg:SI 100) (const_int 1)))
 
-      switch (GET_CODE (src))
+	 SEL is the source of a conditional select, such as
+
+	   (if_then_else:SI (gt (reg:CC 66) (const_int 0))
+			    (reg:SI 101) (reg:SI 100))
+
+	 NSETS counts the instructions that do not set a condition-code
+	 register.  */
+      rtx inc = NULL_RTX, sel = NULL_RTX;
+      unsigned int nsets = 0;
+      for (rtx_insn *insn = seq; insn; insn = NEXT_INSN (insn))
 	{
-	case PLUS:
-	case MINUS:
-	  {
-	    /* Likely a CINC.  */
-	    if (REG_P (dst)
-		&& (REG_P (XEXP (src, 0)) || SUBREG_P (XEXP (src, 0)))
-		&& (XEXP (src, 1) == CONST1_RTX (mode)
-		    || XEXP (src, 1) == CONSTM1_RTX (mode)))
-	      is_csel_p = false;
-	    break;
-	  }
-	default:
-	  break;
+	  if (!NONDEBUG_INSN_P (insn))
+	    continue;
+	  rtx set = single_set (insn);
+	  if (set && GET_MODE_CLASS (GET_MODE (SET_DEST (set))) == MODE_CC)
+	    continue;
+	  nsets++;
+	  if (!set)
+	    continue;
+
+	  rtx src = SET_SRC (set);
+	  machine_mode mode = GET_MODE (src);
+	  if (GET_CODE (src) == IF_THEN_ELSE)
+	    sel = src;
+	  else if ((GET_CODE (src) == PLUS || GET_CODE (src) == MINUS)
+		   && GET_MODE_CLASS (mode) == MODE_INT
+		   && REG_P (SET_DEST (set))
+		   && (REG_P (XEXP (src, 0)) || SUBREG_P (XEXP (src, 0)))
+		   && (XEXP (src, 1) == CONST1_RTX (mode)
+		       || XEXP (src, 1) == CONSTM1_RTX (mode)))
+	    inc = SET_DEST (set);
 	}
+
+      /* The sequence becomes a single CSINC if it is only INC and SEL, and
+	 one arm of SEL is INC.  */
+      if (nsets == 2
+	  && inc
+	  && sel
+	  && (rtx_equal_p (XEXP (sel, 1), inc)
+	      || rtx_equal_p (XEXP (sel, 2), inc)))
+	is_csel_p = false;
     }
 
   /* For now accept every variant but csel unconditionally because CSEL usually
@@ -2475,7 +2644,18 @@ aarch64_noce_conversion_profitable_p (rtx_insn *seq,
 	   most cases.  */
   if (if_info->speed_p)
     {
-      unsigned cost = seq_cost (seq, true);
+      /* A branch probability that is only an estimate says nothing about how
+	 well the branch predicts, so do not trade a branch for latency on a
+	 loop-carried dependence that other values wait for.  With a reliable
+	 probability the limit below already distinguishes predictable from
+	 unpredictable branches.  An explicitly set cost limit always
+	 applies.  */
+      if (!OPTION_SET_P (param_max_rtl_if_conversion_unpredictable_cost)
+	  && !BRANCH_EDGE (if_info->test_bb)->probability.reliable_p ()
+	  && aarch64_noce_recurrence_p (seq, if_info))
+	return false;
+
+      unsigned cost = noce_parallel_seq_cost (seq, true);
       return cost <= if_info->max_seq_cost;
     }
 
@@ -2663,6 +2843,39 @@ aarch64_ms_variadic_abi (void)
   return ms_variadic_abi;
 }
 
+/* Return true if a function with type FNTYPE has a return type or an
+   argument type that is a Pure Scalable Type.  If it is false, FNTYPE
+   cannot use the SVE PCS: a value is only passed or returned in SVE
+   registers when its whole type is a PST, and an argument that is passed
+   by reference becomes a pointer.  The test depends only on the types
+   and not on the current target options.  It stops at the first field
+   of an aggregate that is not a PST, so it runs in time linear in the
+   nesting depth of the types.  */
+
+static bool
+aarch64_fntype_may_use_pst_p (const_tree fntype)
+{
+  pure_scalable_type_info return_info;
+  if (return_info.analyze (TREE_TYPE (fntype))
+      == pure_scalable_type_info::IS_PST)
+    return true;
+
+  for (tree chain = TYPE_ARG_TYPES (fntype);
+       chain && chain != void_list_node;
+       chain = TREE_CHAIN (chain))
+    {
+      tree type = TREE_VALUE (chain);
+      /* pass_by_reference passes this argument as a pointer.  */
+      if (TREE_ADDRESSABLE (type))
+	continue;
+
+      pure_scalable_type_info arg_info;
+      if (arg_info.analyze (type) == pure_scalable_type_info::IS_PST)
+	return true;
+    }
+  return false;
+}
+
 /* Implement TARGET_FNTYPE_ABI.  */
 
 static const predefined_function_abi &
@@ -2679,8 +2892,13 @@ aarch64_fntype_abi (const_tree fntype)
       && !stdarg_p (fntype))
     return aarch64_preserve_none_abi ();
 
-  if (aarch64_returns_value_in_sve_regs_p (fntype)
-      || aarch64_takes_arguments_in_sve_regs_p (fntype))
+  bool may_use_pst = aarch64_fntype_may_use_pst_p (fntype);
+  gcc_checking_assert (may_use_pst
+		       || (!aarch64_returns_value_in_sve_regs_p (fntype)
+			   && !aarch64_takes_arguments_in_sve_regs_p (fntype)));
+  if (may_use_pst
+      && (aarch64_returns_value_in_sve_regs_p (fntype)
+	  || aarch64_takes_arguments_in_sve_regs_p (fntype)))
     return aarch64_sve_abi ();
 
   return default_function_abi;
@@ -3201,12 +3419,12 @@ aarch64_gen_compare_reg (RTX_CODE code, rtx x, rtx y)
       cc_mode = CCmode;
       cc_reg = gen_rtx_REG (cc_mode, CC_REGNUM);
 
-      rtx x_lo = operand_subword (x, 0, 0, TImode);
-      rtx y_lo = operand_subword (y, 0, 0, TImode);
+      rtx x_lo = force_lowpart_subreg (DImode, x, TImode);
+      rtx y_lo = force_lowpart_subreg (DImode, y, TImode);
       emit_set_insn (cc_reg, gen_rtx_COMPARE (cc_mode, x_lo, y_lo));
 
-      rtx x_hi = operand_subword (x, 1, 0, TImode);
-      rtx y_hi = operand_subword (y, 1, 0, TImode);
+      rtx x_hi = force_highpart_subreg (DImode, x, TImode);
+      rtx y_hi = force_highpart_subreg (DImode, y, TImode);
       emit_insn (gen_ccmpccdi (cc_reg, cc_reg, x_hi, y_hi,
 			       gen_rtx_EQ (cc_mode, cc_reg, const0_rtx),
 			       GEN_INT (AARCH64_EQ)));
@@ -3823,16 +4041,6 @@ aarch64_emit_move (rtx dest, rtx src)
 	  : emit_move_insn_1 (dest, src));
 }
 
-/* Apply UNOPTAB to OP and store the result in DEST.  */
-
-static void
-aarch64_emit_unop (rtx dest, optab unoptab, rtx op)
-{
-  rtx tmp = expand_unop (GET_MODE (dest), unoptab, op, dest, 0);
-  if (dest != tmp)
-    emit_move_insn (dest, tmp);
-}
-
 /* Apply BINOPTAB to OP0 and OP1 and store the result in DEST.  */
 
 static void
@@ -4377,7 +4585,8 @@ aarch64_sve_emit_masked_fp_pred (machine_mode data_mode, rtx pred)
 
 static rtx
 aarch64_sve_emit_int_cmp (rtx target, machine_mode pred_mode, rtx_code cmp,
-			  machine_mode data_mode, rtx op1, rtx op2)
+			  machine_mode data_mode, rtx op1, rtx op2,
+			  rtx pred)
 {
   auto src_pred_mode = aarch64_sve_pred_mode (data_mode);
   insn_code icode;
@@ -4387,8 +4596,13 @@ aarch64_sve_emit_int_cmp (rtx target, machine_mode pred_mode, rtx_code cmp,
     icode = code_for_aarch64_pred_cmp_acle (cmp, data_mode);
   expand_operand ops[5];
   create_output_operand (&ops[0], target, pred_mode);
-  create_input_operand (&ops[1], CONSTM1_RTX (src_pred_mode), src_pred_mode);
-  create_integer_operand (&ops[2], SVE_KNOWN_PTRUE);
+  bool known_ptrue_p = !pred;
+  if (known_ptrue_p)
+    pred = CONSTM1_RTX (src_pred_mode);
+  create_input_operand (&ops[1], pred, src_pred_mode);
+  create_integer_operand (&ops[2], (known_ptrue_p
+				    ? SVE_KNOWN_PTRUE
+				    : SVE_MAYBE_NOT_PTRUE));
   create_input_operand (&ops[3], op1, data_mode);
   create_input_operand (&ops[4], op2, data_mode);
   expand_insn (icode, 5, ops);
@@ -4403,7 +4617,23 @@ aarch64_convert_sve_data_to_pred (rtx target, rtx src)
 {
   machine_mode src_mode = GET_MODE (src);
   return aarch64_sve_emit_int_cmp (target, VNx16BImode, NE, src_mode,
-				   src, CONST0_RTX (src_mode));
+				   src, CONST0_RTX (src_mode), NULL_RTX);
+}
+
+/* Return a predicate for the nonzero lanes of the Adv. SIMD mask MASK.
+   Set PG to the byte view of the governing predicate for those lanes.  */
+
+rtx
+aarch64_simd_mask_to_pred (rtx mask, rtx &pg)
+{
+  machine_mode mode = GET_MODE (mask);
+  unsigned int elt_size = GET_MODE_UNIT_SIZE (mode);
+  machine_mode pred = aarch64_sve_pred_mode (elt_size).require ();
+  pg = aarch64_gen_shareable_ptrue (VNx16BImode, 16, elt_size);
+  rtx result = gen_reg_rtx (pred);
+  emit_insn (gen_aarch64_simd_mask_to_pred (mode, result,
+					    gen_lowpart (pred, pg), mask));
+  return result;
 }
 
 /* Return the assembly token for svprfop value PRFOP.  */
@@ -4576,6 +4806,41 @@ aarch64_fold_while_ult_to_ptrue (function *fun, gcall *call,
   return true;
 }
 
+/* If CALL extracts an active lane from a single-use vector conversion,
+   move the conversion after the extraction so that only the selected lane
+   is converted.  GSI points to CALL.  Return true if CALL was rewritten.  */
+
+static bool
+aarch64_convert_active_extract (gcall *call, gimple_stmt_iterator *gsi)
+{
+  tree lhs = gimple_call_lhs (call);
+  tree operands[2];
+  if (!lhs || !gimple_active_extract_conversion (lhs, operands, NULL))
+    return false;
+
+  tree converted = gimple_call_arg (call, 1);
+  gassign *def = as_a<gassign *> (SSA_NAME_DEF_STMT (converted));
+  tree_code code = gimple_assign_rhs_code (def);
+  tree mask = operands[0];
+  tree source = operands[1];
+  tree source_type = TREE_TYPE (source);
+  internal_fn extract_fn = gimple_call_internal_fn (call);
+  if (!direct_internal_fn_supported_p (extract_fn, source_type,
+					    OPTIMIZE_FOR_BOTH))
+    return false;
+
+  tree extracted = make_ssa_name (TREE_TYPE (source_type));
+  gcall *extract = gimple_build_call_internal (extract_fn, 2, mask, source);
+  gimple_call_set_lhs (extract, extracted);
+  gimple_set_location (extract, gimple_location (call));
+  gsi_insert_before (gsi, extract, GSI_SAME_STMT);
+
+  gassign *scalar_convert = gimple_build_assign (lhs, code, extracted);
+  gimple_set_location (scalar_convert, gimple_location (call));
+  gsi_replace (gsi, scalar_convert, false);
+  return true;
+}
+
 /* Implement TARGET_INSTRUCTION_SELECTION.  The target hook is used to
    change generic sequences to a form AArch64 has an easier time expanding
    instructions for.  It's not supposed to be used for generic rewriting that
@@ -4586,7 +4851,12 @@ aarch64_instruction_selection (function *fun, gimple_stmt_iterator *gsi)
 {
   auto stmt = gsi_stmt (*gsi);
   if (gcall *call = dyn_cast<gcall *> (stmt))
-    return aarch64_fold_while_ult_to_ptrue (fun, call, gsi);
+    {
+      if (aarch64_convert_active_extract (call, gsi))
+	return false;
+
+      return aarch64_fold_while_ult_to_ptrue (fun, call, gsi);
+    }
 
   gassign *assign = dyn_cast<gassign *> (stmt);
 
@@ -6499,6 +6769,129 @@ aarch64_expand_sve_ld1rq (rtx dest, rtx src)
   return true;
 }
 
+/* SRC is an SVE CONST_VECTOR that contains N "foreground" values followed by N
+   "background" values, where N is the number of patterns and the number of
+   elements per pattern is 2.  WIDTH is the number of vector register bits that
+   a complete set of N values would occupy in SRC.  Try to move SRC into TARGET.
+   This requires the "background" values to be zero (as they often are) and
+   WIDTH to be small enough such that the "foreground" values can be moved
+   directly into the lower lanes of TARGET.  If this is successful then
+   remaining lanes of TARGET are implicitly zero.
+
+   Return the target on success, otherwise return null.  */
+
+static rtx
+aarch64_expand_sve_const_vector_zero_tail (rtx target, rtx src,
+					   unsigned int width)
+{
+  gcc_assert (CONST_VECTOR_NELTS_PER_PATTERN (src) == 2);
+
+  machine_mode mode = GET_MODE (src);
+  scalar_mode elt_mode = GET_MODE_INNER (mode);
+  unsigned int npatterns = CONST_VECTOR_NPATTERNS (src);
+  unsigned int container_bits = aarch64_sve_container_bits (mode);
+
+  gcc_checking_assert (container_bits * npatterns == width);
+
+  if (width > 64 || BYTES_BIG_ENDIAN)
+    return NULL_RTX;
+
+  /* Only single-byte loads are consistently lowered more efficiently by
+     falling back to aarch64_expand_sve_const_vector_sel.  For example, this
+     predicated constant broadcast:
+
+	ptrue p3.b, vl1
+	mov z0.b, p3/z, #1
+
+     is preferable to this GPR-to-SIMD transfer and mask operation:
+
+	mov w0, 1
+	fmov h0, w0
+	and z0.h, z0.h, #0xff
+    */
+  if (npatterns == 1 && elt_mode == QImode)
+    return NULL_RTX;
+
+  /* We can only handle cases where every "background" value of SRC is constant
+     zero, because those values describe an infinitely repeating tail.  */
+  for (unsigned int i = 0; i < npatterns; ++i)
+    if (CONST_VECTOR_ENCODED_ELT (src, i + npatterns) != CONST0_RTX (elt_mode))
+      return NULL_RTX;
+
+  machine_mode const_mode;
+  rtx const_val;
+  unsigned int elt_bits = GET_MODE_BITSIZE (elt_mode);
+  unsigned int load_width;
+
+  if (npatterns == 1)
+    {
+      /* Use the scalar constant value of the first element directly.  */
+      const_val = CONST_VECTOR_ENCODED_ELT (src, 0);
+      const_mode = elt_mode;
+      load_width = elt_bits;
+    }
+  else
+    {
+      /* Build a non-scalable vector constant from the foreground values.  */
+      gcc_checking_assert (container_bits % elt_bits == 0);
+      unsigned int nelts_per_container = container_bits / elt_bits;
+
+      /* We can't get CONST_MODE for a narrow vector, but that
+	 does not matter because we can pad it.  */
+      load_width = MAX (width, 16);
+
+      const_mode = aarch64_simd_container_mode (elt_mode, load_width);
+
+      if (!VECTOR_MODE_P (const_mode))
+	return NULL_RTX;
+
+      unsigned int const_mem_nunits
+	= GET_MODE_NUNITS (const_mode).to_constant ();
+      if (npatterns * nelts_per_container > const_mem_nunits)
+	return NULL_RTX;
+
+      rtx_vector_builder builder (const_mode, const_mem_nunits, 1);
+      for (unsigned int i = 0; i < npatterns; ++i)
+	{
+	  rtx elt = CONST_VECTOR_ENCODED_ELT (src, i);
+	  builder.quick_push (elt);
+
+	  /* Handle partial vector modes.  For example, we can build a vector of
+	     V8QImode (8 x 8-bit values) from SRC if WIDTH = 64,
+	     MODE == VNx4QImode and N == 2 (i.e., 2 x 8-bit values in 32-bit
+	     containers).  Only one in four ELTs would be non-zero.  */
+	  for (unsigned int p = 1; p < nelts_per_container; ++p)
+	    {
+	      builder.quick_push (CONST0_RTX (elt_mode));
+	    }
+	}
+
+      for (unsigned int i = builder.length (); i < const_mem_nunits; ++i)
+	builder.quick_push (CONST0_RTX (elt_mode));
+
+      const_val = builder.build ();
+    }
+
+  rtx val = force_const_mem (const_mode, const_val);
+  if (!val)
+    return NULL_RTX;
+
+  /* Determine a machine mode, FULL_SVE_MODE, that has the same ELT_MODE
+     as MODE but is definitely not a partial vector mode (e.g., VNx16QImode
+     instead of VNx4QImode).  */
+  machine_mode full_sve_mode = aarch64_full_sve_mode (elt_mode).require ();
+  rtx full_sve = gen_reg_rtx (full_sve_mode);
+
+  scalar_int_mode load_mode = int_mode_for_size (load_width, 0).require ();
+  aarch64_emit_load_store_through_mode (full_sve, val, load_mode);
+
+  /* Reinterpret the temporary that has FULL_SVE_MODE (e.g., VNx16QImode) as
+     if it instead had MODE (e.g., VNx4QImode).  */
+  target = aarch64_target_reg (target, mode);
+  emit_insn (gen_aarch64_sve_reinterpret (mode, target, full_sve));
+  return target;
+}
+
 /* SRC is an SVE CONST_VECTOR that contains N "foreground" values followed
    by N "background" values.  Try to move it into TARGET using:
 
@@ -6685,8 +7078,14 @@ aarch64_expand_sve_const_vector (rtx target, rtx src)
     return NULL_RTX;
 
   if (nelts_per_pattern == 2)
-    if (rtx res = aarch64_expand_sve_const_vector_sel (target, src))
-      return res;
+    {
+      if (rtx res = aarch64_expand_sve_const_vector_zero_tail (
+	    target, src, encoded_bits / nelts_per_pattern))
+	return res;
+
+      if (rtx res = aarch64_expand_sve_const_vector_sel (target, src))
+	return res;
+    }
 
   /* Expand each pattern individually.  */
   gcc_assert (npatterns > 1);
@@ -6790,12 +7189,20 @@ aarch64_expand_sve_const_pred_trn (rtx target, rtx_vector_builder &builder,
      A: { 0, 1, 2, 3, _, _, _, _, 8, 9, 10, 11, _, _, _, _ }
      B: { 4, 5, 6, 7, _, _, _, _, 12, 13, 14, 15, _, _, _, _ }
 
-     where _ indicates elements that will be discarded by the permute.
+     where _ indicates elements that will be discarded by the permute.  */
+  gcc_checking_assert (pow2p_hwi (builder.npatterns ())
+		       && pow2p_hwi (permute_size));
+  /* Each pattern of A and B must have a fixed value of (I & PERMUTE_SIZE),
+     so encode them with at least 2 * PERMUTE_SIZE patterns.  Both counts
+     are powers of 2, so the result is a multiple of BUILDER's pattern
+     count.  */
+  unsigned int npatterns = MAX (builder.npatterns (), 2 * permute_size);
+  unsigned int nelts = npatterns * builder.nelts_per_pattern ();
 
-     First calculate the ELT_SIZEs for A and B.  */
+  /* First calculate the ELT_SIZEs for A and B.  */
   unsigned int a_elt_size = GET_MODE_SIZE (DImode);
   unsigned int b_elt_size = GET_MODE_SIZE (DImode);
-  for (unsigned int i = 0; i < builder.encoded_nelts (); i += elt_size)
+  for (unsigned int i = 0; i < nelts; i += elt_size)
     if (INTVAL (builder.elt (i)) != 0)
       {
 	if (i & permute_size)
@@ -6807,11 +7214,10 @@ aarch64_expand_sve_const_pred_trn (rtx target, rtx_vector_builder &builder,
   b_elt_size &= -b_elt_size;
 
   /* Now construct the vectors themselves.  */
-  rtx_vector_builder a_builder (VNx16BImode, builder.npatterns (),
+  rtx_vector_builder a_builder (VNx16BImode, npatterns,
 				builder.nelts_per_pattern ());
-  rtx_vector_builder b_builder (VNx16BImode, builder.npatterns (),
+  rtx_vector_builder b_builder (VNx16BImode, npatterns,
 				builder.nelts_per_pattern ());
-  unsigned int nelts = builder.encoded_nelts ();
   for (unsigned int i = 0; i < nelts; ++i)
     if (i & (elt_size - 1))
       {
@@ -10197,8 +10603,8 @@ aarch64_components_for_bb (basic_block bb)
   function_abi_aggregator callee_abis;
   rtx_insn *insn;
   FOR_BB_INSNS (bb, insn)
-    if (CALL_P (insn))
-      callee_abis.note_callee_abi (insn_callee_abi (insn));
+    if (auto call = dyn_cast<rtx_call_insn *> (insn))
+      callee_abis.note_callee_abi (insn_callee_abi (call));
   HARD_REG_SET extra_caller_saves = callee_abis.caller_save_regs (*crtl->abi);
 
   /* GPRs are used in a bb if they are in the IN, GEN, or KILL sets.  */
@@ -13274,68 +13680,162 @@ sizetochar (int size)
     }
 }
 
+/* Print operands supported by AArch64.  */
+typedef enum aarch64_print_operands {
+#define DEF_OPERAND_GROUP(CODE) A64_PRINT_##CODE,
+#define DEF_PUBLIC_OPERAND(NAME, CODE) A64_PRINT_##CODE,
+#define DEF_PRIVATE_OPERAND(NAME, CODE) A64_PRINT_##CODE,
+#define DEF_PUBLIC_OPERAND_EXT(NAME, CODE, EXTRA)
+#define DEF_PRIVATE_OPERAND_EXT(NAME, CODE, EXTRA)
+
+#include "config/aarch64/aarch64-print-operands.def"
+
+#undef DEF_PUBLIC_OPERAND
+#undef DEF_PRIVATE_OPERAND
+#undef DEF_PUBLIC_OPERAND_EXT
+#undef DEF_PRIVATE_OPERAND_EXT
+#undef DEF_OPERAND_GROUP
+  /* Unknown print operand.  */
+  A64_PRINT_UNKNOWN
+} aarch64_print_operands_t;
+
+struct aarch64_print_operand_info
+{
+  const char *name;
+  aarch64_print_operands_t code;
+  bool user_p;
+  void *extra;
+};
+
+/* Named codes index this table directly.  The hash table is only needed
+   to look up a modifier by name.  */
+static const aarch64_print_operand_info aarch64_print_operand_table[] =
+{
+#define DEF_OPERAND_GROUP(CODE)
+#define DEF_PUBLIC_OPERAND(NAME, CODE) { #NAME, A64_PRINT_##CODE, true, nullptr },
+#define DEF_PRIVATE_OPERAND(NAME, CODE) { #NAME, A64_PRINT_##CODE, false, nullptr },
+#define DEF_PUBLIC_OPERAND_EXT(NAME, CODE, EXTRA) \
+  { #NAME, A64_PRINT_##CODE, true, (void *) (uintptr_t) (EXTRA) },
+#define DEF_PRIVATE_OPERAND_EXT(NAME, CODE, EXTRA) \
+  { #NAME, A64_PRINT_##CODE, false, (void *) (uintptr_t) (EXTRA) },
+
+#include "config/aarch64/aarch64-print-operands.def"
+
+#undef DEF_PUBLIC_OPERAND
+#undef DEF_PRIVATE_OPERAND
+#undef DEF_PUBLIC_OPERAND_EXT
+#undef DEF_PRIVATE_OPERAND_EXT
+#undef DEF_OPERAND_GROUP
+};
+
+struct aarch64_print_operand_hasher
+  : typed_noop_remove<string_slice>
+{
+  typedef string_slice value_type;
+  typedef string_slice compare_type;
+  static const bool empty_zero_p = true;
+
+  static hashval_t hash (string_slice name)
+  {
+    return iterative_hash (name.begin (), name.size (), 0);
+  }
+
+  static bool equal (string_slice a, string_slice b)
+  {
+    return a == b;
+  }
+
+  static void mark_empty (string_slice &name)
+  {
+    name = string_slice ();
+  }
+
+  static bool is_empty (string_slice name)
+  {
+    return name.empty ();
+  }
+
+  static void mark_deleted (string_slice &name)
+  {
+    name = string_slice::invalid ();
+  }
+
+  static bool is_deleted (string_slice name)
+  {
+    return !name.is_valid ();
+  }
+};
+
+static hash_map<aarch64_print_operand_hasher, unsigned int> operands_cache;
+
+struct operands_cache_initializer
+{
+  operands_cache_initializer ()
+  {
+    for (unsigned int i = 0; i < ARRAY_SIZE (aarch64_print_operand_table); ++i)
+      operands_cache.put (aarch64_print_operand_table[i].name, i);
+  }
+};
+
+static operands_cache_initializer init_operands_cache;
+
+/* Return the code for a named operand modifier, if it is available here.  */
+
+static int
+aarch64_print_operand_modifier (string_slice name, bool user_p)
+{
+  if (auto index = operands_cache.get (name))
+    if (!user_p || aarch64_print_operand_table[*index].user_p)
+      return PRINT_OPERAND_MODIFIER_BASE + *index;
+  return 0;
+}
+
+/* Look up a legacy single-character or named CODE, recording its printable
+   form in TOKEN for diagnostics.  TOKEN initially holds the legacy code.  */
+
+static aarch64_print_operand_info
+aarch64_lookup_operand (int code, const char *&token)
+{
+  /* CODE 0 is the default operand syntax.  */
+  if (code == 0)
+    return { nullptr, A64_PRINT_operand, true, nullptr };
+
+  unsigned int index;
+  if (code >= PRINT_OPERAND_MODIFIER_BASE)
+    {
+      token = "";
+      index = code - PRINT_OPERAND_MODIFIER_BASE;
+      if (index >= ARRAY_SIZE (aarch64_print_operand_table))
+	return { nullptr, A64_PRINT_UNKNOWN, false, nullptr };
+    }
+  else if (auto entry = operands_cache.get (token))
+    index = *entry;
+  else
+    return { nullptr, A64_PRINT_UNKNOWN, false, nullptr };
+
+  token = aarch64_print_operand_table[index].name;
+  return aarch64_print_operand_table[index];
+}
+
 /* Print operand X to file F in a target specific manner according to CODE.
-   The acceptable formatting commands given by CODE are:
-     'c':		An integer or symbol address without a preceding #
-			sign.
-     'C':		Take the duplicated element in a vector constant
-			and print it in hex.
-     'D':		Take the duplicated element in a vector constant
-			and print it as an unsigned integer, in decimal.
-     'e':		Print the sign/zero-extend size as a character 8->b,
-			16->h, 32->w.  Can also be used for masks:
-			0xff->b, 0xffff->h, 0xffffffff->w.
-     'I':		If the operand is a duplicated vector constant,
-			replace it with the duplicated scalar.  If the
-			operand is then a floating-point constant, replace
-			it with the integer bit representation.  Print the
-			transformed constant as a signed decimal number.
-     'p':		Prints N such that 2^N == X (X must be power of 2 and
-			const int).
-     'P':		Print the number of non-zero bits in X (a const_int).
-     'H':		Print the higher numbered register of a pair (TImode)
-			of regs.
-     'm':		Print a condition (eq, ne, etc).
-     'M':		Same as 'm', but invert condition.
-     'N':		Take the duplicated element in a vector constant
-			and print the negative of it in decimal.
-     'b/h/s/d/q':	Print a scalar FP/SIMD register name.
-     'Z':		Same for SVE registers.  ('z' was already taken.)
-			Note that it is not necessary to use %Z for operands
-			that have SVE modes.  The convention is to use %Z
-			only for non-SVE (or potentially non-SVE) modes.
-     'S/T/U/V':		Print a FP/SIMD register name for a register list.
-			The register printed is the FP/SIMD register name
-			of X + 0/1/2/3 for S/T/U/V.
-     'R':		Print a scalar Integer/FP/SIMD register name + 1.
-     'X':		Print bottom 16 bits of integer constant in hex.
-     'w/x':		Print a general register name or the zero register
-			(32-bit or 64-bit).
-     '0':		Print a normal operand, if it's a general register,
-			then we assume DImode.
-     'k':		Print NZCV for conditional compare instructions.
-     'K':		Print a predicate register as pn<N> rather than p<N>
-     'A':		Output address constant representing the first
-			argument of X, specifying a relocation offset
-			if appropriate.
-     'L':		Output constant address specified by X
-			with a relocation offset if appropriate.
-     'G':		Prints address of X, specifying a PC relative
-			relocation mode if appropriate.
-     'y':		Output address of LDP or STP - this is used for
-			some LDP/STPs which don't use a PARALLEL in their
-			pattern (so the mode needs to be adjusted).
-     'z':		Output address of a typical LDP or STP.  */
+   The acceptable formatting commands given by CODE are documented on the
+   enum aarch64_print_operands.  */
 
 static void
 aarch64_print_operand (FILE *f, rtx x, int code)
 {
   rtx elt;
-  switch (code)
+  char letter[] = { (char) code, 0 };
+  const char *token = letter;
+  aarch64_print_operand_info print_info = aarch64_lookup_operand (code, token);
+  aarch64_print_operands_t print_code = print_info.code;
+  switch (print_code)
     {
-    case 'c':
+    case A64_PRINT_constants:
       if (CONST_INT_P (x))
 	fprintf (f, HOST_WIDE_INT_PRINT_DEC, INTVAL (x));
+      else if (CONSTANT_ADDRESS_P (x))
+	output_addr_const (f, x);
       else
 	{
 	  poly_int64 offset;
@@ -13343,16 +13843,18 @@ aarch64_print_operand (FILE *f, rtx x, int code)
 	  if (SYMBOL_REF_P (base))
 	    output_addr_const (f, x);
 	  else
-	    output_operand_lossage ("unsupported operand for code '%c'", code);
+	    output_operand_lossage ("unsupported operand for code '%%%s'",
+				    token);
 	}
       break;
 
-    case 'e':
+    case A64_PRINT_extended:
       {
 	x = unwrap_const_vec_duplicate (x);
 	if (!CONST_INT_P (x))
 	  {
-	    output_operand_lossage ("invalid operand for '%%%c'", code);
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
 	    return;
 	  }
 
@@ -13365,19 +13867,21 @@ aarch64_print_operand (FILE *f, rtx x, int code)
 	  fputc ('w', f);
 	else
 	  {
-	    output_operand_lossage ("invalid operand for '%%%c'", code);
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
 	    return;
 	  }
       }
       break;
 
-    case 'p':
+    case A64_PRINT_power2n:
       {
 	int n;
 
 	if (!CONST_INT_P (x) || (n = exact_log2 (INTVAL (x))) < 0)
 	  {
-	    output_operand_lossage ("invalid operand for '%%%c'", code);
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
 	    return;
 	  }
 
@@ -13385,17 +13889,18 @@ aarch64_print_operand (FILE *f, rtx x, int code)
       }
       break;
 
-    case 'P':
+    case A64_PRINT_num_nonzero:
       if (!CONST_INT_P (x))
 	{
-	  output_operand_lossage ("invalid operand for '%%%c'", code);
+	  output_operand_lossage ("invalid operand for '%%%s'",
+				  token);
 	  return;
 	}
 
       asm_fprintf (f, "%u", popcount_hwi (INTVAL (x)));
       break;
 
-    case 'H':
+    case A64_PRINT_hi_regpair:
       if (x == const0_rtx)
 	{
 	  asm_fprintf (f, "xzr");
@@ -13404,47 +13909,50 @@ aarch64_print_operand (FILE *f, rtx x, int code)
 
       if (!REG_P (x) || !GP_REGNUM_P (REGNO (x) + 1))
 	{
-	  output_operand_lossage ("invalid operand for '%%%c'", code);
+	  output_operand_lossage ("invalid operand for '%%%s'",
+				  token);
 	  return;
 	}
 
       asm_fprintf (f, "%s", reg_names [REGNO (x) + 1]);
       break;
 
-    case 'I':
+    case A64_PRINT_dup_or_int:
       {
 	x = aarch64_bit_representation (unwrap_const_vec_duplicate (x));
 	if (CONST_INT_P (x))
 	  asm_fprintf (f, "%wd", INTVAL (x));
 	else
 	  {
-	    output_operand_lossage ("invalid operand for '%%%c'", code);
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
 	    return;
 	  }
 	break;
       }
 
-    case 'M':
-    case 'm':
+    case A64_PRINT_inv_cc_code:
+    case A64_PRINT_cc_code:
       {
         int cond_code;
 	/* CONST_TRUE_RTX means al/nv (al is the default, don't print it).  */
 	if (x == const_true_rtx)
 	  {
-	    if (code == 'M')
+	    if (print_code == A64_PRINT_inv_cc_code)
 	      fputs ("nv", f);
 	    return;
 	  }
 
         if (!COMPARISON_P (x))
 	  {
-	    output_operand_lossage ("invalid operand for '%%%c'", code);
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
 	    return;
 	  }
 
         cond_code = aarch64_get_condition_code (x);
         gcc_assert (cond_code >= 0);
-	if (code == 'M')
+	if (print_code == A64_PRINT_inv_cc_code)
 	  cond_code = AARCH64_INVERSE_CONDITION_CODE (cond_code);
 	if (GET_MODE (XEXP (x, 0)) == CC_NZCmode)
 	  fputs (aarch64_sve_condition_codes[cond_code], f);
@@ -13453,7 +13961,7 @@ aarch64_print_operand (FILE *f, rtx x, int code)
       }
       break;
 
-    case 'N':
+    case A64_PRINT_neg_dup_const:
       if (!const_vec_duplicate_p (x, &elt))
 	{
 	  output_operand_lossage ("invalid vector constant");
@@ -13472,39 +13980,46 @@ aarch64_print_operand (FILE *f, rtx x, int code)
 	}
       break;
 
-    case 'b':
-    case 'h':
-    case 's':
-    case 'd':
-    case 'q':
-    case 'Z':
-      code = TOLOWER (code);
-      if (!REG_P (x) || !FP_REGNUM_P (REGNO (x)))
-	{
-	  output_operand_lossage ("incompatible floating point / vector register operand for '%%%c'", code);
-	  return;
-	}
-      asm_fprintf (f, "%c%d", code, REGNO (x) - V0_REGNUM);
+    case A64_PRINT_scalar_b_reg:
+    case A64_PRINT_scalar_h_reg:
+    case A64_PRINT_scalar_s_reg:
+    case A64_PRINT_scalar_d_reg:
+    case A64_PRINT_simd_q_reg:
+    case A64_PRINT_sve_reg:
+      {
+	int code = TOLOWER (token[0]);
+	if (!REG_P (x) || !FP_REGNUM_P (REGNO (x)))
+	  {
+	    output_operand_lossage ("incompatible floating point / vector register operand for '%%%s'",
+				    token);
+	    return;
+	  }
+	asm_fprintf (f, "%c%d", code, REGNO (x) - V0_REGNUM);
+      }
       break;
 
-    case 'S':
-    case 'T':
-    case 'U':
-    case 'V':
-      if (!REG_P (x) || (!FP_REGNUM_P (REGNO (x)) && !PR_REGNUM_P (REGNO (x))))
-	{
-	  output_operand_lossage ("incompatible operand for '%%%c'", code);
-	  return;
-	}
-      if (PR_REGNUM_P (REGNO (x)))
-	asm_fprintf (f, "p%d", REGNO (x) - P0_REGNUM + (code - 'S'));
-      else
-	asm_fprintf (f, "%c%d",
-		     aarch64_sve_data_mode_p (GET_MODE (x)) ? 'z' : 'v',
-		     REGNO (x) - V0_REGNUM + (code - 'S'));
+    case A64_PRINT_simd_reg_plus_0:
+    case A64_PRINT_simd_reg_plus_1:
+    case A64_PRINT_simd_reg_plus_2:
+    case A64_PRINT_simd_reg_plus_3:
+      {
+	int code = token[0];
+	if (!REG_P (x)
+	    || (!FP_REGNUM_P (REGNO (x)) && !PR_REGNUM_P (REGNO (x))))
+	  {
+	    output_operand_lossage ("incompatible operand for '%%%c'", code);
+	    return;
+	  }
+	if (PR_REGNUM_P (REGNO (x)))
+	  asm_fprintf (f, "p%d", REGNO (x) - P0_REGNUM + (code - 'S'));
+	else
+	  asm_fprintf (f, "%c%d",
+		       aarch64_sve_data_mode_p (GET_MODE (x)) ? 'z' : 'v',
+		       REGNO (x) - V0_REGNUM + (code - 'S'));
+      }
       break;
 
-    case 'R':
+    case A64_PRINT_scalar_intreg_plus_1:
       if (REG_P (x) && FP_REGNUM_P (REGNO (x))
 	  && (aarch64_advsimd_partial_struct_mode_p (GET_MODE (x))))
 	asm_fprintf (f, "d%d", REGNO (x) - V0_REGNUM + 1);
@@ -13513,25 +14028,26 @@ aarch64_print_operand (FILE *f, rtx x, int code)
       else if (REG_P (x) && GP_REGNUM_P (REGNO (x)))
 	asm_fprintf (f, "x%d", REGNO (x) - R0_REGNUM + 1);
       else
-	output_operand_lossage ("incompatible register operand for '%%%c'",
-				code);
+	output_operand_lossage ("incompatible register operand for '%%%s'",
+				token);
       break;
 
-    case 'X':
+    case A64_PRINT_bottom_16bits:
       if (!CONST_INT_P (x))
 	{
-	  output_operand_lossage ("invalid operand for '%%%c'", code);
+	  output_operand_lossage ("invalid operand for '%%%s'", token);
 	  return;
 	}
       asm_fprintf (f, "0x%wx", UINTVAL (x) & 0xffff);
       break;
 
-    case 'C':
+    case A64_PRINT_dup_as_hex:
       {
 	/* Print a replicated constant in hex.  */
 	if (!const_vec_duplicate_p (x, &elt) || !CONST_INT_P (elt))
 	  {
-	    output_operand_lossage ("invalid operand for '%%%c'", code);
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
 	    return;
 	  }
 	scalar_mode inner_mode = GET_MODE_INNER (GET_MODE (x));
@@ -13539,13 +14055,14 @@ aarch64_print_operand (FILE *f, rtx x, int code)
       }
       break;
 
-    case 'D':
+    case A64_PRINT_dup_as_unsigned_dec:
       {
 	/* Print a replicated constant in decimal, treating it as
 	   unsigned.  */
 	if (!const_vec_duplicate_p (x, &elt) || !CONST_INT_P (elt))
 	  {
-	    output_operand_lossage ("invalid operand for '%%%c'", code);
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
 	    return;
 	  }
 	scalar_mode inner_mode = GET_MODE_INNER (GET_MODE (x));
@@ -13553,29 +14070,29 @@ aarch64_print_operand (FILE *f, rtx x, int code)
       }
       break;
 
-    case 'w':
-    case 'x':
+    case A64_PRINT_gpr_w:
+    case A64_PRINT_gpr_x:
       if (aarch64_const_zero_rtx_p (x))
 	{
-	  asm_fprintf (f, "%czr", code);
+	  asm_fprintf (f, "%czr", token[0]);
 	  break;
 	}
 
       if (REG_P (x) && GP_REGNUM_P (REGNO (x)))
 	{
-	  asm_fprintf (f, "%c%d", code, REGNO (x) - R0_REGNUM);
+	  asm_fprintf (f, "%c%d", token[0], REGNO (x) - R0_REGNUM);
 	  break;
 	}
 
       if (REG_P (x) && REGNO (x) == SP_REGNUM)
 	{
-	  asm_fprintf (f, "%ssp", code == 'w' ? "w" : "");
+	  asm_fprintf (f, "%ssp", print_code == A64_PRINT_gpr_w ? "w" : "");
 	  break;
 	}
 
       /* Fall through */
 
-    case 0:
+    case A64_PRINT_operand:
       if (x == NULL)
 	{
 	  output_operand_lossage ("missing operand");
@@ -13676,7 +14193,7 @@ aarch64_print_operand (FILE *f, rtx x, int code)
 	}
       break;
 
-    case 'A':
+    case A64_PRINT_output_addr:
       if (GET_CODE (x) == HIGH)
 	x = XEXP (x, 0);
 
@@ -13712,7 +14229,7 @@ aarch64_print_operand (FILE *f, rtx x, int code)
       output_addr_const (asm_out_file, x);
       break;
 
-    case 'L':
+    case A64_PRINT_output_const_addr:
       switch (aarch64_classify_symbolic_expression (x))
 	{
 	case SYMBOL_SMALL_GOT_4G:
@@ -13753,7 +14270,7 @@ aarch64_print_operand (FILE *f, rtx x, int code)
       output_addr_const (asm_out_file, x);
       break;
 
-    case 'G':
+    case A64_PRINT_output_addr_or_reloc:
       switch (aarch64_classify_symbolic_expression (x))
 	{
 	case SYMBOL_TLSLE24:
@@ -13765,56 +14282,115 @@ aarch64_print_operand (FILE *f, rtx x, int code)
       output_addr_const (asm_out_file, x);
       break;
 
-    case 'k':
+    case A64_PRINT_cond_cc_code:
       {
 	HOST_WIDE_INT cond_code;
 
-	if (!CONST_INT_P (x))
+	if (!CONST_INT_P (x) || !IN_RANGE (INTVAL (x), 0, AARCH64_NV))
 	  {
-	    output_operand_lossage ("invalid operand for '%%%c'", code);
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
 	    return;
 	  }
 
 	cond_code = INTVAL (x);
-	gcc_assert (cond_code >= 0 && cond_code <= AARCH64_NV);
 	asm_fprintf (f, "%d", aarch64_nzcv_codes[cond_code]);
       }
       break;
 
-    case 'K':
+    case A64_PRINT_pred_reg:
       if (!REG_P (x) || !PR_REGNUM_P (REGNO (x)))
 	{
-	  output_operand_lossage ("invalid operand for '%%%c'", code);
+	  output_operand_lossage ("invalid operand for '%%%s'", token);
 	  return;
 	}
       asm_fprintf (f, "pn%d", REGNO (x) - P0_REGNUM);
       break;
 
-    case 'y':
-    case 'z':
+    case A64_PRINT_addr_ldp_stp_np:
+    case A64_PRINT_addr_ldp_stp:
       {
 	machine_mode mode = GET_MODE (x);
 
 	if (!MEM_P (x)
-	    || (code == 'y'
+	    || (print_code == A64_PRINT_addr_ldp_stp_np
 		&& maybe_ne (GET_MODE_SIZE (mode), 8)
 		&& maybe_ne (GET_MODE_SIZE (mode), 16)
 		&& maybe_ne (GET_MODE_SIZE (mode), 32)))
 	  {
-	    output_operand_lossage ("invalid operand for '%%%c'", code);
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
 	    return;
 	  }
 
 	if (!aarch64_print_address_internal (f, mode, XEXP (x, 0),
-					    code == 'y'
+					    print_code == A64_PRINT_addr_ldp_stp_np
 					    ? ADDR_QUERY_LDP_STP_N
 					    : ADDR_QUERY_LDP_STP))
-	  output_operand_lossage ("invalid operand prefix '%%%c'", code);
+	  output_operand_lossage ("invalid operand prefix '%%%s'",
+				  token);
       }
       break;
 
+    case A64_PRINT_endian_lane:
+    case A64_PRINT_endian_lane_mask:
+      {
+	unsigned int nunits = (uintptr_t) print_info.extra;
+
+	if (nunits == 0)
+	  {
+	    if (!REG_P (x)
+		|| !GET_MODE_NUNITS (GET_MODE (x)).is_constant (&nunits))
+	      {
+		output_operand_lossage ("invalid operand for '%%%s'",
+					token);
+		return;
+	      }
+	    x = output_operand_modifier_operand (code, 1);
+	  }
+
+	HOST_WIDE_INT lane = -1;
+	if (x && CONST_INT_P (x))
+	  lane = (print_code == A64_PRINT_endian_lane_mask
+		  ? exact_log2 (INTVAL (x)) : INTVAL (x));
+	if (lane < 0)
+	  {
+	    output_operand_lossage ("invalid operand for '%%%s'",
+				    token);
+	    return;
+	  }
+
+	asm_fprintf (f, "%wd", ENDIAN_LANE_N (nunits, lane));
+      }
+      break;
+
+    case A64_PRINT_sme_vg_end:
+      {
+	rtx start = output_operand_modifier_operand (code, 1);
+	if (!REG_P (x) || !FP_REGNUM_P (REGNO (x))
+	    || (start && !CONST_INT_P (start)))
+	  {
+	    output_operand_lossage ("invalid operand for '%%%s'", token);
+	    return;
+	  }
+
+	asm_fprintf (f, "%wd",
+		     (start ? INTVAL (start) : 0) + REG_NREGS (x) - 1);
+      }
+      break;
+
+    case A64_PRINT_sme_range_end:
+      if (!CONST_INT_P (x))
+	{
+	  output_operand_lossage ("invalid operand for '%%%s'", token);
+	  return;
+	}
+      asm_fprintf (f, "%wd", INTVAL (x) + (uintptr_t) print_info.extra);
+      break;
+
     default:
-      output_operand_lossage ("invalid operand prefix '%%%c'", code);
+      output_operand_lossage ("invalid operand prefix '%%%s'",
+			      token);
       return;
     }
 }
@@ -14487,7 +15063,8 @@ aarch64_elf_asm_constructor (rtx symbol, int priority)
          would be enough, the compiler might not know that.  To avoid
          -Wformat-truncation false positive, use a larger size.  */
       char buf[23];
-      snprintf (buf, sizeof (buf), ".init_array.%.5u", priority);
+      snprintf (buf, sizeof (buf), ".init_array.%.5u",
+		(unsigned int) priority);
       s = get_section (buf, SECTION_WRITE | SECTION_NOTYPE, NULL);
       switch_to_section (s);
       assemble_align (POINTER_SIZE);
@@ -14507,7 +15084,8 @@ aarch64_elf_asm_destructor (rtx symbol, int priority)
          would be enough, the compiler might not know that.  To avoid
          -Wformat-truncation false positive, use a larger size.  */
       char buf[23];
-      snprintf (buf, sizeof (buf), ".fini_array.%.5u", priority);
+      snprintf (buf, sizeof (buf), ".fini_array.%.5u",
+		(unsigned int) priority);
       s = get_section (buf, SECTION_WRITE | SECTION_NOTYPE, NULL);
       switch_to_section (s);
       assemble_align (POINTER_SIZE);
@@ -15172,6 +15750,19 @@ aarch64_branch_cost (bool speed_p, bool predictable_p)
     return branch_costs->unpredictable;
 }
 
+/* Return true if OP0 and OP1, the operands of a PLUS in MODE, are
+   (and R MASK) and IMM where MASK and IMM form a single MOVK instruction.
+   See *aarch64_movk<mode>.  MODE must be SImode or DImode.  */
+static bool
+aarch64_movk_plus_p (rtx op0, rtx op1, machine_mode mode)
+{
+  return (GET_CODE (op0) == AND
+	  && CONST_INT_P (XEXP (op0, 1))
+	  && CONST_INT_P (op1)
+	  && aarch64_movk_shift (rtx_mode_t (XEXP (op0, 1), mode),
+				 rtx_mode_t (op1, mode)) >= 0);
+}
+
 /* Return true if X is a zero or sign extract
    usable in an ADD or SUB (extended register) instruction.  */
 static bool
@@ -15252,6 +15843,57 @@ aarch64_extr_rtx_p (rtx x, rtx *res_op0, rtx *res_op1)
     }
 
   return false;
+}
+
+/* Return true if BASE and INS, the operands of an IOR or PLUS in MODE,
+   match the *aarch64_bfi patterns with BASE being the value that is
+   updated.  Set *SRC to the register whose bits are inserted.  This must
+   be kept in sync with the operand forms of those patterns.  */
+
+static bool
+aarch64_bfi_operands_p (scalar_int_mode mode, rtx base, rtx ins, rtx *src)
+{
+  if (GET_CODE (base) != AND || !CONST_INT_P (XEXP (base, 1)))
+    return false;
+
+  unsigned HOST_WIDE_INT shft_amnt = 0;
+  unsigned HOST_WIDE_INT mask = HOST_WIDE_INT_M1U;
+  if (GET_CODE (ins) == AND && CONST_INT_P (XEXP (ins, 1)))
+    {
+      mask = UINTVAL (XEXP (ins, 1));
+      ins = XEXP (ins, 0);
+    }
+  if (GET_CODE (ins) == ASHIFT && CONST_INT_P (XEXP (ins, 1)))
+    {
+      shft_amnt = UINTVAL (XEXP (ins, 1));
+      if (shft_amnt >= GET_MODE_BITSIZE (mode))
+	return false;
+      /* Without an AND, the shift clears the low bits of the insertion.  */
+      if (mask == HOST_WIDE_INT_M1U)
+	mask <<= shft_amnt;
+      ins = XEXP (ins, 0);
+    }
+  else if (mask == HOST_WIDE_INT_M1U)
+    return false;
+
+  *src = ins;
+  return aarch64_masks_and_shift_for_bfi_p (mode, UINTVAL (XEXP (base, 1)),
+					    shft_amnt, mask);
+}
+
+/* Return true if X is an IOR or PLUS that matches a *aarch64_bfi
+   pattern.  Set *SRC to the register whose bits are inserted.  */
+
+static bool
+aarch64_bfi_rtx_p (rtx x, rtx *src)
+{
+  scalar_int_mode mode;
+  if (!is_a <scalar_int_mode> (GET_MODE (x), &mode)
+      || (GET_CODE (x) != IOR && GET_CODE (x) != PLUS))
+    return false;
+
+  return aarch64_bfi_operands_p (mode, XEXP (x, 0), XEXP (x, 1), src)
+	 || aarch64_bfi_operands_p (mode, XEXP (x, 1), XEXP (x, 0), src);
 }
 
 /* Calculate the cost of calculating (if_then_else (OP0) (OP1) (OP2)),
@@ -15512,6 +16154,47 @@ aarch64_abd_rtx_p (rtx x)
   return rtx_equal_p (maxop0, minop0) && rtx_equal_p (maxop1, minop1);
 }
 
+/* Recognise RADDHN/RSUBHN.  Assumes that the outer 'truncate' has already been
+   recognised.
+
+(ashiftrt/lshiftrt:V2DI
+  (plus:V2DI
+    (plus/minus:V2DI (reg:V2DI) (reg:V2DI))
+    (const_vector:V2DI [(const_int 2147483648)]))
+  (const_vector:V2DI [(const_int 32)])) */
+static bool
+aarch64_raddhn_p (rtx shift,machine_mode mode, rtx *addend0, rtx *addend1)
+{
+  if (!VECTOR_MODE_P (mode))
+    return false;
+
+  rtx plus, addsub, add_amount, shift_amount, reg0, reg1;
+  unsigned HOST_WIDE_INT shift_amount_cst = GET_MODE_BITSIZE (GET_MODE_INNER (mode)) / 2;
+  if (!IN_RANGE (shift_amount_cst, 1, 32))
+    return false;
+  unsigned HOST_WIDE_INT add_amount_cst = HOST_WIDE_INT_1U << (shift_amount_cst - 1);
+
+  if (VECTOR_MODE_P (GET_MODE (shift))
+      && (GET_CODE (shift) == ASHIFTRT || GET_CODE (shift) == LSHIFTRT)
+      && (plus = XEXP (shift, 0), shift_amount = XEXP (shift, 1))
+      && (aarch64_const_vec_all_same_int_p (shift_amount, shift_amount_cst))
+      && (GET_CODE (plus) == PLUS)
+      && (addsub = XEXP (plus, 0))
+      && (GET_CODE (addsub) == PLUS || GET_CODE (addsub) == MINUS)
+      && (reg0 = XEXP (addsub, 0), reg1 = XEXP (addsub, 1))
+      && (GET_CODE (reg0) == REG || GET_CODE (reg0) == SUBREG)
+      && (GET_CODE (reg1) == REG || GET_CODE (reg1) == SUBREG)
+      && (add_amount = XEXP (plus, 1))
+      && (aarch64_const_vec_all_same_int_p (add_amount, add_amount_cst)))
+    {
+      *addend0 = reg0;
+      *addend1 = reg1;
+      return true;
+    }
+
+  return false;
+}
+
 /* Calculate the cost of calculating X, storing it in *COST.  Result
    is true if the total cost of the operation has now been calculated.  */
 static bool
@@ -15540,6 +16223,9 @@ aarch64_rtx_costs (rtx x, machine_mode mode, int outer ATTRIBUTE_UNUSED,
       switch (GET_CODE (op0))
 	{
 	case MEM:
+	  /* A store is at least one instruction.  The costs below are deltas
+	     over that.  */
+	  *cost = COSTS_N_INSNS (1);
 	  if (speed)
 	    {
 	      rtx address = XEXP (op0, 0);
@@ -16039,8 +16725,26 @@ cost_minus:
       {
 	rtx new_op0;
 
+	if (aarch64_bfi_rtx_p (x, &op0))
+	  {
+	    *cost += rtx_cost (op0, mode, code, 0, speed);
+	    if (speed)
+	      *cost += extra_cost->alu.bfi;
+	    return true;
+	  }
+
 	op0 = XEXP (x, 0);
 	op1 = XEXP (x, 1);
+
+	/* MOVK.  This is one instruction whatever the immediate is.  */
+	if ((mode == SImode || mode == DImode)
+	    && aarch64_movk_plus_p (op0, op1, mode))
+	  {
+	    *cost += rtx_cost (XEXP (op0, 0), mode, AND, 0, speed);
+	    if (speed)
+	      *cost += extra_cost->alu.logical;
+	    return true;
+	  }
 
 cost_plus:
 	if (VECTOR_MODE_P (mode))
@@ -16185,6 +16889,14 @@ cost_plus:
 
           return true;
         }
+
+      if (aarch64_bfi_rtx_p (x, &op0))
+	{
+	  *cost += rtx_cost (op0, mode, code, 0, speed);
+	  if (speed)
+	    *cost += extra_cost->alu.bfi;
+	  return true;
+	}
     /* Fall through.  */
     case XOR:
     case AND:
@@ -16421,6 +17133,15 @@ cost_plus:
     case LSHIFTRT:
     case ASHIFTRT:
     case ASHIFT:
+      if (outer == TRUNCATE && aarch64_raddhn_p (x, mode,&op0, &op1))
+	{
+	  /* RADDHN/RSUBHN.  */
+	  if (speed)
+	    *cost += extra_cost->vect.alu;
+	  *cost += rtx_cost (op0, mode, GET_CODE (op0), 0, speed);
+	  *cost += rtx_cost (op1, mode, GET_CODE (op1), 0, speed);
+	  return true;
+	}
       op0 = XEXP (x, 0);
       op1 = XEXP (x, 1);
 
@@ -17223,7 +17944,7 @@ aarch64_gimple_fold_builtin (gimple_stmt_iterator *gsi)
   switch (code & AARCH64_BUILTIN_CLASS)
     {
     case AARCH64_BUILTIN_GENERAL:
-      new_stmt = aarch64_general_gimple_fold_builtin (subcode, stmt, gsi);
+      new_stmt = aarch64_general_gimple_fold_builtin (subcode, stmt);
       break;
 
     case AARCH64_BUILTIN_SVE:
@@ -17352,7 +18073,8 @@ aarch64_emit_approx_sqrt (rtx dst, rtx src, bool recp)
       if (!flag_finite_math_only
 	  || flag_trapping_math
 	  || !flag_unsafe_math_optimizations
-	  || optimize_function_for_size_p (cfun))
+	  || optimize_function_for_size_p (cfun)
+	  || (!TARGET_SIMD && !aarch64_sve_mode_p (mode)))
 	return false;
     }
   else
@@ -17466,7 +18188,7 @@ aarch64_emit_approx_div (rtx quo, rtx num, rtx den)
       || !use_approx_division_p)
     return false;
 
-  if (!TARGET_SIMD && VECTOR_MODE_P (mode))
+  if (!TARGET_SIMD && !aarch64_sve_mode_p (mode))
     return false;
 
   rtx pg = NULL_RTX;
@@ -17655,6 +18377,9 @@ public:
      in aarch64_base_vec_issue_info for details.  */
   unsigned int general_ops = 0;
 
+  /* The instruction count of the preceding integer unpack stage.  */
+  unsigned int last_unpack_count = 0;
+
   /* The number of load and store operations, under the same scheme
      as above.  */
   unsigned int loads = 0;
@@ -17664,6 +18389,11 @@ public:
      operations, which in the vector code become associated with
      reductions.  */
   unsigned int reduction_latency = 0;
+
+  /* The same, but for dot-product reductions.  It only feeds the suggested
+     unroll factor: reduction_latency also compares loops, and the higher
+     latency there would make short loops lose their dot products.  */
+  unsigned int dot_prod_latency = 0;
 
   /* The number of individual predicate operations.  See the comments
      in aarch64_sve_vec_issue_info for details.  */
@@ -17803,6 +18533,9 @@ aarch64_vec_op_count::dump () const
 		     "  predicate operations = %d\n", pred_ops);
   dump_printf_loc (MSG_NOTE, vect_location,
 		   "  reduction latency = %d\n", reduction_latency);
+  if (dot_prod_latency)
+    dump_printf_loc (MSG_NOTE, vect_location,
+		     "  dot product latency = %d\n", dot_prod_latency);
   if (auto rcpi = rename_cycles_per_iter ())
     dump_printf_loc (MSG_NOTE, vect_location,
 		     "  estimated cycles per iteration to rename = %f\n",
@@ -17847,6 +18580,7 @@ private:
   unsigned int adjust_body_cost (loop_vec_info, const aarch64_vector_costs *,
 				 unsigned int);
   bool prefer_unrolled_loop () const;
+  bool low_iteration_count_p () const;
   unsigned int determine_suggested_unroll_factor (loop_vec_info loop_vinfo);
 
   /* True if we have performed one-time initialization based on the
@@ -17935,6 +18669,11 @@ private:
      this variable gives the number of times that the vector loop would
      iterate, otherwise it is zero.  */
   uint64_t m_num_vector_iterations = 0;
+
+  /* The number of scalar conditions that can break out of the loop before
+     the latch condition.  These form a serial branch-decision chain in the
+     scalar loop.  */
+  unsigned int m_num_early_breaks = 0;
 
   /* Used only when vectorizing loops.  Estimates the number and kind of
      operations that would be needed by one iteration of the scalar
@@ -18073,6 +18812,8 @@ record_potential_advsimd_unrolling (loop_vec_info loop_vinfo)
 void
 aarch64_vector_costs::analyze_loop_vinfo (loop_vec_info loop_vinfo)
 {
+  m_num_early_breaks = LOOP_VINFO_LOOP_CONDS (loop_vinfo).length ();
+
   /* Record the number of times that the vector loop would execute,
      if known.  */
   class loop *loop = LOOP_VINFO_LOOP (loop_vinfo);
@@ -18155,9 +18896,12 @@ aarch64_builtin_vectorization_cost (enum vect_cost_for_stmt type_of_cost,
 		  : simd_costs->int_stmt_cost;
 
       case vec_construct:
-      case vec_deconstruct:
 	elements = estimated_poly_value (TYPE_VECTOR_SUBPARTS (vectype));
 	return elements / 2 + 1;
+
+      case vec_deconstruct:
+	elements = estimated_poly_value (TYPE_VECTOR_SUBPARTS (vectype));
+	return elements * simd_costs->vec_deconstruct_lane_cost;
 
       default:
 	gcc_unreachable ();
@@ -18602,11 +19346,23 @@ aarch64_sve_adjust_stmt_cost (class vec_info *vinfo, vect_cost_for_stmt kind,
   return stmt_cost;
 }
 
-/* Return the cost of implementing STMT_INFO using VECTYPE, given the
+/* The costs that aarch64_vect_stmt_cost can calculate.  */
+enum aarch64_vect_cost_kind
+{
+  /* The cost of issuing the statement.  */
+  AARCH64_VECT_COST_ISSUE,
+
+  /* The latency of the statement's accumulation into a reduction, for
+     statements that accumulate in place, such as dot products.  */
+  AARCH64_VECT_COST_REDUC_LATENCY
+};
+
+/* Return the KIND cost of implementing STMT_INFO using VECTYPE, given the
    default cost STMT_COST.  */
 static fractional_cost
 aarch64_vect_stmt_cost (stmt_vec_info stmt_info, tree vectype,
-		       fractional_cost stmt_cost)
+		       fractional_cost stmt_cost,
+		       aarch64_vect_cost_kind kind = AARCH64_VECT_COST_ISSUE)
 {
   stmt_info = vect_stmt_to_vectorize (stmt_info);
   gcall *call = dyn_cast<gcall *> (STMT_VINFO_STMT (stmt_info));
@@ -18619,16 +19375,53 @@ aarch64_vect_stmt_cost (stmt_vec_info stmt_info, tree vectype,
 
   auto vec_flags = aarch64_classify_vector_mode (TYPE_MODE (vectype));
   bool advsimd_p = vec_flags & VEC_ADVSIMD;
+  bool sve_p = vec_flags & VEC_ANY_SVE;
   bool is_128bit_p = known_eq (GET_MODE_BITSIZE (TYPE_MODE (vectype)), 128);
+  bool latency_p = kind == AARCH64_VECT_COST_REDUC_LATENCY;
   if (assign)
     {
+      /* The latency of the cases below that expand to an integer dot
+	 product.  The checks mirror the dot_prod, sad and reduc_widen_sum
+	 expanders.  */
+      tree lhs_type = TREE_TYPE (gimple_assign_lhs (assign));
+      fractional_cost dot_prod_latency = stmt_cost;
+      if (latency_p && INTEGRAL_TYPE_P (lhs_type))
+	dot_prod_latency
+	  = aarch64_simd_vec_costs_for_flags (vec_flags)->reduc_dotprod_cost;
+
       switch (gimple_assign_rhs_code (assign))
       {
+	case DOT_PROD_EXPR:
+	  return latency_p ? dot_prod_latency : stmt_cost;
+
 	case SAD_EXPR:
+	  /* Without +dotprod, Advanced SIMD accumulates with UADALP or SADALP
+	     instead.  */
+	  if (latency_p)
+	    return sve_p || TARGET_DOTPROD ? dot_prod_latency : stmt_cost;
 	  return stmt_cost * (advsimd_p && is_128bit_p ? 3 : 1);
 
 	case WIDEN_SUM_EXPR:
 	  {
+	    if (latency_p)
+	      {
+		/* The expanders use a dot product against ones only when it
+		   covers the whole widening step.  Test modes as they do:
+		   _Bool is QImode but has precision 1.  */
+		machine_mode from
+		  = TYPE_MODE (TREE_TYPE (gimple_assign_rhs1 (assign)));
+		machine_mode to = TYPE_MODE (lhs_type);
+		bool dot_prod_p;
+		if (sve_p)
+		  dot_prod_p = ((from == QImode && to == SImode)
+				|| (from == HImode && to == DImode)
+				|| (TARGET_SVE2p1_OR_SME2
+				    && from == HImode && to == SImode));
+		else
+		  dot_prod_p = TARGET_DOTPROD && from == QImode && to == SImode;
+		return dot_prod_p ? dot_prod_latency : stmt_cost;
+	      }
+
 	    tree rhs = gimple_assign_rhs1 (assign);
 	    if (!advsimd_p
 		|| TARGET_DOTPROD
@@ -18747,7 +19540,8 @@ aarch64_force_single_cycle (vec_info *vinfo, slp_tree node)
   auto reduc_info = info_for_reduction (as_a <loop_vec_info> (vinfo), node);
   if (!reduc_info)
     return false;
-  return VECT_REDUC_INFO_FORCE_SINGLE_CYCLE (reduc_info);
+  return VECT_REDUC_INFO_FORCE_SINGLE_CYCLE (reduc_info)
+	 || VECT_REDUC_INFO_TYPE (reduc_info) == FOLD_LEFT_REDUCTION;
 }
 
 /* COUNT, KIND and STMT_INFO are the same as for vector_costs::add_stmt_cost
@@ -18764,6 +19558,32 @@ aarch64_vector_costs::count_ops (unsigned int count, vect_cost_for_stmt kind,
   const aarch64_simd_vec_issue_info *simd_issue = ops->simd_issue_info ();
   const aarch64_sve_vec_issue_info *sve_issue = ops->sve_issue_info ();
 
+  /* Multi-step integer conversions create a dependency chain.  For example,
+     a QI -> SI conversion goes through QI -> HI -> SI, and the vectorizer
+     might cost these stages as 2 unpacks followed by 4 unpacks.  Counting
+     just the 6 operations makes them look as though they could all issue
+     in one cycle on a wide enough core.  However, the second stage needs
+     the results of the first, so they cannot all issue together.
+
+     Our issue model only counts operations and does not track these
+     dependencies.  Approximate their effect by rounding the previous
+     stage up to a whole number of issue cycles.  For example, on a core
+     that can issue 4 general operations per cycle, add 2 slots for the
+     first stage above.  Together with the 6 actual unpacks, this gives
+     an estimate of 2 cycles.  Use each model's general issue rate here,
+     and keep the original unpack count for costing the next stage.  */
+  if (kind == vec_promote_demote && node && stmt_info
+      && CONVERT_EXPR_CODE_P (gimple_assign_rhs_code (stmt_info->stmt))
+      && TREE_CODE (TREE_TYPE (SLP_TREE_VECTYPE (node))) == INTEGER_TYPE)
+    {
+      unsigned int width = base_issue->general_ops_per_cycle;
+      ops->general_ops += (CEIL (ops->last_unpack_count, width) * width
+			  - ops->last_unpack_count);
+      ops->last_unpack_count = count;
+    }
+  else
+    ops->last_unpack_count = 0;
+
   /* Calculate the minimum cycles per iteration imposed by a reduction
      operation.  */
   if (stmt_info
@@ -18773,14 +19593,22 @@ aarch64_vector_costs::count_ops (unsigned int count, vect_cost_for_stmt kind,
       unsigned int base
 	= aarch64_in_loop_reduction_latency (m_vinfo, node,
 					     stmt_info, m_vec_flags);
+      unsigned int dot_prod_base = 0;
+      if (!m_costing_for_scalar)
+	dot_prod_base
+	  = aarch64_vect_stmt_cost (stmt_info, SLP_TREE_VECTYPE (node), 0,
+				    AARCH64_VECT_COST_REDUC_LATENCY).ceil ();
       if (m_costing_for_scalar
 	  || aarch64_force_single_cycle (m_vinfo, node))
-	/* ??? Ideally we'd use a tree to reduce the copies down to 1 vector,
-	   and then accumulate that, but at the moment the loop-carried
-	   dependency includes all copies.  */
-	ops->reduction_latency = MAX (ops->reduction_latency, base * count);
-      else
-	ops->reduction_latency = MAX (ops->reduction_latency, base);
+	{
+	  /* ??? Ideally we'd use a tree to reduce the copies down to 1 vector,
+	     and then accumulate that, but at the moment the loop-carried
+	     dependency includes all copies.  */
+	  base *= count;
+	  dot_prod_base *= count;
+	}
+      ops->reduction_latency = MAX (ops->reduction_latency, base);
+      ops->dot_prod_latency = MAX (ops->dot_prod_latency, dot_prod_base);
     }
 
   if (stmt_info && (kind == scalar_stmt || kind == vector_stmt))
@@ -18854,15 +19682,26 @@ aarch64_vector_costs::count_ops (unsigned int count, vect_cost_for_stmt kind,
       /* We currently don't expect these to be used in a loop body.  */
       break;
 
+    case vec_deconstruct:
+      /* add_stmt_cost converts vec_deconstruct to vec_to_scalar.  */
+      gcc_unreachable ();
+
     case vec_perm:
     case vec_promote_demote:
     case vec_construct:
-    case vec_deconstruct:
     case vec_to_scalar:
     case scalar_to_vec:
     case vector_stmt:
     case scalar_stmt:
-      ops->general_ops += count;
+      /* Count predicate conversions on the predicate issue units.  */
+      if (sve_issue
+	  && kind == vec_promote_demote
+	  && node
+	  && SLP_TREE_VECTYPE (node)
+	  && VECTOR_BOOLEAN_TYPE_P (SLP_TREE_VECTYPE (node)))
+	ops->pred_ops += count;
+      else
+	ops->general_ops += count;
       break;
 
     case scalar_load:
@@ -18897,16 +19736,24 @@ aarch64_vector_costs::count_ops (unsigned int count, vect_cost_for_stmt kind,
       && vect_reduc_type (m_vinfo, node) == COND_REDUCTION)
     ops->general_ops += count;
 
-  /* Count the predicate operations needed by an SVE comparison.  */
+  /* Count the general and predicate operations needed by an SVE comparison.  */
   if (stmt_info
       && sve_issue
       && (kind == vector_stmt || kind == vec_to_scalar))
     if (tree type = vect_comparison_type (stmt_info))
       {
-	unsigned int base = (FLOAT_TYPE_P (type)
-			     ? sve_issue->fp_cmp_pred_ops
-			     : sve_issue->int_cmp_pred_ops);
-	ops->pred_ops += base * count;
+	auto cmp_ops = (FLOAT_TYPE_P (type)
+			? sve_issue->fp_cmp_ops
+			: sve_issue->int_cmp_ops);
+	/* Subtracting 1 from cmp_ops because the basic operation count is
+	   already included above.  The effect of this is now the additional
+	   cost of cmp instructions.  */
+	ops->general_ops += (cmp_ops - 1) * count;
+
+	auto cmp_pred_ops = (FLOAT_TYPE_P (type)
+			    ? sve_issue->fp_cmp_pred_ops
+			    : sve_issue->int_cmp_pred_ops);
+	ops->pred_ops += cmp_pred_ops * count;
       }
 
   /* Add any extra overhead associated with LD[234] and ST[234] operations.  */
@@ -19258,6 +20105,21 @@ aarch64_vector_costs::add_stmt_cost (int count, vect_cost_for_stmt kind,
   fractional_cost stmt_cost
     = aarch64_builtin_vectorization_cost (kind, vectype, misalign);
 
+  /* A vec_deconstruct extracts every lane of a vector.  Treat it as one
+     vec_to_scalar per lane, so that the code below that handles
+     vec_to_scalar also applies to it.  The cost of a vec_to_scalar reflects
+     the latency of one transfer.  The lane extractions of a vec_deconstruct
+     are independent of each other, so cost each lane at
+     vec_deconstruct_lane_cost instead.  The rate at which the core can issue
+     the extractions is modelled by the operation counts.  */
+  if (kind == vec_deconstruct)
+    {
+      gcc_checking_assert (vectype);
+      count *= vect_nunits_for_cost (vectype);
+      kind = vec_to_scalar;
+      stmt_cost = aarch64_simd_vec_costs (vectype)->vec_deconstruct_lane_cost;
+    }
+
   bool in_inner_loop_p = (where == vect_body
 			  && stmt_info
 			  && stmt_in_inner_loop_p (m_vinfo, stmt_info));
@@ -19517,6 +20379,18 @@ adjust_body_cost_sve (const aarch64_vec_op_count *ops,
   return sve_cycles_per_iter;
 }
 
+/* Return true if the vector loop is known to iterate so few times that
+   latency matters more than issue rate.  */
+bool
+aarch64_vector_costs::low_iteration_count_p () const
+{
+  unsigned int threshold = aarch64_loop_vect_issue_rate_niters;
+  if (m_vec_flags & VEC_ANY_SVE)
+    threshold = CEIL (threshold, aarch64_estimated_sve_vq ());
+  return (m_num_vector_iterations >= 1
+	  && m_num_vector_iterations < threshold);
+}
+
 unsigned int
 aarch64_vector_costs::
 determine_suggested_unroll_factor (loop_vec_info loop_vinfo)
@@ -19532,6 +20406,11 @@ determine_suggested_unroll_factor (loop_vec_info loop_vinfo)
   if (!sve && !TARGET_SVE2 && m_has_avg)
     return 1;
 
+  /* Unrolling into more dot-product accumulators does not pay off in loops
+     that run only a few vector iterations, the loops that adjust_body_cost
+     costs by latency alone.  */
+  bool use_dot_prod_latency_p = !low_iteration_count_p ();
+
   unsigned int max_unroll_factor = 1;
   for (auto vec_ops : m_ops)
     {
@@ -19542,8 +20421,16 @@ determine_suggested_unroll_factor (loop_vec_info loop_vinfo)
       /* Limit unroll factor to a value adjustable by the user, the default
 	 value is 4. */
       unsigned int unroll_factor = aarch64_vect_unroll_limit;
-      unsigned int factor
-       = vec_ops.reduction_latency > 1 ? vec_ops.reduction_latency : 1;
+      unsigned int latency = vec_ops.reduction_latency;
+      if (use_dot_prod_latency_p)
+	latency = MAX (latency, vec_ops.dot_prod_latency);
+      unsigned int factor = latency > 1 ? latency : 1;
+      /* Adv.SIMD early-break loops reduce the vector condition to a scalar
+	 branch decision.  A single-vector loop serializes one compare through
+	 the reduction and the scalar branch.  Two vectors let independent
+	 compares run before the reduction.  */
+      if (!sve && m_num_early_breaks)
+	factor = MAX (factor, 2);
       unsigned int temp;
 
       /* Sanity check, this should never happen.  */
@@ -19572,9 +20459,12 @@ determine_suggested_unroll_factor (loop_vec_info loop_vinfo)
 	  temp = CEIL (factor * vec_issue->general_ops_per_cycle,
 		       vec_ops.general_ops);
 	  unroll_factor = MIN (unroll_factor, temp);
-	 }
+	}
       max_unroll_factor = MAX (max_unroll_factor, unroll_factor);
     }
+
+  if (!sve && m_num_early_breaks)
+    max_unroll_factor = MIN (max_unroll_factor, 2);
 
   /* For known iteration loops, cap suggested unroll factor to avoid redundant
      unrolled chunks.  Use CEIL rather than truncating division to make sure
@@ -19613,6 +20503,26 @@ adjust_body_cost (loop_vec_info loop_vinfo,
 
   fractional_cost scalar_cycles_per_iter
     = scalar_ops.min_cycles_per_iter () * estimated_vf;
+  if (m_num_early_breaks)
+    {
+      /* Counted loops also test the main loop exit each iteration.  */
+      unsigned int num_scalar_branches
+	= m_num_early_breaks + !LOOP_VINFO_NITERS_UNCOUNTED_P (loop_vinfo);
+      fractional_cost scalar_control_cycles_per_iter
+	= fractional_cost (estimated_vf) * num_scalar_branches;
+      if (scalar_cycles_per_iter < scalar_control_cycles_per_iter)
+	{
+	  scalar_cycles_per_iter = scalar_control_cycles_per_iter;
+	  if (dump_enabled_p ())
+	    dump_printf_loc (MSG_NOTE, vect_location,
+			     "Increasing scalar issue estimate to %f cycles"
+			     " per vector iteration to account for %u serial"
+			     " loop-exit gcond%s per scalar iteration\n",
+			     scalar_cycles_per_iter.as_double (),
+			     num_scalar_branches,
+			     num_scalar_branches == 1 ? "" : "s");
+	}
+    }
 
   fractional_cost vector_cycles_per_iter = vector_ops.min_cycles_per_iter ();
 
@@ -19661,12 +20571,6 @@ adjust_body_cost (loop_vec_info loop_vinfo,
 	}
     }
 
-  /* Decide whether to stick to latency-based costs or whether to try to
-     take issue rates into account.  */
-  unsigned int threshold = aarch64_loop_vect_issue_rate_niters;
-  if (m_vec_flags & VEC_ANY_SVE)
-    threshold = CEIL (threshold, aarch64_estimated_sve_vq ());
-
   /* Increase the cost of the vector code if it looks like the vector code has
      limited throughput due to outer-loop vectorization.  As a rough estimate we
      require at least half the operations be a duplicate expression.  This is an
@@ -19686,8 +20590,9 @@ adjust_body_cost (loop_vec_info loop_vinfo,
 			 " low throughput of per iteration due to splats\n",
 			 body_cost);
     }
-  else if (m_num_vector_iterations >= 1
-	   && m_num_vector_iterations < threshold)
+  /* Decide whether to stick to latency-based costs or whether to try to
+     take issue rates into account.  */
+  else if (low_iteration_count_p ())
     {
       if (dump_enabled_p ())
 	dump_printf_loc (MSG_NOTE, vect_location,
@@ -20493,6 +21398,14 @@ aarch64_override_options_internal (struct gcc_options *opts,
       & AARCH64_EXTRA_TUNE_DISPATCH_SCHED)
     gcc_assert (aarch64_tune_params.dispatch_constraints != NULL);
 
+  /* Prefer SVE main loops that operate on full vectors, handling the
+     tail in a separate epilogue rather than with fully-masked WHILELO
+     loops.  */
+  if (aarch64_tune_params.extra_tuning_flags
+      & AARCH64_EXTRA_TUNE_PREFER_SVE_FULL_VECTORS)
+    SET_OPTION_IF_UNSET (opts, opts_set, param_vect_partial_vector_usage,
+			 1);
+
   /* Enable possible unprofitable vectorization.  */
   if (opts->x_flag_aarch64_max_vectorization)
     SET_OPTION_IF_UNSET (opts, opts_set,
@@ -20506,6 +21419,13 @@ aarch64_override_options_internal (struct gcc_options *opts,
     SET_OPTION_IF_UNSET (opts, opts_set,
 			 aarch64_autovec_preference,
 			 opts->x_autovec_preference);
+
+  /* Try vectorizing basic blocks using partial vectors before falling back
+     to splitting SLP groups, if we have SVE.  */
+  SET_OPTION_IF_UNSET (opts, opts_set, param_vect_bb_prefer_partial_vectors,
+		       ((isa_flags & AARCH64_FL_SVE)
+			&& (opts->x_aarch64_autovec_preference
+			    != AARCH64_AUTOVEC_ASIMD_ONLY)));
 
   aarch64_override_options_after_change_1 (opts);
 }
@@ -21631,6 +22551,7 @@ aarch64_parse_fmv_features (string_slice str, aarch64_feature_flags *isa_flags,
 			    unsigned int *priority,
 			    std::string *invalid_extension)
 {
+  aarch64_fmv_feature_mask mask = 0ULL;
   if (feature_mask)
     *feature_mask = 0ULL;
   if (priority)
@@ -21661,19 +22582,15 @@ aarch64_parse_fmv_features (string_slice str, aarch64_feature_flags *isa_flags,
 	    {
 	      if (isa_flags)
 		*isa_flags |= aarch64_fmv_feature_data[i].opt_flags;
-	      if (feature_mask)
+	      if (mask & aarch64_fmv_feature_data[i].feature_mask)
 		{
-		  auto old_feature_mask = *feature_mask;
-		  *feature_mask |= aarch64_fmv_feature_data[i].feature_mask;
-		  if (*feature_mask == old_feature_mask)
-		    {
-		      /* Duplicate feature.  */
-		      if (invalid_extension)
-			*invalid_extension
-			  = std::string (ext.begin (), ext.size ());
-		      return AARCH_PARSE_DUPLICATE_FEATURE;
-		    }
+		  /* Duplicate feature.  */
+		  if (invalid_extension)
+		    *invalid_extension
+		      = std::string (ext.begin (), ext.size ());
+		  return AARCH_PARSE_DUPLICATE_FEATURE;
 		}
+	      mask |= aarch64_fmv_feature_data[i].feature_mask;
 	      break;
 	    }
 	}
@@ -21695,7 +22612,8 @@ aarch64_parse_fmv_features (string_slice str, aarch64_feature_flags *isa_flags,
       /* Save the whole argument for diagnostics.  */
       string_slice arg = argument;
       string_slice name = string_slice::tokenize (&argument, "=").strip ();
-      argument = argument.strip ();
+      if (argument.is_valid ())
+	argument = argument.strip ();
       if (!argument.is_valid () || argument.empty ())
 	{
 	  *invalid_extension = std::string (arg.begin (), arg.size ());
@@ -21741,6 +22659,8 @@ aarch64_parse_fmv_features (string_slice str, aarch64_feature_flags *isa_flags,
 	}
     }
 
+  if (feature_mask)
+    *feature_mask = mask;
   return AARCH_PARSE_OK;
 }
 
@@ -24158,6 +25078,38 @@ aarch64_full_sve_mode (scalar_mode mode)
     }
 }
 
+/* Return the 16-bit vector mode for element mode MODE, if it exists.  */
+static opt_machine_mode
+aarch64_v16_mode (scalar_mode mode)
+{
+  switch (mode)
+    {
+    case E_QImode:
+      return V2QImode;
+    default:
+      return {};
+    }
+}
+
+/* Return the 32-bit vector mode for element mode MODE, if it exists.  */
+static opt_machine_mode
+aarch64_v32_mode (scalar_mode mode)
+{
+  switch (mode)
+    {
+    case E_HFmode:
+      return V2HFmode;
+    case E_BFmode:
+      return V2BFmode;
+    case E_HImode:
+      return V2HImode;
+    case E_QImode:
+      return V4QImode;
+    default:
+      return {};
+    }
+}
+
 /* Return the 64-bit Advanced SIMD vector mode for element mode MODE,
    if it exists.  */
 opt_machine_mode
@@ -24220,13 +25172,18 @@ aarch64_simd_container_mode (scalar_mode mode, poly_int64 width)
       && known_eq (width, BITS_PER_SVE_VECTOR))
     return aarch64_full_sve_mode (mode).else_mode (word_mode);
 
-  gcc_assert (known_eq (width, 64) || known_eq (width, 128));
+  gcc_assert (known_eq (width, 16) || known_eq (width, 32)
+	      || known_eq (width, 64) || known_eq (width, 128));
   if (TARGET_BASE_SIMD)
     {
       if (known_eq (width, 128))
 	return aarch64_v128_mode (mode).else_mode (word_mode);
-      else
+      if (known_eq (width, 64))
 	return aarch64_v64_mode (mode).else_mode (word_mode);
+      if (known_eq (width, 32))
+	return aarch64_v32_mode (mode).else_mode (word_mode);
+      if (known_eq (width, 16))
+	return aarch64_v16_mode (mode).else_mode (word_mode);
     }
   return word_mode;
 }
@@ -24336,6 +25293,7 @@ aarch64_autovectorize_vector_modes (vector_modes *modes, bool)
 
   if (aarch64_force_autovec_mode != VOIDmode)
     {
+      modes->truncate (0);
       modes->safe_push (aarch64_force_autovec_mode);
       return 0;
     }
@@ -25286,7 +26244,10 @@ aarch64_expand_maskloadstore (rtx *operands, machine_mode mode)
      128 bits are loaded/stored, emit an ASIMD load/store.  */
   int vl = aarch64_partial_ptrue_length (operands[2]);
   int width = vl * GET_MODE_UNIT_BITSIZE (mode);
+
+  /* A forwarded 128-bit load needs an Adv. SIMD register move.  */
   if (width <= 128
+      && (width != 128 || TARGET_SIMD)
       && pow2p_hwi (vl)
       && (vl == 1
 	  || (!BYTES_BIG_ENDIAN
@@ -25295,8 +26256,6 @@ aarch64_expand_maskloadstore (rtx *operands, machine_mode mode)
       machine_mode new_mode;
       if (known_eq (width, 128))
 	new_mode = V16QImode;
-      else if (known_eq (width, 64))
-	new_mode = V8QImode;
       else
 	new_mode = int_mode_for_size (width, 0).require ();
       aarch64_emit_load_store_through_mode (operands[0], operands[1],
@@ -25313,6 +26272,38 @@ aarch64_simd_valid_mov_imm (rtx op)
   return aarch64_simd_valid_imm (op, NULL, AARCH64_CHECK_MOV);
 }
 
+/* Return true if OP is a floating-point constant >= 0.  */
+static bool
+nonnegative_scalar_constant_p (rtx op)
+{
+  if (!CONST_DOUBLE_P (op))
+    return false;
+
+  const real_value *r = CONST_DOUBLE_REAL_VALUE (op);
+  return real_compare (GE_EXPR, r, &dconst0);
+}
+
+/* Return true if OP is a floating-point constant >= 0 or a vector thereof.  */
+bool
+aarch64_nonnegative_constant_p (rtx op, machine_mode mode)
+{
+  if (CONST_DOUBLE_P (op))
+    return nonnegative_scalar_constant_p (op);
+
+  if (CONST_VECTOR_P (op))
+    {
+      if (!GET_MODE_NUNITS (mode).is_constant ())
+	return false;
+
+      for (int i = 0; i < GET_MODE_NUNITS (mode).to_constant (); i++)
+	if (!nonnegative_scalar_constant_p (CONST_VECTOR_ELT (op, i)))
+	  return false;
+
+      return true;
+    }
+
+  return false;
+}
 
 /* Return true if OP is an FP constant vector in which the low register
    element can be materialized using FMOV and all other elements are zero.  */
@@ -25582,6 +26573,31 @@ aarch64_gen_shareable_zero (machine_mode mode)
   return lowpart_subreg (mode, reg, GET_MODE (reg));
 }
 
+/* Return a shareable predicate register with one active bit per ELEMENT_SIZE
+   bytes in the first VL bytes, viewed in mode MODE.
+   This is for fixed-width Adv.SIMD sequences that want to use SVE flags for
+   a vector branch.  Hoisting the predicate constant avoids recreating it in
+   every loop iteration.  */
+
+rtx
+aarch64_gen_shareable_ptrue (machine_mode mode, unsigned int vl,
+			    unsigned int element_size)
+{
+  gcc_assert (vl == 8 || vl == 16);
+  gcc_assert (element_size && vl % element_size == 0);
+
+  rtx_vector_builder builder (VNx16BImode, vl, 2);
+  for (unsigned int i = 0; i < vl; ++i)
+    builder.quick_push (i % element_size == 0
+			? CONST1_RTX (BImode) : CONST0_RTX (BImode));
+  for (unsigned int i = 0; i < vl; ++i)
+    builder.quick_push (CONST0_RTX (BImode));
+
+  rtx reg = aarch64_get_shareable_reg (&cfun->machine->advsimd_ptrue_insn,
+				       builder.build ());
+  return lowpart_subreg (mode, reg, GET_MODE (reg));
+}
+
 /* INSN is some form of extension or shift that can be split into a
    permutation involving a shared zero.  Return true if we should
    perform such a split.
@@ -25706,6 +26722,164 @@ bool
 aarch64_simd_lowpart_of_p (rtx x, rtx v)
 {
   return rtx_equal_p (x, lowpart_subreg (GET_MODE (x), v, GET_MODE (v)));
+}
+
+/* Split a saturating addition or subtraction into a sequence that computes
+   the result in general registers, rather than transferring the operands to
+   and from the FP registers to use [SU]QADD or [SU]QSUB.
+
+   CODE is the saturating operation and MODE the mode of its operands.  DST is
+   the destination and OP1 and OP2 are the operands.  OP2 may be a constant only
+   when MODE is SImode or DImode.  LIMIT is a scratch register used to hold the
+   saturating limit (which only signed operations need) and TMP a second
+   scratch (which only QI and HI modes need).  Either may be NULL_RTX when the
+   operation does not require it.
+
+   For SI and DI modes the flags set by ADDS or SUBS describe the operation
+   exactly, so the saturated result can be selected against the limit directly.
+   QI and HI mode values cannot overflow a W register, so shifting those up to
+   the top of the register first makes the flags describe the narrow
+   operation and at the same time discards the bits above the mode.  This saves
+   a separate extension.  */
+
+void
+aarch64_split_saturating_arith (rtx_code code, machine_mode mode, rtx dst,
+				rtx op1, rtx op2, rtx limit, rtx tmp)
+{
+  bool signed_p = (code == SS_PLUS || code == SS_MINUS);
+  bool minus_p = (code == SS_MINUS || code == US_MINUS);
+
+  /* QI/HI modes have to be computed in SI mode.  */
+  int shift = 0;
+  if (mode == QImode || mode == HImode)
+    {
+      /* The amount to left-shift by to reach the top of the register.  */
+      shift = GET_MODE_BITSIZE ((machine_mode) SImode).to_constant ()
+	      - GET_MODE_BITSIZE (mode).to_constant ();
+      mode = SImode;
+    }
+
+  int bits = GET_MODE_BITSIZE (mode).to_constant ();
+
+  if (shift > 0)
+    {
+      gcc_assert (REG_P (op2) && tmp);
+      /* Refer to QI or HI mode operands using SI mode (i.e. W) registers.  The
+	 scratches are already SImode.  */
+      dst = gen_rtx_REG (mode, REGNO (dst));
+      op1 = gen_rtx_REG (mode, REGNO (op1));
+      op2 = gen_rtx_REG (mode, REGNO (op2));
+
+      /* Only the first operand is shifted to the top of its register here as
+	 the add or subtract can take the shift of the second one as part of the
+	 instruction.  The result has to go in TMP rather than DST because DST
+	 is not earlyclobber so it may be the same register as OP2.  */
+      emit_insn (
+	gen_rtx_SET (tmp, gen_rtx_ASHIFT (mode, op1, GEN_INT (shift))));
+      op1 = tmp;
+    }
+
+  /* Work out the value to use when the operation saturates and emit the
+     flag-setting add or subtract.  The unsigned saturating value is 0 for minus
+     operations and all-ones for plus.  */
+  rtx saturated = minus_p ? const0_rtx : gen_int_mode (-1, mode);
+  if (REG_P (op2))
+    {
+      if (signed_p)
+	{
+	  /* Signed operations use LIMIT as a scratch register.  */
+	  gcc_assert (limit != NULL_RTX);
+
+	  /* The signed saturating limit can be computed off the sign of OP1.
+	     An overflowing SS_PLUS has SIGN (OP1) == SIGN (OP2) and an
+	     overflowing SS_MINUS has SIGN (OP1) != SIGN (OP2).  For example,
+	     for SI mode:
+
+	       OP1 >= 0: 0x00000000 ^ INT_MAX = INT_MAX
+	       OP1 <  0: 0xFFFFFFFF ^ INT_MAX = INT_MIN
+
+	     ... and likewise for the other modes.  OP1 is used here to read the
+	     sign bit as it has been shifted for QI/HI mode and the bits above
+	     the mode would be undefined for OP2.  */
+	  rtx sign_shift = GEN_INT (bits - 1);
+	  emit_insn (
+	    gen_rtx_SET (limit, gen_rtx_ASHIFTRT (mode, op1, sign_shift)));
+
+	  /* SS_PLUS selects INT_MIN as CSINV computes ~LIMIT, so ~INT_MIN
+	     becomes INT_MAX.  */
+	  wide_int w = minus_p ? wi::max_value (mode, SIGNED)
+			       : wi::min_value (mode, SIGNED);
+	  rtx mask = immed_wide_int_const (w, mode);
+	  emit_insn (gen_rtx_SET (limit, gen_rtx_XOR (mode, limit, mask)));
+
+	  /* Generate ~LIMIT to match the CSINV pattern for SS_PLUS.  */
+	  saturated = minus_p ? limit : gen_rtx_NOT (mode, limit);
+	}
+
+      /* Fold the shift of the second operand into the instruction for QI and HI
+	 modes.  */
+      if (minus_p)
+	emit_insn (shift > 0 ? gen_subs_imm (ASHIFT, mode, dst, op1, op2,
+					     GEN_INT (shift))
+			     : gen_sub3_compare1 (mode, dst, op1, op2));
+      else
+	emit_insn (shift > 0 ? gen_adds_imm (ASHIFT, mode, dst, op2,
+					     GEN_INT (shift), op1)
+			     : gen_add3_compare0 (mode, dst, op1, op2));
+    }
+  else
+    {
+      /* A constant second operand.  Only reachable for SI and DI modes due to
+	 the QI/HI patterns requiring a register_operand.  */
+      gcc_assert (shift == 0);
+      auto imm = INTVAL (op2);
+      rtx neg_imm = gen_int_mode (-imm, mode);
+
+      /* Operand 2 sets the flags and operand 3 is added, and the pattern
+	 requires them to be negatives of each other.  Which way round they go
+	 selects SUBS or ADDS.  */
+      rtx cmp_imm = minus_p ? op2 : neg_imm;
+      rtx add_imm = minus_p ? neg_imm : op2;
+      emit_insn (gen_sub3_compare1_imm (mode, dst, op1, cmp_imm, add_imm));
+
+      if (signed_p)
+	{
+	  bool want_max = (imm >= 0) ^ minus_p;
+	  wide_int lim = want_max ? wi::max_value (mode, SIGNED)
+				  : wi::min_value (mode, SIGNED);
+	  emit_insn (gen_rtx_SET (limit, immed_wide_int_const (lim, mode)));
+	  saturated = limit;
+	}
+    }
+
+  /* Select between the computed result and the saturating limit.  CSINV only
+     matches with the complement in the true arm, so that case tests for
+     overflow rather than for its absence.  */
+  rtx cc = gen_rtx_REG (signed_p ? E_CC_Vmode : CCmode, CC_REGNUM);
+  if (GET_CODE (saturated) == NOT)
+    {
+      gcc_assert (code == SS_PLUS);
+      emit_insn (gen_rtx_SET (
+	dst, gen_rtx_IF_THEN_ELSE (mode, gen_rtx_NE (mode, cc, const0_rtx),
+				   saturated, dst)));
+    }
+  else
+    {
+      rtx no_ovf = (signed_p  ? gen_rtx_EQ (mode, cc, const0_rtx)
+		    : minus_p ? gen_rtx_GEU (mode, cc, const0_rtx)
+			      : gen_rtx_LTU (mode, cc, const0_rtx));
+      emit_insn (
+	gen_rtx_SET (dst, gen_rtx_IF_THEN_ELSE (mode, no_ovf, dst, saturated)));
+    }
+
+  /* Bring a narrow result back down.  */
+  if (shift > 0)
+    {
+      rtx amount = GEN_INT (shift);
+      rtx back = (signed_p ? gen_rtx_ASHIFTRT (mode, dst, amount)
+			   : gen_rtx_LSHIFTRT (mode, dst, amount));
+      emit_insn (gen_rtx_SET (dst, back));
+    }
 }
 
 /* Return a PARALLEL containing NELTS elements, with element I equal
@@ -26984,6 +28158,19 @@ aarch64_sve_expand_vector_init_subvector (rtx target, rtx vals)
   return;
 }
 
+/* Return X in the low bits of a new register of mode VMODE, using an
+   insert that clears the upper SVE bits.  X is a scalar or a 128-bit vector.  */
+
+static rtx
+aarch64_sve_load_elt0 (machine_mode vmode, rtx x)
+{
+  rtx res = gen_reg_rtx (vmode);
+  emit_set_insn (res, gen_rtx_UNSPEC (vmode,
+				      gen_rtvec (2, CONST0_RTX (vmode), x),
+				      UNSPEC_INSR));
+  return res;
+}
+
 /* Emit a load/store from a subreg of SRC to a subreg of DEST.
    The subregs have mode NEW_MODE. Use only for reg<->mem moves.  */
 void
@@ -26997,24 +28184,23 @@ aarch64_emit_load_store_through_mode (rtx dest, rtx src, machine_mode new_mode)
   if (MEM_P (src))
     {
       rtx tmp = force_reg (new_mode, adjust_address (src, new_mode, 0));
-      if (!VECTOR_MODE_P (new_mode))
+
+      if (VECTOR_MODE_P (new_mode)
+	  && known_eq (GET_MODE_SIZE (int_mode), GET_MODE_SIZE (new_mode)))
+	tmp_reg = force_lowpart_subreg (int_mode, tmp, new_mode);
+      else
 	{
-	  machine_mode full_mode = int_mode;
-	  auto vmode = aarch64_classify_vector_mode (int_mode);
-	  /* Partial vectors have to go through a full mode insert since we
-	     don't support inserting an partial vectors.  */
-	  if (GET_MODE_INNER (int_mode) != new_mode || (vmode & VEC_PARTIAL))
+	  machine_mode full_mode = new_mode;
+	  if (!VECTOR_MODE_P (new_mode))
 	    full_mode
 	      = aarch64_full_sve_mode (as_a <scalar_mode> (new_mode)).require ();
 
-	  /* Create an SVE register with the top bits explicitly zero'd.  */
-	  tmp_reg = force_reg (full_mode, CONST0_RTX (full_mode));
-	  emit_insr (tmp_reg, tmp);
+	  /* Keep the clearing move even when the load is forwarded.  */
+	  tmp_reg = aarch64_sve_load_elt0 (full_mode, tmp);
 	  if (full_mode != int_mode)
 	    tmp_reg = force_lowpart_subreg (int_mode, tmp_reg, full_mode);
 	}
-      else
-	tmp_reg = force_lowpart_subreg (int_mode, tmp, new_mode);
+
       emit_move_insn (dest, force_lowpart_subreg (mode, tmp_reg, int_mode));
     }
   else
@@ -28840,6 +30026,152 @@ aarch64_evpc_hvla (struct expand_vec_perm_d *d)
   return try_zip () || try_uzp () || try_extq () || try_dupq ();
 }
 
+/* Pack D's constant indices into BITS-bit fields.  For LUTI2/4, repeat the
+   packed pattern into the unused part of SEL_MODE too, to give immediate
+   materialization more freedom.  Only use those forms when the selector
+   needs no constant-pool load.  For LUTI6, pack all the indices and leave
+   the unused high bytes zero.  Stepped scalable selectors need another
+   expansion.  */
+
+static rtx
+aarch64_evpc_luti_indices (struct expand_vec_perm_d *d, unsigned int bits,
+			  machine_mode sel_mode)
+{
+  poly_int64 nelt = d->perm.length ();
+  unsigned int npatterns, packed_npatterns;
+  if (bits == 6)
+    {
+      npatterns = nelt.to_constant ();
+      packed_npatterns = GET_MODE_NUNITS (sel_mode).to_constant ();
+    }
+  else
+    {
+      const auto &encoding = d->perm.encoding ();
+      if (encoding.nelts_per_pattern () != 1)
+	return NULL_RTX;
+      npatterns = encoding.npatterns ();
+      packed_npatterns = CEIL (npatterns * bits, BITS_PER_UNIT);
+    }
+  rtx_vector_builder builder (sel_mode, packed_npatterns, 1);
+  /* Two-input LUTI4 reads eight halfwords from each register,
+     even when the input vectors are wider than that.  */
+  bool remap_inputs = bits == 4 && !d->one_vector_p;
+  unsigned int value = 0, nbits = 0, next = 0;
+  unsigned int nbytes = CEIL (npatterns * bits, BITS_PER_UNIT);
+  for (unsigned int i = 0; i < nbytes; ++i)
+    {
+      /* Append indices until we have a complete byte.  LUTI6 fields can
+	 straddle bytes, so keep any unused bits for the next byte.  */
+      while (nbits < BITS_PER_UNIT)
+	{
+	  poly_int64 elt = d->perm[next % npatterns];
+	  bool second = remap_inputs && known_ge (elt, nelt);
+	  if (second)
+	    elt -= nelt;
+	  HOST_WIDE_INT index;
+	  if (!elt.is_constant (&index)
+	      || !IN_RANGE (index, 0, remap_inputs ? 7 : (1U << bits) - 1))
+	    return NULL_RTX;
+	  value |= (index + (second ? 8 : 0)) << nbits;
+	  nbits += bits;
+	  ++next;
+	}
+      builder.quick_push (gen_int_mode (value, QImode));
+      value >>= BITS_PER_UNIT;
+      nbits -= BITS_PER_UNIT;
+    }
+  /* LUTI6 leaves the rest of the selector zero.  */
+  for (unsigned int i = nbytes; i < packed_npatterns; ++i)
+    builder.quick_push (const0_rtx);
+  rtx sel = builder.build ();
+  if (bits != 6 && !aarch64_simd_valid_mov_imm (sel))
+    return NULL_RTX;
+  return sel;
+}
+
+/* Try to implement D using LUTI2, LUTI4 or LUTI6, as selected by BITS.
+   Prefer LUTI2/4 when their packed selectors can be loaded as an immediate.
+   LUTI6 can implement any two-input permutation with 32 elements, avoiding
+   the two TBLs and their combining operations.  */
+
+static bool
+aarch64_evpc_luti (struct expand_vec_perm_d *d, unsigned int bits)
+{
+  machine_mode mode = d->vmode;
+  bool sve_p = d->vec_flags == VEC_SVE_DATA;
+  /* LUTI only supports .B and .H.  */
+  if (GET_MODE_UNIT_SIZE (mode) > 2
+      || (!sve_p && (d->vec_flags != VEC_ADVSIMD
+		    || !known_eq (GET_MODE_SIZE (mode), 16))))
+    return false;
+
+  bool two_tables;
+  if (bits == 6)
+    {
+      if (!sve_p || !TARGET_SVE2p3 || !TARGET_NON_STREAMING
+	  || d->one_vector_p || !known_eq (GET_MODE_NUNITS (mode), 32))
+	return false;
+      two_tables = true;
+    }
+  else
+    {
+      if (!TARGET_LUT || BYTES_BIG_ENDIAN
+	  || (sve_p && !TARGET_SVE2_OR_SME2))
+	return false;
+
+      /* Advanced SIMD halfword LUTI4 always needs two table registers.
+	 SVE needs two below VL == 256 or when using both inputs.  */
+      two_tables = (bits == 4 && GET_MODE_UNIT_SIZE (mode) == 2
+		    && (!d->one_vector_p
+			|| !known_ge (GET_MODE_SIZE (mode), 32)));
+      if (!d->one_vector_p && !two_tables)
+	return false;
+
+      /* Duplicating the table does not make its upper half accessible, but
+	 there's an open question whether a DUP or EXT like rotation could be
+	 used to get access.  For now just reject.  */
+      if (two_tables && d->one_vector_p
+	  && !d->perm.all_in_range_p (0, 8))
+	return false;
+    }
+
+  machine_mode sel_mode = sve_p ? VNx16QImode : V8QImode;
+  rtx sel = aarch64_evpc_luti_indices (d, bits, sel_mode);
+  if (!sel)
+    return false;
+  if (d->testing_p)
+    return true;
+
+  machine_mode table_mode = mode;
+  rtx table = d->op0;
+  if (two_tables)
+    {
+      table_mode = aarch64_array_mode (mode, 2).require ();
+      table = gen_reg_rtx (table_mode);
+      /* Emit clobber to start live region for the entire table.  */
+      emit_clobber (table);
+      emit_move_insn (gen_lowpart (mode, table), d->op0);
+      emit_move_insn (simplify_gen_subreg (mode, table, table_mode,
+					 GET_MODE_SIZE (mode)), d->op1);
+    }
+  else if (!sve_p && GET_MODE_UNIT_SIZE (mode) == 2)
+    {
+      /* LUTI2 uses only the low four halfwords of the input.  */
+      table_mode = mode_for_vector (GET_MODE_INNER (mode), 4).require ();
+      table = gen_lowpart (table_mode, table);
+    }
+  sel = force_reg (sel_mode, sel);
+  if (bits == 6)
+    emit_insn (gen_aarch64_sve_luti6 (mode, d->target, table, sel));
+  else if (sve_p)
+    emit_insn (gen_aarch64_sve_luti (bits, table_mode, d->target, table,
+				     sel, const0_rtx));
+  else
+    emit_insn (gen_aarch64_lut (table_mode, sel_mode, d->target, table,
+				sel, const0_rtx, GEN_INT (bits)));
+  return true;
+}
+
 static bool
 aarch64_evpc_tbl (struct expand_vec_perm_d *d)
 {
@@ -29172,6 +30504,10 @@ aarch64_expand_vec_perm_const_1 (struct expand_vec_perm_d *d)
 	    return true;
 	  else if (aarch64_evpc_reencode (d))
 	    return true;
+	  else if (aarch64_evpc_luti (d, 2)
+		   || aarch64_evpc_luti (d, 4)
+		   || aarch64_evpc_luti (d, 6))
+	    return true;
 
 	  if (d->vec_flags == VEC_SVE_DATA)
 	    return aarch64_evpc_sve_tbl (d);
@@ -29234,7 +30570,7 @@ aarch64_vectorize_vec_perm_const (machine_mode vmode, machine_mode op_mode,
     {
       d.op1 = op1;
       if (d.op1 && !register_operand (d.op1, op_mode))
-       d.op1 = force_reg (op_mode, d.op1);
+	d.op1 = force_reg (op_mode, d.op1);
     }
   d.testing_p = !target;
 
@@ -29247,6 +30583,7 @@ aarch64_vectorize_vec_perm_const (machine_mode vmode, machine_mode op_mode,
 
   return ret;
 }
+
 /* Generate a byte permute mask for a register of mode MODE,
    which has NUNITS units.  */
 
@@ -29272,15 +30609,19 @@ aarch64_reverse_mask (machine_mode mode, unsigned int nunits)
 
 /* Expand an SVE integer comparison using the SVE equivalent of:
 
-     (set TARGET (CODE OP0 OP1)).  */
+     (set TARGET (CODE OP0 OP1)).
+
+   If PRED is nonnull, use it as the governing predicate instead of an
+   all-true predicate.  */
 
 void
-aarch64_expand_sve_vec_cmp_int (rtx target, rtx_code code, rtx op0, rtx op1)
+aarch64_expand_sve_vec_cmp_int (rtx target, rtx_code code, rtx op0, rtx op1,
+				rtx pred)
 {
   machine_mode pred_mode = GET_MODE (target);
   machine_mode data_mode = GET_MODE (op0);
   rtx res = aarch64_sve_emit_int_cmp (target, pred_mode, code, data_mode,
-				      op0, op1);
+				      op0, op1, pred);
   if (!rtx_equal_p (target, res))
     emit_move_insn (target, res);
 }
@@ -29353,18 +30694,31 @@ aarch64_emit_sve_or_fp_conds (rtx target, rtx_code code1, rtx_code code2,
 /* Emit the SVE equivalent of:
 
       (set TMP (unspec [PRED KNOWN_PTRUE_P OP0 OP1] UNSPEC_COND_<X>))
-      (set TARGET (not TMP))
+      (set TARGET (and (not TMP) INVERT_PRED))
 
    where <X> is the operation associated with comparison CODE.
-   KNOWN_PTRUE_P is true if PRED is known to be a PTRUE.  */
+   KNOWN_PTRUE_P is true if PRED is known to be a PTRUE.  INVERT_PRED
+   controls the inversion and can include unordered lanes excluded by PRED.  */
 
 static void
 aarch64_emit_sve_invert_fp_cond (rtx target, rtx_code code, rtx pred,
-				 bool known_ptrue_p, rtx op0, rtx op1)
+				 bool known_ptrue_p, rtx op0, rtx op1,
+				 rtx invert_pred)
 {
-  rtx tmp = gen_reg_rtx (GET_MODE (target));
+  machine_mode mode = GET_MODE (target);
+  /* Without observable exceptions, compare all lanes and apply the mask
+     during inversion.  This lets combine form NOR from two comparisons
+     instead of serializing them through an inverted predicate.  */
+  if (!known_ptrue_p && !flag_trapping_math && !flag_signaling_nans)
+    {
+      pred = aarch64_sve_fp_pred (GET_MODE (op0), nullptr);
+      known_ptrue_p = GET_MODE (pred) == mode;
+    }
+
+  rtx tmp = gen_reg_rtx (mode);
   aarch64_emit_sve_fp_cond (tmp, code, pred, known_ptrue_p, op0, op1);
-  aarch64_emit_unop (target, one_cmpl_optab, tmp);
+  emit_insn (gen_aarch64_pred_one_cmpl_z (mode, target,
+					gen_lowpart (mode, invert_pred), tmp));
 }
 
 /* Expand an SVE floating-point comparison using the SVE equivalent of:
@@ -29372,14 +30726,21 @@ aarch64_emit_sve_invert_fp_cond (rtx target, rtx_code code, rtx pred,
      (set TARGET (CODE OP0 OP1)).  */
 
 void
-aarch64_expand_sve_vec_cmp_float (rtx target, rtx_code code, rtx op0, rtx op1)
+aarch64_expand_sve_vec_cmp_float (rtx target, rtx_code code, rtx op0, rtx op1,
+				  rtx pred)
 {
   machine_mode data_mode = GET_MODE (op0);
-  rtx pred = aarch64_sve_fp_pred (data_mode, nullptr);
+  bool pred_supplied_p = pred != NULL_RTX;
+  if (!pred)
+    pred = aarch64_sve_fp_pred (data_mode, nullptr);
+  else
+    pred = aarch64_sve_emit_masked_fp_pred (data_mode, pred);
 
   /* The governing and destination modes.  */
   machine_mode pred_mode = GET_MODE (pred);
   machine_mode target_mode = GET_MODE (target);
+  if (!aarch64_simd_reg_or_zero (op1, data_mode))
+    op1 = force_reg (data_mode, op1);
 
   /* For partial vector modes, the choice of predicate mode depends
      on whether we need to suppress exceptions for inactive elements.
@@ -29392,7 +30753,7 @@ aarch64_expand_sve_vec_cmp_float (rtx target, rtx_code code, rtx op0, rtx op1)
      If we don't need to suppress exceptions, the predicate mode matches
      the container size, PRED_MODE == TARGET_MODE, and the predicate is
      thus a ptrue wrt both TARGET_MODE and PRED_MODE.  */
-  bool known_ptrue_p = pred_mode == target_mode;
+  bool known_ptrue_p = !pred_supplied_p && pred_mode == target_mode;
   switch (code)
     {
     case UNORDERED:
@@ -29438,7 +30799,7 @@ aarch64_expand_sve_vec_cmp_float (rtx target, rtx_code code, rtx op0, rtx op1)
 	  aarch64_emit_sve_fp_cond (uo_tmp, UNORDERED,
 				    pred, known_ptrue_p, op0, op1);
 
-	  /* Invert the result.  Governered by PRED so that we only
+	  /* Invert the result.  Governed by PRED so that we only
 	     flip the active bits.  */
 	  rtx ordered = gen_reg_rtx (pred_mode);
 	  uo_tmp = gen_lowpart (pred_mode, uo_tmp);
@@ -29452,7 +30813,7 @@ aarch64_expand_sve_vec_cmp_float (rtx target, rtx_code code, rtx op0, rtx op1)
 	  else
 	    code = reverse_condition_maybe_unordered (code);
 	  aarch64_emit_sve_invert_fp_cond (target, code,
-					   ordered, false, op0, op1);
+					   ordered, false, op0, op1, pred);
 	  return;
 	}
       break;
@@ -29469,7 +30830,7 @@ aarch64_expand_sve_vec_cmp_float (rtx target, rtx_code code, rtx op0, rtx op1)
   /* There is native support for the inverse comparison.  */
   code = reverse_condition_maybe_unordered (code);
   aarch64_emit_sve_invert_fp_cond (target, code,
-				   pred, known_ptrue_p, op0, op1);
+				   pred, known_ptrue_p, op0, op1, pred);
 }
 
 /* Return true if:
@@ -33971,6 +35332,83 @@ aarch64::report_not_enum (location_t location, tree fndecl, unsigned int argno,
 	    " a valid %qT value", actual, argno + 1, fndecl, enumtype);
 }
 
+/* Store element 0 of the SVE vector VEC, which has mode VMODE, in the
+   scalar register DEST.  */
+
+static void
+aarch64_sve_store_elt0 (rtx dest, rtx vec, machine_mode vmode)
+{
+  insn_code icode = convert_optab_handler (vec_extract_optab, vmode,
+					   GET_MODE (dest));
+  class expand_operand ops[3];
+  create_output_operand (&ops[0], dest, GET_MODE (dest));
+  create_input_operand (&ops[1], vec, vmode);
+  create_integer_operand (&ops[2], 0);
+  expand_insn (icode, 3, ops);
+  if (!rtx_equal_p (ops[0].value, dest))
+    emit_move_insn (dest, ops[0].value);
+}
+
+/* Expand the carry-less multiplication of A and B, which are scalars of the
+   same integer mode, using SVE2 PMULLB.  Store the least significant half of
+   the product in LO and, if HI is nonnull, the most significant half in HI.
+
+   For 8-bit and 32-bit inputs PMULLB produces the whole product as one
+   element of twice the width, in the scalar register that overlaps element 0
+   of the result.  Split it into two halves with a shift.  For 64-bit inputs
+   the product has 128 bits, so use the pair form of PMULLB, which writes the
+   two halves to elements 0 and 1.  Move element 1 to element 0 with UZP2.  */
+
+void
+aarch64_expand_sve_clmul (rtx lo, rtx hi, rtx a, rtx b)
+{
+  scalar_mode mode = as_a <scalar_mode> (GET_MODE (a));
+
+  if (mode == DImode)
+    {
+      machine_mode vmode = aarch64_full_sve_mode (mode).require ();
+      rtx x = aarch64_sve_load_elt0 (vmode, a);
+      rtx y = rtx_equal_p (a, b) ? x : aarch64_sve_load_elt0 (vmode, b);
+      rtx prod = gen_reg_rtx (vmode);
+      emit_insn (gen_aarch64_sve (UNSPEC_PMULLB_PAIR, vmode, prod, x, y));
+      aarch64_sve_store_elt0 (lo, prod, vmode);
+      if (hi)
+	{
+	  rtx high = gen_reg_rtx (vmode);
+	  emit_insn (gen_aarch64_sve (UNSPEC_UZP2, vmode, high, prod, prod));
+	  aarch64_sve_store_elt0 (hi, high, vmode);
+	}
+      return;
+    }
+
+  scalar_mode wmode = GET_MODE_WIDER_MODE (mode).require ();
+  rtx wide = gen_reg_rtx (wmode);
+  emit_insn (gen_aarch64_sve_pmullb_scalar (mode, wide, a, b));
+  emit_move_insn (lo, gen_lowpart (mode, wide));
+  if (hi)
+    {
+      rtx high = expand_shift (RSHIFT_EXPR, wmode, wide,
+			       GET_MODE_BITSIZE (mode), NULL_RTX, 1);
+      emit_move_insn (hi, gen_lowpart (mode, high));
+    }
+}
+
+/* Generate V2DImode reg with the required 64-bit pmull constants.
+   Mainly written to handle endianness for the lanes.  */
+static rtx
+aarch64_crc_constants_gen (unsigned HOST_WIDE_INT lo,
+			   unsigned HOST_WIDE_INT hi)
+{
+  rtx lo_rtx = gen_int_mode (lo, DImode);
+  rtx hi_rtx = gen_int_mode (hi, DImode);
+  rtvec constants_vec = (BYTES_BIG_ENDIAN
+			 ? gen_rtvec (2, hi_rtx, lo_rtx)
+			 : gen_rtvec (2, lo_rtx, hi_rtx));
+  rtx reg = gen_reg_rtx (V2DImode);
+  emit_move_insn (reg, gen_rtx_CONST_VECTOR (V2DImode, constants_vec));
+  return reg;
+}
+
 /* Generate assembly to calculate CRC
    using carry-less multiplication instruction.
    OPERANDS[1] is input CRC,
@@ -33991,7 +35429,7 @@ aarch64_expand_crc_using_pmull (scalar_mode crc_mode,
 
   unsigned HOST_WIDE_INT crc_size = GET_MODE_BITSIZE (crc_mode);
   unsigned HOST_WIDE_INT data_size = GET_MODE_BITSIZE (data_mode);
-  gcc_assert (crc_size <= 32);
+  gcc_assert (crc_size <= 64);
   gcc_assert (data_size <= crc_size);
 
   /* Calculate the quotient.  */
@@ -34002,21 +35440,56 @@ aarch64_expand_crc_using_pmull (scalar_mode crc_mode,
     crc = expand_shift (RSHIFT_EXPR, DImode, crc, crc_size - data_size,
 			NULL_RTX, 1);
 
-  rtx t0 = force_reg (DImode, gen_int_mode (q, DImode));
+  rtx t0, t1, a0_x2;
+  rtx constants_reg;
   polynomial = simplify_gen_unary (ZERO_EXTEND, DImode, polynomial,
 				   GET_MODE (polynomial));
-  rtx t1 = force_reg (DImode, polynomial);
 
   rtx a0 = expand_binop (DImode, xor_optab, crc, data, NULL_RTX, 1,
 			 OPTAB_WIDEN);
 
+  if (crc_size == 64)
+    {
+      /* Pack the 64-bit quotient and Polynomial pmull constants into a single
+	 128-bit V2DImode constant and load it from memory.
+	 a0 is loaded into both lanes as it is needed for performing
+	 xor with upper lane after first clmul.
+	 Since we need upper 64-bits of pmull (a0, q) for second pmull with
+	 polynomial, polynomial is set at lane 1.  */
+      constants_reg = aarch64_crc_constants_gen (q, UINTVAL (polynomial));
+      a0_x2 = gen_reg_rtx (V2DImode);
+      rtx dup = gen_rtx_VEC_DUPLICATE (V2DImode, a0);
+      emit_move_insn (a0_x2, dup);
+      t0 = gen_lowpart (DImode, constants_reg);
+    }
+  else
+    {
+      t0 = force_reg (DImode, gen_int_mode (q, DImode));
+      t1 = force_reg (DImode, polynomial);
+    }
+
+  /* Perform carry-less multiplication with quotient.  */
   rtx pmull_res = gen_reg_rtx (TImode);
-  emit_insn (gen_aarch64_crypto_pmulldi (pmull_res, a0, t0));
-  a0 = gen_lowpart (DImode, pmull_res);
+  emit_insn (gen_aarch64_pmulldi (pmull_res, a0, t0));
 
-  a0 = expand_shift (RSHIFT_EXPR, DImode, a0, crc_size, NULL_RTX, 1);
+  if (crc_size == 64)
+    {
+      /* Perform xor of a0 with upper 64-bits of pmull_res to handle the
+	 65th bit of quotient.  */
+      rtx pmull_vec = gen_lowpart (V2DImode, pmull_res);
+      pmull_vec = expand_binop (V2DImode, xor_optab, pmull_vec, a0_x2,
+				NULL_RTX, 1, OPTAB_DIRECT);
+      /* Perform carry-less multiplication with polynomial.  */
+      emit_insn (gen_aarch64_pmull_hiv2di (pmull_res, constants_reg, pmull_vec));
+    }
+  else
+    {
+      a0 = gen_lowpart (DImode, pmull_res);
+      a0 = expand_shift (RSHIFT_EXPR, DImode, a0, crc_size, NULL_RTX, 1);
+      /* Perform carry-less multiplication with polynomial.  */
+      emit_insn (gen_aarch64_pmulldi (pmull_res, a0, t1));
+    }
 
-  emit_insn (gen_aarch64_crypto_pmulldi (pmull_res, a0, t1));
   a0 = gen_lowpart (DImode, pmull_res);
 
   if (crc_size > data_size)
@@ -34050,40 +35523,81 @@ aarch64_expand_reversed_crc_using_pmull (scalar_mode crc_mode,
 
   unsigned HOST_WIDE_INT crc_size = GET_MODE_BITSIZE (crc_mode);
   unsigned HOST_WIDE_INT data_size = GET_MODE_BITSIZE (data_mode);
-  gcc_assert (crc_size <= 32);
+  gcc_assert (crc_size <= 64);
   gcc_assert (data_size <= crc_size);
 
   /* Calculate the quotient.  */
   unsigned HOST_WIDE_INT
       q = gf2n_poly_long_div_quotient (UINTVAL (polynomial), crc_size);
   /* Reflect the calculated quotient.  */
-  q = reflect_hwi (q, crc_size + 1);
-  rtx t0 = force_reg (DImode, gen_int_mode (q, DImode));
+  q = (reflect_hwi (q, crc_size) << 1) + 1;
 
   /* Reflect the polynomial.  */
   unsigned HOST_WIDE_INT ref_polynomial = reflect_hwi (UINTVAL (polynomial),
 						       crc_size);
-  /* An unshifted multiplier would require the final result to be extracted
-     using a shift right by DATA_SIZE - 1 bits.  Shift the multiplier left
-     so that the shift right can be by CRC_SIZE bits instead.  */
-  ref_polynomial <<= crc_size - data_size + 1;
-  rtx t1 = force_reg (DImode, gen_int_mode (ref_polynomial, DImode));
 
   /* CRC calculation's main part.  */
   rtx a0 = expand_binop (DImode, xor_optab, crc, data, NULL_RTX, 1,
 			 OPTAB_WIDEN);
 
-  /* Perform carry-less multiplication and get low part.  */
   rtx pmull_res = gen_reg_rtx (TImode);
-  emit_insn (gen_aarch64_crypto_pmulldi (pmull_res, a0, t0));
-  a0 = gen_lowpart (DImode, pmull_res);
 
-  a0 = expand_binop (DImode, and_optab, a0,
-		     gen_int_mode (GET_MODE_MASK (data_mode), DImode),
-		     NULL_RTX, 1, OPTAB_WIDEN);
+  rtx t0, t1, a0_x2, constants_reg;
+  if (crc_size == 64)
+    {
+      /* Pack the 64-bit quotient and Polynomial pmull constants into a single
+	 128-bit V2DImode constant and load it from memory.
+	 a0 is loaded into lane 1, so that we can use PMULL2 with quotient.
+	 Since we need lower 64-bits of pmull (a0, q) for second pmull with
+	 polynomial, polynomial is set at lane 0.  */
+      constants_reg = aarch64_crc_constants_gen (ref_polynomial << 1, q);
+      a0_x2 = gen_reg_rtx (V2DImode);
+      rtx dup = gen_rtx_VEC_DUPLICATE (V2DImode, a0);
+      emit_move_insn (a0_x2, dup);
+      /* Perform carry-less multiplication with quotient and get low part.  */
+      emit_insn (gen_aarch64_pmull_hiv2di (pmull_res, constants_reg, a0_x2));
+      rtx pmull_vec = gen_lowpart (V2DImode, pmull_res);
+      if (data_size < 64)
+	pmull_vec = expand_shift (LSHIFT_EXPR, V2DImode, pmull_vec,
+				  64 - data_size, NULL_RTX, 0);
 
-  /* Perform carry-less multiplication.  */
-  emit_insn (gen_aarch64_crypto_pmulldi (pmull_res, a0, t1));
+      a0 = gen_lowpart (DImode, pmull_vec);
+      t1 = gen_lowpart (DImode, constants_reg);
+      /* Regenerate pmull_res to preserve a0 needed for xor later.  */
+      pmull_res = gen_reg_rtx (TImode);
+    }
+  else
+    {
+      /* An unshifted multiplier would require the final result to be extracted
+	 using a shift right by DATA_SIZE - 1 bits.  Shift the multiplier left
+	 so that the shift right can be by CRC_SIZE bits instead.  */
+      ref_polynomial <<= crc_size - data_size + 1;
+      t0 = force_reg (DImode, gen_int_mode (q, DImode));
+      t1 = force_reg (DImode, gen_int_mode (ref_polynomial, DImode));
+      /* Perform carry-less multiplication and get low part.  */
+      emit_insn (gen_aarch64_pmulldi (pmull_res, a0, t0));
+      a0 = gen_lowpart (DImode, pmull_res);
+
+      a0 = expand_binop (DImode, and_optab, a0,
+			 gen_int_mode (GET_MODE_MASK (data_mode), DImode),
+			 NULL_RTX, 1, OPTAB_WIDEN);
+
+    }
+
+  /* Perform carry-less multiplication with polynomial.  */
+  emit_insn (gen_aarch64_pmulldi (pmull_res, a0, t1));
+
+  if ((crc_size == 64) && (UINTVAL (polynomial) & 1))
+    {
+      /* Perform xor of pmull_res[127:64] with a0.
+	 This is needed when the 65th bit of reflected polynomial is 1.  */
+      rtx tmp = gen_reg_rtx (V2DImode);
+      emit_move_insn (tmp, gen_rtx_VEC_DUPLICATE (V2DImode, a0));
+      rtx xor_res = expand_binop (V2DImode, xor_optab,
+				  gen_lowpart (V2DImode, pmull_res), tmp,
+				  NULL_RTX, 1, OPTAB_DIRECT);
+      pmull_res = gen_lowpart (TImode, xor_res);
+    }
 
   /* Perform a shift right by CRC_SIZE as an extraction of lane 1.  */
   machine_mode crc_vmode = aarch64_v128_mode (crc_mode).require ();
@@ -34440,6 +35954,41 @@ aarch64_test_sve_folding ()
 
 extern void aarch64_json_tunings_tests ();
 
+/* Masked register counts must not turn a left rotate into a right rotate.  */
+
+static void
+aarch64_test_masked_rotate ()
+{
+  for (auto mode : { SImode, DImode })
+    for (auto count_mode : { SImode, DImode })
+      {
+	if (mode == SImode && count_mode == DImode)
+	  continue;
+	rtx dest = gen_rtx_REG (mode, LAST_VIRTUAL_REGISTER + 1);
+	rtx value = gen_rtx_REG (mode, LAST_VIRTUAL_REGISTER + 2);
+	rtx count = gen_rtx_REG (count_mode, LAST_VIRTUAL_REGISTER + 3);
+	count = gen_rtx_AND (count_mode, count,
+			     GEN_INT (GET_MODE_BITSIZE (mode) - 1));
+	for (bool negate : { false, true })
+	  {
+	    if (negate && count_mode != SImode)
+	      continue;
+	    rtx masked_count = negate ? gen_rtx_NEG (count_mode, count) : count;
+	    masked_count = gen_rtx_SUBREG
+	      (QImode, masked_count, subreg_lowpart_offset (QImode, count_mode));
+	    for (auto code : { ASHIFT, ASHIFTRT, LSHIFTRT, ROTATERT, ROTATE })
+	      {
+		rtx op = gen_rtx_fmt_ee (code, mode, value, masked_count);
+		int icode = recog (gen_rtx_SET (dest, op), nullptr, nullptr);
+		if (code == ROTATE)
+		  ASSERT_EQ (icode, -1);
+		else
+		  ASSERT_TRUE (icode >= 0);
+	      }
+	  }
+      }
+}
+
 /* Run all target-specific selftests.  */
 
 static void
@@ -34450,6 +35999,7 @@ aarch64_run_selftests (void)
   aarch64_test_sysreg_encoding_clashes ();
   aarch64_test_sve_folding ();
   aarch64_json_tunings_tests ();
+  aarch64_test_masked_rotate ();
 }
 
 } // namespace selftest
@@ -34981,6 +36531,9 @@ aarch64_libgcc_floating_mode_supported_p
 
 #undef TARGET_PRINT_OPERAND
 #define TARGET_PRINT_OPERAND aarch64_print_operand
+
+#undef TARGET_PRINT_OPERAND_MODIFIER
+#define TARGET_PRINT_OPERAND_MODIFIER aarch64_print_operand_modifier
 
 #undef TARGET_PRINT_OPERAND_ADDRESS
 #define TARGET_PRINT_OPERAND_ADDRESS aarch64_print_operand_address

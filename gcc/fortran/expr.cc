@@ -4018,7 +4018,7 @@ bool gfc_pdt_requires_hidden_arg (gfc_symbol *arg)
 
   if (IS_CLASS_PDT (arg)
       && (CLASS_DATA (arg)->attr.allocatable
-	  || CLASS_DATA (arg)->attr.pointer))
+	  || CLASS_DATA (arg)->attr.class_pointer))
     return true;
 
   return false;
@@ -4182,8 +4182,9 @@ gfc_check_assign (gfc_expr *lvalue, gfc_expr *rvalue, int conform,
 	  if (lvalue->ts.type == BT_REAL
 	      && gfc_boz2real (rvalue, lvalue->ts.kind))
 	    {
-	      if (gfc_invalid_boz ("BOZ literal constant near %L cannot "
-				   "be assigned to a REAL variable",
+	      if (!gfc_notify_std (GFC_STD_F2008,
+				   "BOZ literal constant near %L in "
+				   "assignment to a REAL variable",
 				   &rvalue->where))
 		return false;
 	      return true;
@@ -4191,9 +4192,10 @@ gfc_check_assign (gfc_expr *lvalue, gfc_expr *rvalue, int conform,
 	}
 
       if (!lvalue->symtree->n.sym->attr.data
-	  && gfc_invalid_boz ("BOZ literal constant at %L is neither a "
-			      "data-stmt-constant nor an actual argument to "
-			      "INT, REAL, DBLE, or CMPLX intrinsic function",
+	  && (lvalue->ts.type == BT_INTEGER || lvalue->ts.type == BT_REAL)
+	  && !gfc_notify_std (GFC_STD_F2023,
+			      "BOZ literal constant at %L in initialization "
+			      "or assignment to INTEGER or REAL variable",
 			      &rvalue->where))
 	return false;
 
@@ -4674,6 +4676,11 @@ gfc_check_pointer_assign (gfc_expr *lvalue, gfc_expr *rvalue,
 		   gfc_typename (rvalue), gfc_typename (lvalue));
       return false;
     }
+
+  /* Check that the type spec. parameters are the same on both sides.  */
+  if (lvalue->ts.type == BT_DERIVED && lvalue->ts.u.derived->attr.pdt_type
+      && !gfc_check_type_spec_parms (lvalue, rvalue, "in pointer assignment"))
+    return false;
 
   if (lvalue->ts.type != BT_CLASS && lvalue->ts.kind != rvalue->ts.kind)
     {
@@ -6559,6 +6566,13 @@ gfc_is_simply_contiguous (gfc_expr *expr, bool strict, bool permit_element)
 
       if (ar->dimen_type[i] == DIMEN_ELEMENT)
 	{
+	  /* An extent of one does not hurt as long as we aren't strict.  */
+	  if (!strict && ar->as  && ar->as->lower[i] && ar->as->upper[i]
+	      && ar->start[i]
+	      && gfc_dep_compare_expr (ar->as->lower[i], ar->as->upper[i]) == 0
+	      && gfc_dep_compare_expr (ar->as->lower[i], ar->start[i]) == 0)
+	    continue;
+
 	  colon = false;
 	  continue;
 	}
@@ -6947,8 +6961,9 @@ gfc_check_vardef_context (gfc_expr* e, bool pointer, bool alloc_obj,
 	      && sym->assoc->target && sym->assoc->target->symtree
 	      && sym->assoc->target->symtree->n.sym->attr.intent == INTENT_IN)))
     {
-      const char *name = (sym->attr.select_type_temporary
-			  ? sym->assoc->target->symtree->name : sym->name);
+      gfc_symtree *dummy = (sym->attr.select_type_temporary
+			    ? sym->assoc->target->symtree : e->symtree);
+      const char *name = dummy->name;
       if (pointer && is_pointer)
 	{
 	  if (context)
@@ -6957,7 +6972,8 @@ gfc_check_vardef_context (gfc_expr* e, bool pointer, bool alloc_obj,
 		       name, context, &e->where);
 	  return false;
 	}
-      if (!pointer && !is_pointer && !sym->attr.pointer)
+      /* Only a nonpointer INTENT(IN) object is barred here (F2023:C846).  */
+      if (!pointer && !is_pointer && !IS_POINTER (dummy->n.sym))
 	{
 	  if (context)
 	    gfc_error ("Dummy argument %qs with INTENT(IN) in variable"

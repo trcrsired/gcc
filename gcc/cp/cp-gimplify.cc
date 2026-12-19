@@ -88,7 +88,9 @@ struct cp_fold_data
 {
   hash_set<tree> pset;
   fold_flags_t flags;
-  cp_fold_data (fold_flags_t flags): flags (flags)
+  tree decl;
+  cp_fold_data (fold_flags_t flags, tree decl = NULL_TREE)
+    : flags (flags), decl (decl)
   {
     gcc_checking_assert (!(flags & ff_mce_false)
 			 || !(flags & ff_only_non_odr));
@@ -928,6 +930,25 @@ cp_gimplify_expr (tree *expr_p, gimple_seq *pre_p, gimple_seq *post_p)
 		return ret;
 	      }
 	    break;
+	  case IFN_BITCOMPRESS:
+	  case IFN_BITEXPAND:
+	    if (ret == GS_OK)
+	      {
+		location_t loc = EXPR_LOCATION (*expr_p);
+		internal_fn ifn = CALL_EXPR_IFN (*expr_p);
+		tree arg1 = CALL_EXPR_ARG (*expr_p, 0);
+		tree arg2 = CALL_EXPR_ARG (*expr_p, 1);
+		tree r = fold_build_builtin_bitcompressg_bitexpandg (loc, ifn,
+								     arg1,
+								     arg2);
+		if (TREE_CODE (r) == CALL_EXPR
+		    && !CALL_EXPR_FN (r)
+		    && CALL_EXPR_IFN (r) == ifn)
+		  break;
+		*expr_p = r;
+		return ret;
+	      }
+	    break;
 	  default:
 	    break;
 	  }
@@ -1361,14 +1382,16 @@ struct cp_genericize_data
 /* Emit an error about taking the address of an immediate function.
    EXPR is the whole expression; DECL is the immediate function.  */
 
-static void
-taking_address_of_imm_fn_error (tree expr, tree decl)
+void
+taking_address_of_imm_fn_error (tree expr, tree decl,
+				diagnostics::kind diag_kind/*=kind::error*/)
 {
   auto_diagnostic_group d;
   const location_t loc = (TREE_CODE (expr) == PTRMEM_CST
 			  ? PTRMEM_CST_LOCATION (expr)
 			  : EXPR_LOCATION (expr));
-  error_at (loc, "taking address of an immediate function %qD", decl);
+  emit_diagnostic (diag_kind, loc, 0,
+		   "taking address of an immediate function %qD", decl);
   maybe_explain_promoted_consteval (loc, decl);
 }
 
@@ -1432,12 +1455,11 @@ cp_fold_immediate_r (tree *stmt_p, int *walk_subtrees, void *data_)
     {
     case DECL_EXPR:
       /* Clear consteval-only DECL_EXPRs.  */
-      if (flag_reflection)
-	{
-	  tree d = DECL_EXPR_DECL (stmt);
-	  if (VAR_P (d) && consteval_only_p (d))
-	    *stmt_p = void_node;
-	}
+      {
+	tree d = DECL_EXPR_DECL (stmt);
+	if (VAR_P (d) && consteval_only_p (d))
+	  *stmt_p = void_node;
+      }
       break;
     case CALL_EXPR:
     case AGGR_INIT_EXPR:
@@ -1453,6 +1475,38 @@ cp_fold_immediate_r (tree *stmt_p, int *walk_subtrees, void *data_)
       if (!ADDR_EXPR_DENOTES_CALL_P (stmt))
 	decl = TREE_OPERAND (stmt, 0);
       break;
+    case BIND_EXPR:
+      if (!data->pset.add (stmt))
+	{
+	  /* The initializer of a constexpr variable is an MCE context.  */
+	  for (tree v = BIND_EXPR_VARS (stmt); v; v = DECL_CHAIN (v))
+	    if (VAR_P (v) && !DECL_DECLARED_CONSTEXPR_P (v))
+	      if (tree r = cp_walk_tree (&DECL_INITIAL (v), cp_fold_immediate_r,
+					 data_, nullptr))
+		return r;
+	  if (tree r = cp_walk_tree (&BIND_EXPR_BODY (stmt), cp_fold_immediate_r,
+				     data_, nullptr))
+	    return r;
+	}
+      *walk_subtrees = 0;
+      return NULL_TREE;
+    case INIT_EXPR:
+      if (!data->pset.add (stmt))
+	{
+	  if (tree r = cp_walk_tree (&TREE_OPERAND (stmt, 0),
+				     cp_fold_immediate_r, data_, nullptr))
+	    return r;
+	  /* Pass down the decl we're initializing for a better diagnostic.  */
+	  auto ovr = make_temp_override (data->decl);
+	  if (VAR_P (TREE_OPERAND (stmt, 0))
+	      && !DECL_ARTIFICIAL (TREE_OPERAND (stmt, 0)))
+	    data->decl = TREE_OPERAND (stmt, 0);
+	  if (tree r = cp_walk_tree (&TREE_OPERAND (stmt, 1),
+				     cp_fold_immediate_r, data_, nullptr))
+	    return r;
+	}
+      *walk_subtrees = 0;
+      return NULL_TREE;
     case IF_STMT:
       if (IF_STMT_CONSTEVAL_P (stmt))
 	{
@@ -1497,7 +1551,13 @@ cp_fold_immediate_r (tree *stmt_p, int *walk_subtrees, void *data_)
   if (DECL_IMMEDIATE_FUNCTION_P (decl))
     {
       tree e = cxx_constant_value (stmt, tf_none);
-      if (e == error_mark_node)
+      const bool imm_const_p = consteval_only_p (e);
+      /* [expr.const.imm]/2: A potentially evaluated expression or conversion
+	 is immediate-escalating if it is neither initially in an immediate
+	 function context nor a subexpression of an immediate invocation, and
+	 -- it is an immediate constant expression or
+	 -- it is an immediate invocation that is not a constant expression.  */
+      if (e == error_mark_node || imm_const_p)
 	{
 	  /* This takes care of, e.g.,
 	      template <typename T>
@@ -1510,7 +1570,23 @@ cp_fold_immediate_r (tree *stmt_p, int *walk_subtrees, void *data_)
 	    promote_function_to_consteval (current_function_decl);
 	  else if (complain & tf_error)
 	    {
-	      if (call_p)
+	      if (imm_const_p)
+		{
+		  if (!data->pset.add (*stmt_p)
+		      && !check_out_of_consteval_use (e, (data->decl
+							 ? data->decl
+							 : stmt)))
+		    {
+		      /* consteval_only_p said E is consteval-only, so we
+			 should have emitted an error.  */
+		      gcc_checking_assert (false);
+		      error_at (cp_expr_loc_or_input_loc (stmt),
+				"consteval-only value outside an immediate "
+				"function context");
+		    }
+		  *stmt_p = error_mark_node;
+		}
+	      else if (call_p)
 		{
 		  auto_diagnostic_group d;
 		  location_t loc = cp_expr_loc_or_input_loc (stmt);
@@ -1520,11 +1596,6 @@ cp_fold_immediate_r (tree *stmt_p, int *walk_subtrees, void *data_)
 		  cxx_constant_value (stmt, complain);
 		  *stmt_p = error_mark_node;
 		  maybe_explain_promoted_consteval (loc, decl);
-		}
-	      else if (!data->pset.add (stmt))
-		{
-		  taking_address_of_imm_fn_error (stmt, decl);
-		  *stmt_p = build_zero_cst (TREE_TYPE (stmt));
 		}
 	      /* If we're giving hard errors, continue the walk rather than
 		 bailing out after the first error.  */
@@ -1938,7 +2009,7 @@ cp_genericize_r (tree *stmt_p, int *walk_subtrees, void *data)
       || (TREE_CODE (stmt) == AGGR_INIT_EXPR && AGGR_INIT_FROM_THUNK_P (stmt)))
     {
       *walk_subtrees = 0;
-      return NULL;
+      return NULL_TREE;
     }
 
   /* Dereference invisible reference parms.  */
@@ -1947,7 +2018,7 @@ cp_genericize_r (tree *stmt_p, int *walk_subtrees, void *data)
       *stmt_p = convert_from_reference (stmt);
       p_set->add (*stmt_p);
       *walk_subtrees = 0;
-      return NULL;
+      return NULL_TREE;
     }
 
   /* Map block scope extern declarations to visible declarations with the
@@ -1961,7 +2032,7 @@ cp_genericize_r (tree *stmt_p, int *walk_subtrees, void *data)
 	    TREE_USED (alias) |= TREE_USED (stmt);
 	  }
 	*walk_subtrees = 0;
-	return NULL;
+	return NULL_TREE;
       }
 
   if (TREE_CODE (stmt) == INTEGER_CST
@@ -2006,7 +2077,11 @@ cp_genericize_r (tree *stmt_p, int *walk_subtrees, void *data)
 	  *stmt_p = fold_convert (TREE_TYPE (stmt), TREE_OPERAND (stmt, 0));
 	  *walk_subtrees = 0;
 	}
-      check_out_of_consteval_use (stmt);
+      if (check_out_of_consteval_use (stmt))
+	{
+	  *stmt_p = error_mark_node;
+	  *walk_subtrees = 0;
+	}
       break;
 
     case RETURN_EXPR:
@@ -2170,6 +2245,27 @@ cp_genericize_r (tree *stmt_p, int *walk_subtrees, void *data)
 				     : OMP_CLAUSE_DEFAULT_PRIVATE);
 	      }
 	}
+      /* Prune structured binding packs and consteval-only vars from
+	 BIND_EXPR_VARS and BLOCK_VARS.  */
+      for (tree *p = &BIND_EXPR_VARS (stmt); *p; )
+	{
+	  if (VAR_P (*p))
+	    {
+	      /* Adjust null reflections before checking consteval_only_p.  */
+	      if (flag_reflection && DECL_INITIAL (*p))
+		rewrite_null_reflection (DECL_INITIAL (*p));
+	      if ((DECL_DECOMPOSITION_P (*p) && DECL_PACK_P (*p))
+		  || consteval_only_p (*p))
+		{
+		  if (BIND_EXPR_BLOCK (stmt)
+		      && *p == BLOCK_VARS (BIND_EXPR_BLOCK (stmt)))
+		    BLOCK_VARS (BIND_EXPR_BLOCK (stmt)) = DECL_CHAIN (*p);
+		  *p = DECL_CHAIN (*p);
+		  continue;
+		}
+	    }
+	  p = &DECL_CHAIN (*p);
+	}
       if (sanitize_flags_p (SANITIZE_NULL | SANITIZE_ALIGNMENT | SANITIZE_VPTR))
 	{
 	  /* The point here is to not sanitize static initializers.  */
@@ -2184,28 +2280,6 @@ cp_genericize_r (tree *stmt_p, int *walk_subtrees, void *data)
 	      cp_walk_tree (&DECL_INITIAL (decl), cp_genericize_r, data, NULL);
 	  wtd->no_sanitize_p = no_sanitize_p;
 	}
-      if (flag_reflection)
-	/* Adjust consteval-only vars in BIND_EXPR_VARS so that REFLECT_EXPR
-	   doesn't leak into the ME.  */
-	for (tree *p = &BIND_EXPR_VARS (stmt); *p; )
-	  {
-	    if (VAR_P (*p))
-	      {
-		/* First, adjust null reflections.  */
-		if (DECL_INITIAL (*p))
-		  rewrite_null_reflection (DECL_INITIAL (*p));
-		/* If the variable is still consteval-only, remove it.  */
-		if (consteval_only_p (*p))
-		  {
-		    if (BIND_EXPR_BLOCK (stmt)
-			&& *p == BLOCK_VARS (BIND_EXPR_BLOCK (stmt)))
-		      BLOCK_VARS (BIND_EXPR_BLOCK (stmt)) = DECL_CHAIN (*p);
-		    *p = DECL_CHAIN (*p);
-		    continue;
-		  }
-	      }
-	    p = &DECL_CHAIN (*p);
-	  }
       wtd->bind_expr_stack.safe_push (stmt);
       cp_walk_tree (&BIND_EXPR_BODY (stmt),
 		    cp_genericize_r, data, NULL);
@@ -2659,7 +2733,7 @@ cp_genericize_r (tree *stmt_p, int *walk_subtrees, void *data)
 
   p_set->add (*stmt_p);
 
-  return NULL;
+  return NULL_TREE;
 }
 
 /* Lower C++ front end trees to GENERIC in T_P.  */
@@ -3211,6 +3285,7 @@ cxx_omp_disregard_value_expr (tree decl, bool shared)
 static tree
 cp_fold_non_odr_use_1 (tree x)
 {
+  location_t loc = cp_expr_location (x);
   tree var = x;
   while (!VAR_P (var))
     switch (TREE_CODE (var))
@@ -3247,7 +3322,18 @@ cp_fold_non_odr_use_1 (tree x)
     return x;
 
   tree t = maybe_constant_value (x);
-  return TREE_CONSTANT (t) ? t : x;
+  if (TREE_CONSTANT (t))
+    {
+      if (TREE_CODE (t) == PTRMEM_CST
+	  && loc != UNKNOWN_LOCATION
+	  && loc != PTRMEM_CST_LOCATION (t))
+	{
+	  t = copy_node (t);
+	  PTRMEM_CST_LOCATION (t) = loc;
+	}
+      return t;
+    }
+  return x;
 }
 
 /* Fold expression X which is used as an rvalue if RVAL is true.  */
@@ -3342,15 +3428,16 @@ cp_fully_fold (tree x)
 }
 
 /* Likewise, but also fold recursively, which cp_fully_fold doesn't perform
-   in some cases.  */
+   in some cases.  DECL, if any, is the variable we are initializing; this is
+   used for better diagnostics in cp_fold_immediate_r.  */
 
 tree
-cp_fully_fold_init (tree x)
+cp_fully_fold_init (tree x, tree decl/*=NULL_TREE*/)
 {
   if (processing_template_decl)
     return x;
   x = cp_fully_fold (x, mce_false);
-  cp_fold_data data (ff_mce_false);
+  cp_fold_data data (ff_mce_false, decl);
   if (cxx_dialect >= cxx20)
     {
       cp_walk_tree (&x, cp_fold_immediate_r, &data, NULL);
@@ -3802,6 +3889,16 @@ cp_fold (tree x, fold_flags_t flags)
 	    }
 	}
 
+      /* If either op1 or op2 or both are bit-fields, promote them now,
+	 as middle-end folding doesn't expect COND_EXPR with inconsistent
+	 types.  At this point we shouldn't care whether COND_EXPR or what
+	 it folds into is an lvalue or rvalue, after all middle-end
+	 folding doesn't differentiate that either.  */
+      if (op1 && is_bitfield_expr_with_lowered_type (op1))
+	op1 = fold_convert_loc (loc, TREE_TYPE (x), op1);
+      if (op2 && is_bitfield_expr_with_lowered_type (op2))
+	op2 = fold_convert_loc (loc, TREE_TYPE (x), op2);
+
       if (op0 == error_mark_node
 	  || op1 == error_mark_node
 	  || op2 == error_mark_node)
@@ -3812,13 +3909,6 @@ cp_fold (tree x, fold_flags_t flags)
 	x = fold_build3_loc (loc, code, TREE_TYPE (x), op0, op1, op2);
       else
 	x = fold (x);
-
-      /* A COND_EXPR might have incompatible types in branches if one or both
-	 arms are bitfields.  If folding exposed such a branch, fix it up.  */
-      if (TREE_CODE (x) != code
-	  && x != error_mark_node
-	  && !useless_type_conversion_p (TREE_TYPE (org_x), TREE_TYPE (x)))
-	x = fold_convert (TREE_TYPE (org_x), x);
 
       break;
 

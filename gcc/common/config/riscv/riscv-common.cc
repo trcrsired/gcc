@@ -36,6 +36,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "diagnostic-core.h"
 #include "config/riscv/riscv-protos.h"
 #include "config/riscv/riscv-subset.h"
+#include "config/riscv/riscv-cores.h"
 
 #ifdef  TARGET_BIG_ENDIAN_DEFAULT
 #undef  TARGET_DEFAULT_TARGET_FLAGS
@@ -296,12 +297,19 @@ static const riscv_cpu_alias_info riscv_cpu_alias_table[] =
     {NULL, NULL}
 };
 
-static const riscv_cpu_info riscv_cpu_tables[] =
+using riscv_cpu::feature;
+using riscv_cpu::features;
+using riscv_cpu::erratum;
+using riscv_cpu::errata;
+using riscv_cpu::vendor;
+using riscv_cpu::ids;
+
+static constexpr riscv_cpu_info riscv_cpu_tables[] =
 {
-#define RISCV_CORE(CORE_NAME, ARCH, TUNE, MVENDORID, MARCHID, MIMPID) \
-    {CORE_NAME, ARCH, TUNE},
+#define RISCV_CORE(...) \
+    riscv_cpu_info (__VA_ARGS__),
 #include "../../../config/riscv/riscv-cores.def"
-    {NULL, NULL, NULL}
+    riscv_cpu_info (NULL, NULL, NULL)
 };
 
 static const char *riscv_tunes[] =
@@ -771,9 +779,10 @@ riscv_subset_list::to_string (bool version_p) const
 
       oss << subset->name;
 
-      /* Let binutils decide the extension version if we don't know.  */
-      if ((version_p || subset->explicit_version_p) &&
-	  (subset->major_version != 0 || subset->minor_version != 0))
+      /* GCC defaults to Ss 1.13.  Pass the selected Ss version explicitly
+	 so the assembler uses the same version.  */
+      if ((version_p || subset->explicit_version_p || subset->name == "ss")
+	  && (subset->major_version != 0 || subset->minor_version != 0))
 	oss  << subset->major_version
 	     << 'p'
 	     << subset->minor_version;
@@ -1215,6 +1224,9 @@ riscv_subset_list::check_conflict_ext ()
 	error_at (*m_loc, "%<-march=%s%>: zcd conflicts with zcmp", m_arch);
     }
 
+  if (lookup ("zclsd") && lookup ("zcf"))
+    error_at (*m_loc, "%<-march=%s%>: zclsd conflicts with zcf", m_arch);
+
   if ((lookup ("v") || lookup ("zve32x")
 	 || lookup ("zve64x") || lookup ("zve32f")
 	 || lookup ("zve64f") || lookup ("zve64d")
@@ -1499,6 +1511,10 @@ static const riscv_extra_ext_flag_table_t riscv_extra_ext_flag_table[] =
   RISCV_EXT_FLAG_ENTRY ("zve64d",   x_riscv_vector_elen_flags, MASK_VECTOR_ELEN_FP_64),
   RISCV_EXT_FLAG_ENTRY ("zvfbfmin", x_riscv_vector_elen_flags, MASK_VECTOR_ELEN_BF_16),
   RISCV_EXT_FLAG_ENTRY ("zvfbfwma", x_riscv_vector_elen_flags, MASK_VECTOR_ELEN_BF_16),
+  RISCV_EXT_FLAG_ENTRY ("zvfwdota16bf", x_riscv_vector_elen_flags,
+			MASK_VECTOR_ELEN_BF_16),
+  RISCV_EXT_FLAG_ENTRY ("zvfwbdota16bf", x_riscv_vector_elen_flags,
+			MASK_VECTOR_ELEN_BF_16),
   RISCV_EXT_FLAG_ENTRY ("zvfhmin",  x_riscv_vector_elen_flags, MASK_VECTOR_ELEN_FP_16),
   RISCV_EXT_FLAG_ENTRY ("zvfh",     x_riscv_vector_elen_flags, MASK_VECTOR_ELEN_FP_16),
   RISCV_EXT_FLAG_ENTRY ("zvfofp8min", x_riscv_vector_elen_flags,
@@ -2316,8 +2332,10 @@ riscv_arch_help (int, const char **)
     }
   };
   std::map<std::string, std::set<unsigned>, extension_comparator> all_exts;
-  for (const auto &[ext_name, ext_info] : riscv_ext_infos)
+  for (const auto &ext : riscv_ext_infos)
     {
+      const std::string &ext_name = ext.first;
+      const riscv_ext_info_t &ext_info = ext.second;
       for (auto &supported_version : ext_info.supported_versions ())
 	{
 	  unsigned version_value
@@ -2360,6 +2378,9 @@ static const struct default_options riscv_option_optimization_table[] =
        loop unrolling at -O2 and above.  */
     { OPT_LEVELS_2_PLUS_SPEED_ONLY, OPT_funroll_loops, NULL, 1 },
     { OPT_LEVELS_2_PLUS_SPEED_ONLY, OPT_munroll_only_small_loops, NULL, 1 },
+    /* Keep small loop unrolling from enabling these passes by default.  */
+    { OPT_LEVELS_ALL, OPT_fweb, NULL, 0 },
+    { OPT_LEVELS_ALL, OPT_frename_registers, NULL, 0 },
 #if TARGET_DEFAULT_ASYNC_UNWIND_TABLES == 1
     { OPT_LEVELS_ALL, OPT_fasynchronous_unwind_tables, NULL, 1 },
     { OPT_LEVELS_ALL, OPT_funwind_tables, NULL, 1},

@@ -2,11 +2,11 @@
 --                                                                          --
 --                         GNAT LIBRARY COMPONENTS                         --
 --                                                                          --
---         A D A . C O N T A I N E R S . S T A B L E _ S O R T I N G        --
+--        A D A . C O N T A I N E R S . S T A B L E _ S O R T I N G         --
 --                                                                          --
 --                                 B o d y                                  --
 --                                                                          --
---                     Copyright (C) 1995-2026, AdaCore                     --
+--         Copyright (C) 1995-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --

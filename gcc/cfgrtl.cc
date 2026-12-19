@@ -925,10 +925,10 @@ unique_locus_on_edge_between_p (basic_block a, basic_block b)
   /* First scan block A backward.  */
   insn = BB_END (a);
   end = PREV_INSN (BB_HEAD (a));
-  while (insn != end && (!NONDEBUG_INSN_P (insn) || !INSN_HAS_LOCATION (insn)))
+  while (insn != end && (!NONDEBUG_INSN_P (insn) || !insn->has_location ()))
     insn = PREV_INSN (insn);
 
-  if (insn != end && loc_equal (INSN_LOCATION (insn), goto_locus))
+  if (insn != end && loc_equal (insn->location (), goto_locus))
     return false;
 
   /* Then scan block B forward.  */
@@ -939,8 +939,8 @@ unique_locus_on_edge_between_p (basic_block a, basic_block b)
       while (insn != end && !NONDEBUG_INSN_P (insn))
 	insn = NEXT_INSN (insn);
 
-      if (insn != end && INSN_HAS_LOCATION (insn)
-	  && loc_equal (INSN_LOCATION (insn), goto_locus))
+      if (insn != end && insn->has_location ()
+	  && loc_equal (insn->location (), goto_locus))
 	return false;
     }
 
@@ -957,7 +957,7 @@ emit_nop_for_unique_locus_between (basic_block a, basic_block b)
     return;
 
   BB_END (a) = emit_insn_after_noloc (gen_nop (), BB_END (a), a);
-  INSN_LOCATION (BB_END (a)) = EDGE_SUCC (a, 0)->goto_locus;
+  BB_END (a)->set_location (EDGE_SUCC (a, 0)->goto_locus);
 }
 
 /* Blocks A and B are to be merged into a single block A.  The insns
@@ -1498,7 +1498,7 @@ fixup_partition_crossing (edge e)
     {
       e->flags |= EDGE_CROSSING;
       if (JUMP_P (BB_END (e->src)))
-	CROSSING_JUMP_P (BB_END (e->src)) = 1;
+	set_crossing_jump (BB_END (e->src), true);
     }
   else if (BB_PARTITION (e->src) == BB_PARTITION (e->dest))
     {
@@ -1518,7 +1518,7 @@ fixup_partition_crossing (edge e)
                 break;
             }
           if (!has_crossing_succ)
-	    CROSSING_JUMP_P (BB_END (e->src)) = 0;
+	    set_crossing_jump (BB_END (e->src), false);
         }
     }
 }
@@ -2473,17 +2473,7 @@ update_br_prob_note (basic_block bb)
   if (!JUMP_P (BB_END (bb)) || !BRANCH_EDGE (bb)->probability.initialized_p ())
     {
       if (note)
-	{
-	  rtx *note_link, this_rtx;
-
-	  note_link = &REG_NOTES (BB_END (bb));
-	  for (this_rtx = *note_link; this_rtx; this_rtx = XEXP (this_rtx, 1))
-	    if (this_rtx == note)
-	      {
-		*note_link = XEXP (this_rtx, 1);
-		break;
-	      }
-	}
+	remove_note (BB_END (bb), note);
       return;
     }
   if (!note
@@ -3394,10 +3384,11 @@ purge_dead_edges (basic_block bb)
      in the hope that it is cleaned up later.  If it is not, just
      remove REG_EH_REGION note.  While the call maybe can throw, the
      current function's frame will not be there anymore when it does.  */
-   if (CALL_P (insn)
-       && SIBLING_CALL_P (insn)
-       && (note = find_reg_note (insn, REG_EH_REGION, NULL)))
-     remove_note (insn, note);
+  auto call = dyn_cast<rtx_call_insn *> (insn);
+  if (call
+      && SIBLING_CALL_P (call)
+      && (note = find_reg_note (call, REG_EH_REGION, NULL)))
+    remove_note (call, note);
 
   /* Cleanup abnormal edges caused by exceptions or non-local gotos.  */
   for (ei = ei_start (bb->succs); (e = ei_safe_edge (ei)); )
@@ -4343,15 +4334,15 @@ fixup_reorder_chain (void)
 	      insn = BB_END (e->src);
 	      end = PREV_INSN (BB_HEAD (e->src));
 	      while (insn != end
-		     && (!NONDEBUG_INSN_P (insn) || !INSN_HAS_LOCATION (insn)))
+		     && (!NONDEBUG_INSN_P (insn) || !insn->has_location ()))
 		insn = PREV_INSN (insn);
 	      if (insn != end
-		  && loc_equal (INSN_LOCATION (insn), e->goto_locus))
+		  && loc_equal (insn->location (), e->goto_locus))
 		continue;
 	      if (simplejump_p (BB_END (e->src))
-		  && !INSN_HAS_LOCATION (BB_END (e->src)))
+		  && !BB_END (e->src)->has_location ())
 		{
-		  INSN_LOCATION (BB_END (e->src)) = e->goto_locus;
+		  BB_END (e->src)->set_location (e->goto_locus);
 		  continue;
 		}
 	      dest = e->dest;
@@ -4367,15 +4358,15 @@ fixup_reorder_chain (void)
 		  end = NEXT_INSN (BB_END (dest));
 		  while (insn != end && !NONDEBUG_INSN_P (insn))
 		    insn = NEXT_INSN (insn);
-		  if (insn != end && INSN_HAS_LOCATION (insn)
-		      && loc_equal (INSN_LOCATION (insn), e->goto_locus))
+		  if (insn != end && insn->has_location ()
+		      && loc_equal (insn->location (), e->goto_locus))
 		    continue;
 		}
 	      nb = split_edge (e);
 	      if (!INSN_P (BB_END (nb)))
 		BB_END (nb) = emit_insn_after_noloc (gen_nop (), BB_END (nb),
 							 nb);
-	      INSN_LOCATION (BB_END (nb)) = e->goto_locus;
+	      BB_END (nb)->set_location (e->goto_locus);
 
 	      /* If there are other incoming edges to the destination block
 		 with the same goto locus, redirect them to the new block as
@@ -5300,10 +5291,11 @@ need_fake_edge_p (const rtx_insn *insn)
   if (!INSN_P (insn))
     return false;
 
-  if ((CALL_P (insn)
-       && !SIBLING_CALL_P (insn)
-       && !find_reg_note (insn, REG_NORETURN, NULL)
-       && !(RTL_CONST_OR_PURE_CALL_P (insn))))
+  auto call = dyn_cast<const rtx_call_insn *> (insn);
+  if ((call
+       && !SIBLING_CALL_P (call)
+       && !find_reg_note (call, REG_NORETURN, NULL)
+       && !(RTL_CONST_OR_PURE_CALL_P (call))))
     return true;
 
   return ((GET_CODE (PATTERN (insn)) == ASM_OPERANDS

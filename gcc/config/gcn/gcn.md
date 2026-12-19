@@ -84,7 +84,8 @@
   UNSPEC_CADD270
   UNSPEC_RCP
   UNSPEC_FLBIT_INT
-  UNSPEC_FLOOR UNSPEC_CEIL UNSPEC_SIN UNSPEC_COS UNSPEC_EXP2 UNSPEC_LOG2
+  UNSPEC_FLOOR UNSPEC_CEIL UNSPEC_TRUNC
+  UNSPEC_SIN UNSPEC_COS UNSPEC_EXP2 UNSPEC_LOG2
   UNSPEC_LDEXP UNSPEC_FREXP_EXP UNSPEC_FREXP_MANT
   UNSPEC_DIV_SCALE UNSPEC_DIV_FMAS UNSPEC_DIV_FIXUP
   UNSPEC_PAIR])
@@ -1473,12 +1474,15 @@
 	    (const_int 32))))]
   ""
 {
-  if (REG_P (operands[2]))
-    emit_insn (gen_<su>mulsi3_highpart_reg (operands[0], operands[1],
-					    operands[2]));
-  else
+  /* The _imm insn reads the DImode constant as the extended SImode
+     value, so only use it where the two are the same.  */
+  if (CONST_INT_P (operands[2])
+      && ('<su>' == 's' || INTVAL (operands[2]) >= 0))
     emit_insn (gen_<su>mulsi3_highpart_imm (operands[0], operands[1],
 					    operands[2]));
+  else
+    emit_insn (gen_<su>mulsi3_highpart_reg (operands[0], operands[1],
+					    force_reg (SImode, operands[2])));
 
   DONE;
 })
@@ -1509,7 +1513,9 @@
 		(match_operand:SI 1 "register_operand"         "Sg,Sg,v"))
 	      (match_operand:DI 2 "gcn_32bit_immediate_operand" "A, B,A"))
 	    (const_int 32))))]
-  ""
+  "CONST_INT_P (operands[2])
+   && INTVAL (operands[2]) == trunc_int_for_mode (INTVAL (operands[2]), SImode)
+   && ('<su>' == 's' || INTVAL (operands[2]) >= 0)"
   "@
   s_mul_hi<sgnsuffix>0\t%0, %1, %2
   s_mul_hi<sgnsuffix>0\t%0, %1, %2
@@ -1525,10 +1531,14 @@
 		   (match_operand:SI 2 "nonmemory_operand" ""))))]
   ""
 {
-  if (REG_P (operands[2]))
-    emit_insn (gen_<su>mulsidi3_reg (operands[0], operands[1], operands[2]));
-  else
+  /* The _imm insn reads the DImode constant as the extended SImode
+     value, so only use it where the two are the same.  */
+  if (CONST_INT_P (operands[2])
+      && ('<su>' == 's' || INTVAL (operands[2]) >= 0))
     emit_insn (gen_<su>mulsidi3_imm (operands[0], operands[1], operands[2]));
+  else
+    emit_insn (gen_<su>mulsidi3_reg (operands[0], operands[1],
+				     force_reg (SImode, operands[2])));
 
   DONE;
 })
@@ -1557,7 +1567,9 @@
 		   (match_operand:SI 1 "register_operand"       "Sg, Sg, v"))
 		 (match_operand:DI 2 "gcn_32bit_immediate_operand"
 								 "A,  B, A")))]
-  ""
+  "CONST_INT_P (operands[2])
+   && INTVAL (operands[2]) == trunc_int_for_mode (INTVAL (operands[2]), SImode)
+   && ('<su>' == 's' || INTVAL (operands[2]) >= 0)"
   "#"
   "&& reload_completed"
   [(const_int 0)]
@@ -1586,7 +1598,16 @@
     rtx op1hi = gcn_operand_part (DImode, operands[1], 1);
     rtx op2lo = gcn_operand_part (DImode, operands[2], 0);
     rtx op2hi = gcn_operand_part (DImode, operands[2], 1);
-    emit_insn (gen_umulsidi3 (operands[0], op1lo, op2lo));
+    rtx op2lo_ext = op2lo;
+    /* The low part is unsigned, so the expander would force a negative
+       constant into a new register, which we can't do after reload.
+       Use TMP (which is not needed yet) instead.  */
+    if (CONST_INT_P (op2lo) && INTVAL (op2lo) < 0)
+      {
+	emit_move_insn (tmp, op2lo);
+	op2lo_ext = tmp;
+      }
+    emit_insn (gen_umulsidi3 (operands[0], op1lo, op2lo_ext));
     emit_insn (gen_mulsi3 (tmp, op1lo, op2hi));
     rtx add = gen_rtx_SET (dsthi, gen_rtx_PLUS (SImode, dsthi, tmp));
     rtx clob = gen_rtx_CLOBBER (VOIDmode, operands[4]);
@@ -1810,6 +1831,44 @@
    v_<revmnemonic>0\t%0, %2, %1"
   [(set_attr "type" "sop2,sop2,vop2")
    (set_attr "length" "8")])
+
+; Without these, the middle end sets the two halves via subregs, which
+; leaves the DImode pseudo live (partially undefined) all the way back
+; to the function entry.  Splitting after reload avoids that.
+
+(define_insn_and_split "zero_extendsidi2"
+  [(set (match_operand:DI 0 "register_operand")
+	(zero_extend:DI (match_operand:SI 1 "register_operand")))]
+  ""
+  {@ [cons: =0,1; attrs: type,length]
+   [Sg,Sg;mult,8] #
+   [v ,v ;mult,8] #
+  }
+  "&& reload_completed"
+  [(set (match_dup 2) (match_dup 1))
+   (set (match_dup 3) (const_int 0))]
+  {
+    operands[2] = gcn_operand_part (DImode, operands[0], 0);
+    operands[3] = gcn_operand_part (DImode, operands[0], 1);
+  })
+
+(define_insn_and_split "extendsidi2"
+  [(set (match_operand:DI 0 "register_operand")
+	(sign_extend:DI (match_operand:SI 1 "register_operand")))
+   (clobber (match_scratch:BI 2))]
+  ""
+  {@ [cons: =0,1,=2; attrs: type,length]
+   [Sg,Sg,cs;mult,12] #
+   [v ,v ,X ;mult,12] #
+  }
+  "&& reload_completed"
+  [(set (match_dup 3) (match_dup 1))
+   (parallel [(set (match_dup 4) (ashiftrt:SI (match_dup 3) (const_int 31)))
+	      (clobber (match_dup 2))])]
+  {
+    operands[3] = gcn_operand_part (DImode, operands[0], 0);
+    operands[4] = gcn_operand_part (DImode, operands[0], 1);
+  })
 
 ;; }}}
 ;; {{{ ALU: generic 128-bit binop

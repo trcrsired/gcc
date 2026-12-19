@@ -180,6 +180,9 @@ LangUrlSuffix_Fortran(gfortran/Error-and-Warning-Options.html#index-Wconversion-
 Wdeprecated-openmp
 UrlSuffix(gcc/Warning-Options.html#index-Wdeprecated-openmp) LangUrlSuffix_Fortran(gfortran/Error-and-Warning-Options.html#index-Wdeprecated-openmp)
 
+Wdo-concurrent-to-openmp
+LangUrlSuffix_Fortran(gfortran/Error-and-Warning-Options.html#index-Wdo-concurrent-to-openmp)
+
 Wdo-subscript
 LangUrlSuffix_Fortran(gfortran/Error-and-Warning-Options.html#index-Wdo-subscript)
 
@@ -188,6 +191,9 @@ LangUrlSuffix_Fortran(gfortran/Error-and-Warning-Options.html#index-Wexternal-ar
 
 Wextra
 UrlSuffix(gcc/Warning-Options.html#index-Wextra) LangUrlSuffix_D(gdc/Warnings.html#index-Wextra) LangUrlSuffix_Fortran(gfortran/Error-and-Warning-Options.html#index-Wextra)
+
+Wformat-width
+LangUrlSuffix_Fortran(gfortran/Error-and-Warning-Options.html#index-Wformat-width)
 
 Wfrontend-loop-interchange
 LangUrlSuffix_Fortran(gfortran/Error-and-Warning-Options.html#index-Wfrontend-loop-interchange)
@@ -377,6 +383,9 @@ LangUrlSuffix_Fortran(gfortran/Fortran-Dialect-Options.html#index-fdefault-real-
 
 fdefault-real-16
 LangUrlSuffix_Fortran(gfortran/Fortran-Dialect-Options.html#index-fdefault-real-16)
+
+fdo-concurrent-to-openmp=
+LangUrlSuffix_Fortran(gfortran/Code-Gen-Options.html#index-fdo-concurrent-to-openmp)
 
 fdollar-ok
 LangUrlSuffix_Fortran(gfortran/Fortran-Dialect-Options.html#index-fdollar-ok)

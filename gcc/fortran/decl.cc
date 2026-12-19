@@ -4066,6 +4066,35 @@ gfc_insert_parameter_exprs (gfc_expr *e, gfc_actual_arglist *param_list)
   return res;
 }
 
+
+static bool
+bad_parameter_name (gfc_symbol* instance, gfc_symbol *pdt,
+		    gfc_actual_arglist *param_list)
+{
+  gfc_actual_arglist *parms = param_list;
+  gfc_component *c, *comp;
+  comp = instance->components;
+  for (; parms && comp; parms = parms->next, comp = comp->next)
+    {
+      c = NULL;
+      if (!comp->attr.pdt_kind && !comp->attr.pdt_len)
+	break;
+      if (parms->name == NULL)
+	continue;
+      c = gfc_find_component (instance, parms->name, false, true, NULL);
+      /* An ordinary data component is not a type parameter.  */
+      if (!c || !(c->attr.pdt_kind || c->attr.pdt_len))
+	{
+	  /* The error is lost with gfc_error.  */
+	  gfc_error ("C799: The keyword %qs at %C does not correspond to a "
+		     "name of a type parameter of the type %qs - should it be "
+		     "%qs?", parms->name, pdt->name, comp->name);
+	  return true;
+	}
+    }
+  return false;
+}
+
 /* Determines the instance of a parameterized derived type to be used by
    matching determining the values of the kind parameters and using them
    in the name of the instance. If the instance exists, it is used, otherwise
@@ -4098,6 +4127,8 @@ gfc_get_pdt_instance (gfc_actual_arglist *param_list, gfc_symbol **sym,
   int i;
   gfc_expr *kind_expr;
   gfc_component *c1, *c2;
+  /* Head of the charlen list before the instance's components are built.  */
+  gfc_charlen *saved_cl = NULL;
   match m;
   gfc_symtree *s = NULL;
 
@@ -4188,7 +4219,7 @@ gfc_get_pdt_instance (gfc_actual_arglist *param_list, gfc_symbol **sym,
 		kind_expr = gfc_copy_expr (c1->initializer);
 	      else if (!(actual_param && param->attr.pdt_len))
 		{
-		  gfc_error ("The derived parameter %qs at %C does not "
+		  gfc_error ("C797: The derived parameter %qs at %C does not "
 			     "have a default value", param->name);
 		  goto error_return;
 		}
@@ -4350,11 +4381,14 @@ gfc_get_pdt_instance (gfc_actual_arglist *param_list, gfc_symbol **sym,
         *ext_param_list = type_param_spec_list;
       *sym = instance;
       gfc_commit_symbols ();
+      if (bad_parameter_name (instance, pdt, param_list))
+	m = MATCH_ERROR;
       free (name);
       return m;
     }
 
   /* Start building the new instance of the parameterized type.  */
+  saved_cl = gfc_current_ns->cl_list;
   gfc_copy_attr (&instance->attr, &pdt->attr, &pdt->declared_at);
   if (pdt->attr.use_assoc)
     instance->module = pdt->module;
@@ -4604,11 +4638,13 @@ gfc_get_pdt_instance (gfc_actual_arglist *param_list, gfc_symbol **sym,
 	  else
 	    gfc_free_expr (e);
 	  if (c2->ts.u.cl->length->expr_type != EXPR_CONSTANT)
-	    c2->attr.pdt_string = 1;
-	  if (c1->as && c1->as->type == AS_EXPLICIT)
-	    c2->attr.pdt_array = 1;
-	  else if (c1->attr.allocatable)
-	    c2->ts.deferred = 1;
+	    {
+	      c2->attr.pdt_string = 1;
+	      if (c1->as && c1->as->type == AS_EXPLICIT)
+		c2->attr.pdt_array = 1;
+	      else if (c1->attr.allocatable)
+		c2->ts.deferred = 1;
+	    }
 	}
 
       /* Recurse into this function for PDT components.  */
@@ -4648,11 +4684,9 @@ gfc_get_pdt_instance (gfc_actual_arglist *param_list, gfc_symbol **sym,
 				gfc_dt_lower_string (c2->ts.u.derived->name));
 		  if (s)
 		    c2->initializer->symtree = s;
-		  c2->initializer->ts = c2->ts;
 		  if (!s)
 		    gfc_insert_parameter_exprs (c2->initializer,
 						type_param_spec_list);
-		  gfc_simplify_expr (c2->initializer, 1);
 		}
 	    }
 
@@ -4665,8 +4699,6 @@ gfc_get_pdt_instance (gfc_actual_arglist *param_list, gfc_symbol **sym,
 		 || c2->attr.pdt_array) && c1->initializer)
 	{
 	  c2->initializer = gfc_copy_expr (c1->initializer);
-	  if (c2->initializer->ts.type == BT_UNKNOWN)
-	    c2->initializer->ts = c2->ts;
 	  gfc_insert_parameter_exprs (c2->initializer, type_param_spec_list);
 	  /* The template initializers are parsed using gfc_match_expr rather
 	     than gfc_match_init_expr. Apply the missing reduction to the
@@ -4676,21 +4708,29 @@ gfc_get_pdt_instance (gfc_actual_arglist *param_list, gfc_symbol **sym,
 	      gfc_free_expr (c2->initializer);
 	      goto error_return;
 	    }
-	  gfc_simplify_expr (c2->initializer, 1);
 	}
 
-      /* Pick up any remaining initializers that could be simplified.  */
+      /* Pick up any remaining initializers and, if necessary, substitite
+	 parameters, simplify and correct the typespec.  */
       if (c1->initializer)
 	{
 	  if (!c2->initializer)
 	    c2->initializer = gfc_copy_expr (c1->initializer);
+
 	  if (gfc_derived_parameter_expr (c2->initializer))
 	    gfc_insert_parameter_exprs (c2->initializer, type_param_spec_list);
-	  c2->initializer->ts = c2->ts;
+
 	  if (!gfc_is_constant_expr (c2->initializer))
 	    gfc_simplify_expr (c2->initializer, 1);
+
+	  if (c2->initializer->ts.type == BT_UNKNOWN
+	      || (c2->initializer->ts.type == c2->ts.type))
+	    c2->initializer->ts = c2->ts;
 	}
     }
+
+  if (bad_parameter_name (instance, pdt, param_list))
+    goto error_return;
 
   if (alloc_seen)
     instance->attr.alloc_comp = 1;
@@ -4699,6 +4739,11 @@ gfc_get_pdt_instance (gfc_actual_arglist *param_list, gfc_symbol **sym,
 
   gfc_set_sym_referenced (instance);
   gfc_commit_symbol (instance);
+
+  /* The instance survives a rejected statement, so its charlens must too.  */
+  for (gfc_charlen *cl = gfc_current_ns->cl_list; cl && cl != saved_cl;
+       cl = cl->next)
+    gfc_remove_saved_charlen (cl);
 
   if (ext_param_list)
     *ext_param_list = type_param_spec_list;
@@ -11831,9 +11876,25 @@ enumerator_decl (void)
   if (initializer == NULL)
     initializer = enum_initializer (last_initializer, old_locus);
 
-  if (initializer == NULL || initializer->ts.type != BT_INTEGER)
+  if (initializer && initializer->ts.type == BT_BOZ)
     {
-      gfc_error ("ENUMERATOR %L not initialized with integer expression",
+      if (!gfc_notify_std (GFC_STD_F2023,
+			   "BOZ initializer in ENUM declaration at %L",
+			   &var_locus))
+	{
+	  m = MATCH_ERROR;
+	  goto cleanup;
+	}
+
+      if (!gfc_boz2int (initializer, gfc_c_int_kind))
+	{
+	  m = MATCH_ERROR;
+	  goto cleanup;
+	}
+    }
+  else if (initializer == NULL || initializer->ts.type != BT_INTEGER)
+    {
+      gfc_error ("ENUMERATOR %L not initialized with integer or BOZ expression",
 		 &var_locus);
       m = MATCH_ERROR;
       goto cleanup;

@@ -162,8 +162,10 @@ parse_vec_costs_advsimd (gcc_json_context &ctxt, const json::object &jo, T &advs
   PARSE_INTEGER_FIELD (ctxt, jo, "reduc_f16_cost", advsimd.reduc_f16_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "reduc_f32_cost", advsimd.reduc_f32_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "reduc_f64_cost", advsimd.reduc_f64_cost);
+  PARSE_INTEGER_FIELD (ctxt, jo, "reduc_dotprod_cost", advsimd.reduc_dotprod_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "store_elt_extra_cost", advsimd.store_elt_extra_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "vec_to_scalar_cost", advsimd.vec_to_scalar_cost);
+  PARSE_INTEGER_FIELD (ctxt, jo, "vec_deconstruct_lane_cost", advsimd.vec_deconstruct_lane_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "scalar_to_vec_cost", advsimd.scalar_to_vec_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "align_load_cost", advsimd.align_load_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "unalign_load_cost", advsimd.unalign_load_cost);
@@ -188,8 +190,10 @@ parse_vec_costs_sve (gcc_json_context &ctxt, const json::object &jo, T &sve)
   PARSE_INTEGER_FIELD (ctxt, jo, "reduc_f16_cost", sve.reduc_f16_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "reduc_f32_cost", sve.reduc_f32_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "reduc_f64_cost", sve.reduc_f64_cost);
+  PARSE_INTEGER_FIELD (ctxt, jo, "reduc_dotprod_cost", sve.reduc_dotprod_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "store_elt_extra_cost", sve.store_elt_extra_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "vec_to_scalar_cost", sve.vec_to_scalar_cost);
+  PARSE_INTEGER_FIELD (ctxt, jo, "vec_deconstruct_lane_cost", sve.vec_deconstruct_lane_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "scalar_to_vec_cost", sve.scalar_to_vec_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "align_load_cost", sve.align_load_cost);
   PARSE_INTEGER_FIELD (ctxt, jo, "unalign_load_cost", sve.unalign_load_cost);
@@ -245,7 +249,9 @@ parse_vec_costs_issue_info_sve (gcc_json_context &ctxt, const json::object &jo, 
   PARSE_UNSIGNED_INTEGER_FIELD (ctxt, jo, "ld4_st4_general_ops", sve.ld4_st4_general_ops);
   PARSE_UNSIGNED_INTEGER_FIELD (ctxt, jo, "pred_ops_per_cycle", sve.pred_ops_per_cycle);
   PARSE_UNSIGNED_INTEGER_FIELD (ctxt, jo, "while_pred_ops", sve.while_pred_ops);
+  PARSE_UNSIGNED_INTEGER_FIELD (ctxt, jo, "int_cmp_ops", sve.int_cmp_ops);
   PARSE_UNSIGNED_INTEGER_FIELD (ctxt, jo, "int_cmp_pred_ops", sve.int_cmp_pred_ops);
+  PARSE_UNSIGNED_INTEGER_FIELD (ctxt, jo, "fp_cmp_ops", sve.fp_cmp_ops);
   PARSE_UNSIGNED_INTEGER_FIELD (ctxt, jo, "fp_cmp_pred_ops", sve.fp_cmp_pred_ops);
   PARSE_UNSIGNED_INTEGER_FIELD (ctxt, jo, "gather_scatter_pair_general_ops", sve.gather_scatter_pair_general_ops);
   PARSE_UNSIGNED_INTEGER_FIELD (ctxt, jo, "gather_scatter_pair_pred_ops", sve.gather_scatter_pair_pred_ops);

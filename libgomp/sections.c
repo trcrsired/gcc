@@ -51,7 +51,7 @@ gomp_sections_init (struct gomp_work_share *ws, unsigned count)
       struct gomp_team *team = thr->ts.team;
       long nthreads = team ? team->nthreads : 1;
 
-      ws->mode = ((nthreads | ws->end)
+      ws->mode = ((unsigned long) (nthreads | ws->end)
 		  < 1UL << (sizeof (long) * __CHAR_BIT__ / 2 - 1));
     }
 #else
@@ -128,7 +128,7 @@ GOMP_sections2_start (unsigned count, uintptr_t *reductions, void **mem)
 			- INLINE_ORDERED_TEAM_IDS_OFF))
 	    *mem
 	      = (void *) (thr->ts.work_share->ordered_team_ids
-			  = gomp_malloc_cleared (size));
+			  = (unsigned *) gomp_malloc_cleared (size));
 	  else
 	    *mem = memset (((char *) thr->ts.work_share)
 			   + INLINE_ORDERED_TEAM_IDS_OFF, '\0', size);

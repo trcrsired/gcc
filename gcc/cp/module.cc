@@ -5879,6 +5879,7 @@ trees_out::core_bools (tree t, bits_out& bits)
       WB (t->decl_common.decl_read_flag);
       WB (t->decl_common.decl_nonshareable_flag);
       WB (t->decl_common.decl_not_flexarray);
+      WB (t->decl_common.decl_field_is_base);
     }
   else
     return;
@@ -6036,6 +6037,7 @@ trees_in::core_bools (tree t, bits_in& bits)
       RB (t->decl_common.decl_read_flag);
       RB (t->decl_common.decl_nonshareable_flag);
       RB (t->decl_common.decl_not_flexarray);
+      RB (t->decl_common.decl_field_is_base);
     }
   else
     goto done;
@@ -9815,6 +9817,17 @@ trees_out::type_node (tree type)
 	}
       break;
 
+    case BITINT_TYPE:
+      tree_node (BITINT_PREC (type));
+      if (streaming_p ())
+	{
+	  unsigned prec = TYPE_PRECISION (type);
+	  bool unsigned_p = TYPE_UNSIGNED (type);
+
+	  u ((prec << 1) | unsigned_p);
+	}
+      break;
+
     case METHOD_TYPE:
     case FUNCTION_TYPE:
       {
@@ -10625,6 +10638,26 @@ trees_in::tree_node (bool is_use)
 	      }
 	    break;
 
+	  case BITINT_TYPE:
+	    {
+	      tree prec = tree_node ();
+	      unsigned enc = u ();
+	      if (!get_overrun ())
+		{
+		  if ((enc & ~1) != 0)
+		    res = build_bitint_type (enc >> 1, enc & 1);
+		  else
+		    {
+		      res = make_node (BITINT_TYPE);
+		      TYPE_PRECISION (res) = 0;
+		      TYPE_UNSIGNED (res) = enc & 1;
+		      BITINT_PREC (res) = prec;
+		      SET_TYPE_STRUCTURAL_EQUALITY (res);
+		    }
+		}
+	    }
+	    break;
+
 	  case FUNCTION_TYPE:
 	  case METHOD_TYPE:
 	    {
@@ -10833,7 +10866,8 @@ trees_in::tree_node (bool is_use)
 
 	int quals = i ();
 	if (quals >= 0 && !get_overrun ())
-	  res = cp_build_qualified_type (res, quals);
+	  res = cp_build_qualified_type (res,
+					 static_cast<cv_qualifier> (quals));
 
 	int tag = i ();
 	if (!tag)
@@ -18788,7 +18822,7 @@ module_state::write_location (bytes_out &sec, location_t loc)
 		hwm = mid;
 	    }
 	  offset = loc - MAP_START_LOCATION (info->src);
-	  if (offset > info->src->n_tokens)
+	  if (offset >= info->src->n_tokens)
 	    info = nullptr;
 	}
 
@@ -18849,7 +18883,7 @@ module_state::write_location (bytes_out &sec, location_t loc)
 		hwm = mid;
 	    }
 	  offset = loc - MAP_START_LOCATION (info->src) - info->offset;
-	  if (offset > info->span)
+	  if (offset >= info->span)
 	    info = nullptr;
 	}
 
@@ -22731,7 +22765,6 @@ lazy_load_binding (unsigned mod, tree ns, tree id, binding_slot *mslot)
   /* Make sure lazy loading from a template context behaves as if
      from a non-template context.  */
   processing_template_decl_sentinel ptds;
-
   /* Stop GC happening, even in outermost loads (because our caller
      could well be building up a lookup set).  */
   function_depth++;
@@ -22784,7 +22817,6 @@ lazy_load_pendings (tree ns, tree name)
   /* Make sure lazy loading from a template context behaves as if
      from a non-template context.  */
   processing_template_decl_sentinel ptds;
-
   pending_key key;
   key.ns = ns;
   key.id = name;

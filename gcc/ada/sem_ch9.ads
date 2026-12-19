@@ -6,7 +6,7 @@
 --                                                                          --
 --                                 S p e c                                  --
 --                                                                          --
---          Copyright (C) 1992-2026, Free Software Foundation, Inc.         --
+--         Copyright (C) 1992-2026, Free Software Foundation, Inc.          --
 --                                                                          --
 -- GNAT is free software;  you can  redistribute it  and/or modify it under --
 -- terms of the  GNU General Public License as published  by the Free Soft- --
@@ -26,7 +26,7 @@
 with Table;
 with Types; use Types;
 
-package Sem_Ch9  is
+package Sem_Ch9 is
    procedure Analyze_Abort_Statement                    (N : Node_Id);
    procedure Analyze_Accept_Alternative                 (N : Node_Id);
    procedure Analyze_Accept_Statement                   (N : Node_Id);

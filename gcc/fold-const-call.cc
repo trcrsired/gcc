@@ -838,6 +838,9 @@ static bool
 fold_const_call_ss (real_value *result, combined_fn fn,
 		    const real_value *arg, const real_format *format)
 {
+  if (flag_signaling_nans && REAL_VALUE_ISSIGNALING_NAN (*arg))
+    return false;
+
   switch (fn)
     {
     CASE_CFN_SQRT:
@@ -1068,10 +1071,7 @@ fold_const_call_ss (wide_int *result, combined_fn fn,
   switch (fn)
     {
     CASE_CFN_SIGNBIT:
-      if (real_isneg (arg))
-	*result = wi::one (precision);
-      else
-	*result = wi::zero (precision);
+      *result = wi::shwi (real_isneg (arg) ? 1 : 0, precision);
       return true;
 
     CASE_CFN_ILOGB:
@@ -1134,7 +1134,7 @@ fold_const_call_ss (wide_int *result, combined_fn fn,
       if (real_isinf (arg))
 	*result = wi::shwi (arg->sign ? -1 : 1, precision);
       else
-	*result = wi::shwi (0, precision);
+	*result = wi::zero (precision);
       return true;
 
     CASE_CFN_ISNAN:
@@ -1142,6 +1142,13 @@ fold_const_call_ss (wide_int *result, combined_fn fn,
     case CFN_BUILT_IN_ISNAND64:
     case CFN_BUILT_IN_ISNAND128:
       *result = wi::shwi (real_isnan (arg) ? 1 : 0, precision);
+      return true;
+
+    case CFN_BUILT_IN_ISNORMAL:
+      /* real_isnormal doesn't yet handle composite modes.  */
+      if (format->pnan < format->p)
+	return false;
+      *result = wi::shwi (real_isnormal (arg, format) ? 1 : 0, precision);
       return true;
 
     default:
@@ -1806,6 +1813,14 @@ fold_const_call_sss (wide_int *result, combined_fn fn,
 
     case CFN_CLMUL:
       *result = wi::clmul (arg0, arg1, precision);
+      return true;
+
+    case CFN_BITCOMPRESS:
+      *result = wi::bit_compress (arg0, arg1, precision);
+      return true;
+
+    case CFN_BITEXPAND:
+      *result = wi::bit_expand (arg0, arg1, precision);
       return true;
 
     default:

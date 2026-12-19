@@ -767,6 +767,11 @@ reference_alias_ptr_type_1 (tree *t)
 	   && ref_all_alias_ptr_type_p (TREE_TYPE (TREE_OPERAND (inner, 1))))
     return TREE_TYPE (TREE_OPERAND (inner, 1));
 
+  /* Pick up the outermost object that we could have a pointer to.  */
+  tree tem = component_uses_parent_alias_set_from (*t);
+  if (tem)
+    *t = tem;
+
   /* If the innermost reference is a MEM_REF that has a
      conversion embedded treat it like a VIEW_CONVERT_EXPR above,
      using the memory access type for determining the alias-set.  */
@@ -787,12 +792,6 @@ reference_alias_ptr_type_1 (tree *t)
       if (TREE_CODE (inner) == MEM_REF)
 	return alias_ptrtype;
     }
-
-  /* Otherwise, pick up the outermost object that we could have
-     a pointer to.  */
-  tree tem = component_uses_parent_alias_set_from (*t);
-  if (tem)
-    *t = tem;
 
   return NULL_TREE;
 }
@@ -3332,7 +3331,7 @@ memory_modified_1 (rtx x, const_rtx pat ATTRIBUTE_UNUSED, void *data)
 /* Return true when INSN possibly modify memory contents of MEM
    (i.e. address can be modified).  */
 bool
-memory_modified_in_insn_p (const_rtx mem, const_rtx insn)
+memory_modified_in_insn_p (const_rtx mem, const rtx_insn *insn)
 {
   if (!INSN_P (insn))
     return false;
@@ -3341,8 +3340,7 @@ memory_modified_in_insn_p (const_rtx mem, const_rtx insn)
   if (CALL_P (insn))
     return true;
   memory_modified = false;
-  note_stores (as_a<const rtx_insn *> (insn), memory_modified_1,
-	       const_cast<rtx> (mem));
+  note_stores (insn, memory_modified_1, const_cast<rtx> (mem));
   return memory_modified;
 }
 

@@ -94,7 +94,7 @@ void
 operation_context::dump () const
 {
   fprintf (stderr, "src enode: EN: %i\n", m_src_enode.m_index);
-  m_src_enode.dump (m_eg.get_ext_state ());
+  m_src_enode.dump ();
 
   fprintf (stderr, "superedge\n");
   pretty_printer pp;
@@ -821,6 +821,13 @@ greturn_op::execute (operation_context &op_ctxt) const
       dst_region_model->set_value (ret_reg, sval, &ctxt);
     }
 
+  bool unknown_side_effects = false;
+  handle_on_stmt_for_state_machines (op_ctxt,
+				     dst_state,
+				     &path_ctxt,
+				     unknown_side_effects,
+				     get_stmt ());
+
   if (!path_ctxt.terminate_path_p ())
     op_ctxt.add_outcome (dst_point, dst_state, false, &uncertainty);
 }
@@ -1236,15 +1243,11 @@ replay_call_summary (operation_context &op_ctxt,
     {
       pretty_printer *pp = logger->get_printer ();
 
-      logger->start_log_line ();
       pp_string (pp, "callsite state: ");
-      old_state.dump_to_pp (ext_state, true, false, pp);
-      logger->end_log_line ();
+      old_state.dump_to_logger (*logger);
 
-      logger->start_log_line ();
       pp_string (pp, "summary end state: ");
-      summary_end_state.dump_to_pp (ext_state, true, false, pp);
-      logger->end_log_line ();
+      summary_end_state.dump_to_logger (*logger);
     }
 
   program_state new_state (old_state);
@@ -1277,7 +1280,7 @@ dump_op::execute (operation_context &op_ctxt) const
     case dump_kind::state:
       /* Handle the builtin "__analyzer_dump" by dumping state
 	 to stderr.  */
-      state.dump (op_ctxt.get_ext_state (), true);
+      state.dump ();
       break;
     case dump_kind::sarif:
       state.dump_sarif (op_ctxt.get_ext_state ());
@@ -1842,21 +1845,21 @@ apply_constraints (const superedge *,
   const svalue *index_sval = model.get_rvalue (index, ctxt);
   bool check_index_type = true;
 
-  /* With -fshort-enum, there may be a type cast.  */
+  /* With -fshort-enums, there may be a type cast.  */
   if (ctxt && index_sval->get_kind () == SK_UNARYOP
       && TREE_CODE (index_sval->get_type ()) == INTEGER_TYPE)
     {
       const unaryop_svalue *unaryop = as_a <const unaryop_svalue *> (index_sval);
+      const svalue *arg = unaryop->get_arg ();
       if (unaryop->get_op () == NOP_EXPR
-	  && is_a <const initial_svalue *> (unaryop->get_arg ()))
-	if (const initial_svalue *initvalop = (as_a <const initial_svalue *>
-					       (unaryop->get_arg ())))
-	  if (initvalop->get_type ()
-	      && TREE_CODE (initvalop->get_type ()) == ENUMERAL_TYPE)
-	    {
-	      index_sval = initvalop;
-	      check_index_type = false;
-	    }
+	  && arg->get_type ()
+	  && TREE_CODE (arg->get_type ()) == ENUMERAL_TYPE
+	  && (TYPE_PRECISION (arg->get_type ())
+	      <= TYPE_PRECISION (index_sval->get_type ())))
+	{
+	  index_sval = arg;
+	  check_index_type = false;
+	}
     }
 
   /* If we're switching based on an enum type, assume that the user is only
@@ -2428,7 +2431,7 @@ phis_for_edge_op::update_state (const program_state &src_state,
     }
 
  for (auto iter : svals_changing_meaning)
-   dst_model.get_constraints ()->purge_state_involving (iter);
+   dst_model.get_constraints ()->purge_state_involving (*iter);
 }
 
 bool
@@ -2456,7 +2459,7 @@ execute_for_feasibility (const exploded_edge &eedge,
     }
 
   for (auto iter : svals_changing_meaning)
-    model.get_constraints ()->purge_state_involving (iter);
+    model.get_constraints ()->purge_state_involving (*iter);
 
   {
     /* If we've entering an snode that we've already visited on this

@@ -58,6 +58,7 @@ along with GCC; see the file COPYING3.  If not see
 
 #include "cfg.h" /* needed for struct control_flow_graph used in BB macros */
 #include "gimple.h"
+#include "gimple-ssa.h"
 #include "gimple-iterator.h"
 #include "gimple-walk.h"
 #include "tree-pass.h"
@@ -599,6 +600,91 @@ bpf_legitimate_address_p (machine_mode mode,
 
 #undef TARGET_LEGITIMATE_ADDRESS_P
 #define TARGET_LEGITIMATE_ADDRESS_P bpf_legitimate_address_p
+
+/* Return true if the named address space SUBSET is contained within
+   SUPERSET.  Every arena address denotes a location that also has a
+   generic address, the one the BPF program actually dereferences, so
+   the arena address space is a subset of the generic one.  */
+
+static bool
+bpf_addr_space_subset_p (addr_space_t subset, addr_space_t superset)
+{
+  return (subset == superset
+	  || (subset == ADDR_SPACE_ARENA && superset == ADDR_SPACE_GENERIC));
+}
+
+#undef TARGET_ADDR_SPACE_SUBSET_P
+#define TARGET_ADDR_SPACE_SUBSET_P bpf_addr_space_subset_p
+
+/* Whether the assembler can assemble an addr_space_cast instruction.
+   The arena address space is implemented entirely in terms of that
+   instruction, so without it the compiler could only emit assembly its
+   own assembler would reject.  Detected at configure time; see
+   HAVE_AS_BPF_ADDR_SPACE_CAST.  */
+
+bool
+bpf_has_arena_p (void)
+{
+#ifdef HAVE_AS_BPF_ADDR_SPACE_CAST
+  return true;
+#else
+  return false;
+#endif
+}
+
+/* Implement TARGET_ADDR_SPACE_DIAGNOSE_USAGE.
+
+   The keyword is registered unconditionally, so that naming the arena
+   with an assembler that cannot encode a cast gives this rather than a
+   syntax error about an unknown type name.  */
+
+static void
+bpf_addr_space_diagnose_usage (addr_space_t as, location_t loc)
+{
+  if (as == ADDR_SPACE_ARENA && !bpf_has_arena_p ())
+    error_at (loc, "the %<__arena%> address space requires an assembler "
+	      "that supports the %<addr_space_cast%> instruction");
+}
+
+#undef TARGET_ADDR_SPACE_DIAGNOSE_USAGE
+#define TARGET_ADDR_SPACE_DIAGNOSE_USAGE bpf_addr_space_diagnose_usage
+
+/* Implement TARGET_ADDR_SPACE_ZERO_ADDRESS_VALID.
+
+   The JIT adds the arena's kernel base to the lower 32 bits of every
+   arena pointer, 0 included, so an access through an arena null
+   pointer is not erroneous.  This also keeps the conversion of an
+   arena null pointer from folding to a generic null pointer, which
+   would turn the access into a trap.  */
+
+static bool
+bpf_addr_space_zero_address_valid (addr_space_t as)
+{
+  return as == ADDR_SPACE_ARENA;
+}
+
+#undef TARGET_ADDR_SPACE_ZERO_ADDRESS_VALID
+#define TARGET_ADDR_SPACE_ZERO_ADDRESS_VALID bpf_addr_space_zero_address_valid
+
+/* Convert the pointer expression OP, of type FROM_TYPE, into a pointer
+   of TO_TYPE, which points into a different named address space.  */
+
+static rtx
+bpf_addr_space_convert (rtx op, tree from_type, tree to_type)
+{
+  addr_space_t from_as = TYPE_ADDR_SPACE (TREE_TYPE (from_type));
+  addr_space_t to_as = TYPE_ADDR_SPACE (TREE_TYPE (to_type));
+  rtx result = gen_reg_rtx (DImode);
+
+  gcc_assert (from_as != to_as);
+
+  emit_insn (gen_addr_space_cast (result, force_reg (DImode, op),
+				  GEN_INT (to_as), GEN_INT (from_as)));
+  return result;
+}
+
+#undef TARGET_ADDR_SPACE_CONVERT
+#define TARGET_ADDR_SPACE_CONVERT bpf_addr_space_convert
 
 /* Describe the relative costs of RTL expressions.  Return true when
    all subexpressions of X have been processed, and false when
@@ -1233,7 +1319,7 @@ bpf_output_line_info (FILE *asm_out_file, rtx_insn *insn)
 	}
 
 
-      if (!INSN_HAS_LOCATION (insn))
+      if (!insn->has_location ())
 	return;
 
       exploc = insn_location (insn);
@@ -1342,6 +1428,44 @@ bpf_asm_named_section (const char *name, unsigned int flags,
 #undef TARGET_ASM_NAMED_SECTION
 #define TARGET_ASM_NAMED_SECTION bpf_asm_named_section
 
+/* Name of the section an object in address space AS lives in, which is
+   where libbpf looks for the initial contents of the arena map.  */
+
+static const char *
+bpf_addr_space_section_name (addr_space_t as)
+{
+  static char name[sizeof (".addr_space.") + 3 * sizeof (as)];
+
+  sprintf (name, ".addr_space.%u", (unsigned) as);
+  return name;
+}
+
+/* Implement target hook TARGET_ENCODE_SECTION_INFO.
+
+   Record the section on the declaration rather than only choosing it
+   when the object is written out.  Everything downstream then agrees on
+   where the object lives: in particular BTF, whose DATASEC comes from
+   DECL_SECTION_NAME and otherwise falls back to categorizing the decl,
+   which knows nothing of address spaces and says ".bss".  A BTF that
+   disagrees with the symbol table is not a cosmetic problem -- libbpf
+   looks the variable up in the section BTF names and fails to link.  */
+
+static void
+bpf_encode_section_info (tree decl, rtx rtl, int first)
+{
+  default_encode_section_info (decl, rtl, first);
+
+  if (!VAR_P (decl) || DECL_SECTION_NAME (decl) != NULL)
+    return;
+
+  addr_space_t as = TYPE_ADDR_SPACE (TREE_TYPE (decl));
+  if (!ADDR_SPACE_GENERIC_P (as))
+    set_decl_section_name (decl, bpf_addr_space_section_name (as));
+}
+
+#undef TARGET_ENCODE_SECTION_INFO
+#define TARGET_ENCODE_SECTION_INFO bpf_encode_section_info
+
 /* Implement target hook small_register_classes_for_mode_p.  */
 
 static bool
@@ -1396,20 +1520,53 @@ emit_move_loop (rtx src, rtx dst, machine_mode mode, int offset, int inc,
     {
       emit_insn (gen_rtx_SET (adjust_address (dst, SImode, offset),
 			      adjust_address (src, SImode, offset)));
-      offset += (inc < 0 ? -4 : 4);
-      remainder -= 4;
+      offset += 4;
     }
   if (remainder & 2)
     {
       emit_insn (gen_rtx_SET (adjust_address (dst, HImode, offset),
 			      adjust_address (src, HImode, offset)));
-      offset += (inc < 0 ? -2 : 2);
-      remainder -= 2;
+      offset += 2;
     }
   if (remainder & 1)
     {
       emit_insn (gen_rtx_SET (adjust_address (dst, QImode, offset),
 			      adjust_address (src, QImode, offset)));
+    }
+}
+
+/* As above, but use a backwards loop.  For memmove when the source and
+   destination overlap with source higher than dest.  */
+
+static void
+emit_move_loop_back (rtx src, rtx dst, machine_mode mode, int offset, int inc,
+		     unsigned iters, unsigned remainder)
+{
+  /* First handle trailing bytes.  */
+  if (remainder & 1)
+    {
+      offset -= 1;
+      emit_insn (gen_rtx_SET (adjust_address (dst, QImode, offset),
+			      adjust_address (src, QImode, offset)));
+    }
+  if (remainder & 2)
+    {
+      offset -= 2;
+      emit_insn (gen_rtx_SET (adjust_address (dst, HImode, offset),
+			      adjust_address (src, HImode, offset)));
+    }
+  if (remainder & 4)
+    {
+      offset -= 4;
+      emit_insn (gen_rtx_SET (adjust_address (dst, SImode, offset),
+			      adjust_address (src, SImode, offset)));
+    }
+  /* Copy in chunks as large as the alignment permits.  */
+  for (unsigned int i = 0; i < iters; i++)
+    {
+      offset -= inc;
+      emit_insn (gen_rtx_SET (adjust_address (dst, mode, offset),
+			      adjust_address (src, mode, offset)));
     }
 }
 
@@ -1485,7 +1642,7 @@ bpf_expand_cpymem (rtx *operands, bool is_move)
 			       true, fwd_label, profile_probability::even ());
 
       /* Emit the "backwards" unrolled loop.  */
-      emit_move_loop (src, dst, mode, (size_bytes - inc), -inc, iters, remainder);
+      emit_move_loop_back (src, dst, mode, size_bytes, inc, iters, remainder);
       emit_jump_insn (gen_jump (done_label));
       emit_barrier ();
 
@@ -1633,6 +1790,196 @@ bpf_expand_setmem (rtx *operands)
 		    : src);
 
   return true;
+}
+
+/* Lowering of accesses to the arena address space.
+
+   There is no BPF instruction that dereferences an arena pointer.  An
+   arena access is written as a conversion of the pointer to the
+   generic address space followed by an ordinary load or store through
+   the result; the kernel verifier gives the destination of the
+   conversion the PTR_TO_ARENA type and rewrites the accesses made
+   through it into their arena forms.
+
+   So no reference to the arena address space may survive into RTL.
+   This pass rewrites each of them into the conversion plus a generic
+   reference.  It runs right after the CFG is built, before the SSA
+   optimizers, so that the conversions it introduces are subject to
+   the usual redundancy elimination and loop-invariant motion.  */
+
+/* Return TYPE without its address space qualifier.  */
+
+static tree
+bpf_strip_addr_space (tree type)
+{
+  return build_qualified_type (type, TYPE_QUALS_NO_ADDR_SPACE (type));
+}
+
+/* If the memory reference *REF_P is based on an arena pointer, rewrite
+   it into a generic reference through a converted pointer, inserting
+   the conversion before the statement GSI points at.  Return true if
+   *REF_P was rewritten.  */
+
+static bool
+bpf_lower_arena_ref (gimple_stmt_iterator *gsi, tree *ref_p)
+{
+  tree *p = ref_p;
+
+  while (handled_component_p (*p))
+    p = &TREE_OPERAND (*p, 0);
+
+  /* An object that lives in an arena is reached through its address,
+     just like anything else in there.  */
+  if (VAR_P (*p) && TYPE_ADDR_SPACE (TREE_TYPE (*p)) == ADDR_SPACE_ARENA)
+    {
+      /* The front end rejects __arena on automatics and parameters.  */
+      gcc_assert (is_global_var (*p));
+
+      tree decl = *p;
+      tree decl_type = TREE_TYPE (decl);
+      tree generic_type = build_pointer_type (bpf_strip_addr_space (decl_type));
+      tree address = build_fold_addr_expr (decl);
+      tree converted
+	= force_gimple_operand_gsi (gsi,
+				    build1 (ADDR_SPACE_CONVERT_EXPR,
+					    generic_type, address),
+				    true, NULL_TREE, true, GSI_SAME_STMT);
+
+      *p = build2 (MEM_REF, bpf_strip_addr_space (decl_type), converted,
+		   build_int_cst (generic_type, 0));
+      return true;
+    }
+
+  if (TREE_CODE (*p) != MEM_REF)
+    return false;
+
+  tree mem = *p;
+  tree base = TREE_OPERAND (mem, 0);
+  tree offset = TREE_OPERAND (mem, 1);
+
+  if (TYPE_ADDR_SPACE (TREE_TYPE (TREE_TYPE (base))) != ADDR_SPACE_ARENA)
+    return false;
+
+  tree generic_type
+    = build_pointer_type (bpf_strip_addr_space (TREE_TYPE (TREE_TYPE (base))));
+  tree converted
+    = force_gimple_operand_gsi (gsi,
+				build1 (ADDR_SPACE_CONVERT_EXPR, generic_type,
+					base),
+				true, NULL_TREE, true, GSI_SAME_STMT);
+
+  /* The second operand of a MEM_REF is an offset whose type supplies
+     the alias information, and hence the address space as well.  */
+  tree offset_type = TREE_TYPE (TREE_TYPE (offset));
+  tree generic_alias_type
+    = build_pointer_type (bpf_strip_addr_space (offset_type));
+  tree new_mem = build2 (MEM_REF, bpf_strip_addr_space (TREE_TYPE (mem)),
+			 converted,
+			 wide_int_to_tree (generic_alias_type,
+					   wi::to_wide (offset)));
+
+  TREE_THIS_VOLATILE (new_mem) = TREE_THIS_VOLATILE (mem);
+  TREE_SIDE_EFFECTS (new_mem) = TREE_SIDE_EFFECTS (mem);
+  TREE_THIS_NOTRAP (new_mem) = TREE_THIS_NOTRAP (mem);
+  REF_REVERSE_STORAGE_ORDER (new_mem) = REF_REVERSE_STORAGE_ORDER (mem);
+  protected_set_expr_location (new_mem, EXPR_LOCATION (mem));
+
+  *p = new_mem;
+  return true;
+}
+
+/* Rewrite every arena memory reference in the current function.  */
+
+static unsigned int
+execute_lower_bpf_arena (void)
+{
+  basic_block bb;
+
+  FOR_EACH_BB_FN (bb, cfun)
+    {
+      for (gimple_stmt_iterator gsi = gsi_start_bb (bb);
+	   !gsi_end_p (gsi);
+	   gsi_next (&gsi))
+	{
+	  gimple *stmt = gsi_stmt (gsi);
+	  bool changed = false;
+
+	  if (gimple_clobber_p (stmt) || is_gimple_debug (stmt))
+	    continue;
+
+	  if (gassign *assign = dyn_cast <gassign *> (stmt))
+	    {
+	      tree *lhs = gimple_assign_lhs_ptr (assign);
+	      changed |= bpf_lower_arena_ref (&gsi, lhs);
+	      if (gimple_assign_single_p (assign))
+		{
+		  tree *rhs = gimple_assign_rhs1_ptr (assign);
+		  changed |= bpf_lower_arena_ref (&gsi, rhs);
+		}
+	    }
+	  else if (gcall *call = dyn_cast <gcall *> (stmt))
+	    {
+	      tree *lhs = gimple_call_lhs_ptr (call);
+	      if (*lhs)
+		changed |= bpf_lower_arena_ref (&gsi, lhs);
+	      /* An aggregate passed by value is a memory reference.  */
+	      for (unsigned i = 0; i < gimple_call_num_args (call); i++)
+		changed |= bpf_lower_arena_ref (&gsi,
+						gimple_call_arg_ptr (call, i));
+	    }
+	  else if (gasm *a = dyn_cast <gasm *> (stmt))
+	    {
+	      for (unsigned i = 0; i < gimple_asm_noutputs (a); i++)
+		changed |= bpf_lower_arena_ref
+		  (&gsi, &TREE_VALUE (gimple_asm_output_op (a, i)));
+	      for (unsigned i = 0; i < gimple_asm_ninputs (a); i++)
+		changed |= bpf_lower_arena_ref
+		  (&gsi, &TREE_VALUE (gimple_asm_input_op (a, i)));
+	    }
+
+	  if (changed)
+	    update_stmt (stmt);
+	}
+    }
+
+  return 0;
+}
+
+namespace {
+
+const pass_data pass_data_lower_bpf_arena =
+{
+  GIMPLE_PASS, /* type */
+  "bpf_arena_lower", /* name */
+  OPTGROUP_NONE, /* optinfo_flags */
+  TV_NONE, /* tv_id */
+  PROP_gimple_any, /* properties_required */
+  0, /* properties_provided */
+  0, /* properties_destroyed */
+  0, /* todo_flags_start */
+  0, /* todo_flags_finish */
+};
+
+class pass_lower_bpf_arena : public gimple_opt_pass
+{
+public:
+  pass_lower_bpf_arena (gcc::context *ctxt)
+    : gimple_opt_pass (pass_data_lower_bpf_arena, ctxt)
+  {}
+
+  unsigned int execute (function *) final override
+  {
+    return execute_lower_bpf_arena ();
+  }
+
+}; /* class pass_lower_bpf_arena */
+
+} /* anon namespace */
+
+gimple_opt_pass *
+make_pass_lower_bpf_arena (gcc::context *ctxt)
+{
+  return new pass_lower_bpf_arena (ctxt);
 }
 
 #undef TARGET_DOCUMENTATION_NAME

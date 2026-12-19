@@ -187,10 +187,11 @@ static void delete_scheduled_jump (rtx_insn *);
 static void note_delay_statistics (int, int);
 static int get_jump_flags (const rtx_insn *, rtx);
 static int mostly_true_jump (rtx_insn *);
-static rtx get_branch_condition (const rtx_insn *, rtx);
-static bool condition_dominates_p (rtx, const rtx_insn *);
-static bool redirect_with_delay_slots_safe_p (rtx_insn *, rtx, rtx_insn *);
-static bool redirect_with_delay_list_safe_p (rtx_insn *, rtx,
+static rtx get_branch_condition (const rtx_jump_insn *, rtx);
+static bool condition_dominates_p (rtx, const rtx_jump_insn *);
+static bool redirect_with_delay_slots_safe_p (rtx_jump_insn *,
+					      rtx, rtx_insn *);
+static bool redirect_with_delay_list_safe_p (rtx_jump_insn *, rtx,
 					     const vec<rtx_insn *> &);
 static bool check_annul_list_true_false (bool, const vec<rtx_insn *> &);
 static void steal_delay_list_from_target (rtx_insn *, rtx, rtx_sequence *,
@@ -277,7 +278,7 @@ stop_search_p (rtx_insn *insn, bool labels_p)
     case INSN:
       /* OK unless it contains a delay slot or is an `asm' insn of some type.
 	 We don't know anything about these.  */
-      return (GET_CODE (PATTERN (insn)) == SEQUENCE
+      return (is_a <rtx_sequence *> (PATTERN (insn))
 	      || GET_CODE (PATTERN (insn)) == ASM_INPUT
 	      || asm_noperands (PATTERN (insn)) >= 0);
 
@@ -470,7 +471,7 @@ emit_delay_sequence (rtx_insn *insn, const vec<rtx_insn *> &list, int length)
   /* If DELAY_INSN has a location, use it for SEQ_INSN.  If DELAY_INSN does
      not have a location, but one of the delayed insns does, we pick up a
      location from there later.  */
-  INSN_LOCATION (seq_insn) = INSN_LOCATION (insn);
+  seq_insn->set_location (insn->location ());
 
   /* Unlink INSN from the insn chain, so that we can put it into
      the SEQUENCE.   Remember where we want to emit SEQUENCE in AFTER.  */
@@ -499,9 +500,9 @@ emit_delay_sequence (rtx_insn *insn, const vec<rtx_insn *> &list, int length)
 
       /* SPARC assembler, for instance, emit warning when debug info is output
          into the delay slot.  */
-      if (INSN_LOCATION (tem) && !INSN_LOCATION (seq_insn))
-	INSN_LOCATION (seq_insn) = INSN_LOCATION (tem);
-      INSN_LOCATION (tem) = 0;
+      if (tem->location () && !seq_insn->location ())
+	seq_insn->set_location (tem->location ());
+      tem->set_location (0);
 
       for (note = REG_NOTES (tem); note; note = next)
 	{
@@ -599,7 +600,7 @@ delete_from_delay_slot (rtx_insn *insn)
   else if (JUMP_P (trial))
     INSN_ANNULLED_BRANCH_P (trial) = 0;
 
-  INSN_FROM_TARGET_P (insn) = 0;
+  set_insn_from_target (insn, false);
 
   /* Show we need to fill this insn again.  */
   obstack_ptr_grow (&unfilled_slots_obstack, trial);
@@ -679,7 +680,7 @@ optimize_skip (rtx_jump_insn *insn, vec<rtx_insn *> *delay_list)
 
   if (trial == 0
       || !NONJUMP_INSN_P (trial)
-      || GET_CODE (PATTERN (trial)) == SEQUENCE
+      || is_a <rtx_sequence *> (PATTERN (trial))
       || recog_memoized (trial) < 0
       || (! eligible_for_annul_false (insn, 0, trial, flags)
 	  && ! eligible_for_annul_true (insn, 0, trial, flags))
@@ -701,7 +702,7 @@ optimize_skip (rtx_jump_insn *insn, vec<rtx_insn *> *delay_list)
       if (eligible_for_annul_false (insn, 0, trial, flags))
 	{
 	  if (invert_jump (insn, JUMP_LABEL (insn), 1))
-	    INSN_FROM_TARGET_P (trial) = 1;
+	    set_insn_from_target (trial, true);
 	  else if (! eligible_for_annul_true (insn, 0, trial, flags))
 	    return;
 	}
@@ -807,7 +808,7 @@ mostly_true_jump (rtx_insn *jump_insn)
    type of jump, or it doesn't go to TARGET, return 0.  */
 
 static rtx
-get_branch_condition (const rtx_insn *insn, rtx target)
+get_branch_condition (const rtx_jump_insn *insn, rtx target)
 {
   rtx pat = PATTERN (insn);
   rtx src;
@@ -853,7 +854,7 @@ get_branch_condition (const rtx_insn *insn, rtx target)
    INSN, i.e., if INSN will always branch if CONDITION is true.  */
 
 static bool
-condition_dominates_p (rtx condition, const rtx_insn *insn)
+condition_dominates_p (rtx condition, const rtx_jump_insn *insn)
 {
   rtx other_condition = get_branch_condition (insn, JUMP_LABEL (insn));
   enum rtx_code code = GET_CODE (condition);
@@ -879,7 +880,8 @@ condition_dominates_p (rtx condition, const rtx_insn *insn)
    any insns already in the delay slot of JUMP.  */
 
 static bool
-redirect_with_delay_slots_safe_p (rtx_insn *jump, rtx newlabel, rtx_insn *seq)
+redirect_with_delay_slots_safe_p (rtx_jump_insn *jump, rtx newlabel,
+				  rtx_insn *seq)
 {
   int flags, i;
   rtx_sequence *pat = as_a <rtx_sequence *> (PATTERN (seq));
@@ -898,7 +900,7 @@ redirect_with_delay_slots_safe_p (rtx_insn *jump, rtx newlabel, rtx_insn *seq)
 #endif
 #if ANNUL_IFTRUE_SLOTS
 	   (INSN_ANNULLED_BRANCH_P (jump)
-	    && ! INSN_FROM_TARGET_P (XVECEXP (pat, 0, i)))
+	    && ! INSN_FROM_TARGET_P (pat->insn (i)))
 	   ? eligible_for_annul_true (jump, i - 1, pat->insn (i), flags) :
 #endif
 	   eligible_for_delay (jump, i - 1, pat->insn (i), flags)))
@@ -911,7 +913,7 @@ redirect_with_delay_slots_safe_p (rtx_insn *jump, rtx newlabel, rtx_insn *seq)
    any insns we wish to place in the delay slot of JUMP.  */
 
 static bool
-redirect_with_delay_list_safe_p (rtx_insn *jump, rtx newlabel,
+redirect_with_delay_list_safe_p (rtx_jump_insn *jump, rtx newlabel,
 				 const vec<rtx_insn *> &delay_list)
 {
   /* Make sure all the insns in DELAY_LIST would still be
@@ -1022,7 +1024,8 @@ steal_delay_list_from_target (rtx_insn *insn, rtx condition, rtx_sequence *seq,
     }
 
   if (XVECLEN (seq, 0) - 1 > slots_remaining
-      || ! condition_dominates_p (condition, seq->insn (0))
+      || ! condition_dominates_p (condition,
+				  as_a<rtx_jump_insn *> (seq->insn (0)))
       || ! single_set (seq->insn (0)))
     return;
 
@@ -1078,7 +1081,7 @@ steal_delay_list_from_target (rtx_insn *insn, rtx condition, rtx_sequence *seq,
 	      used_annul = true;
 	    }
 	  rtx_insn *temp = copy_delay_slot_insn (trial);
-	  INSN_FROM_TARGET_P (temp) = 1;
+	  set_insn_from_target (temp, true);
 	  add_to_delay_list (temp, &new_delay_list);
 	  total_slots_filled++;
 
@@ -1197,11 +1200,12 @@ static void
 try_merge_delay_insns (rtx_insn *insn, rtx_insn *thread)
 {
   rtx_insn *trial, *next_trial;
-  rtx_insn *delay_insn = as_a <rtx_insn *> (XVECEXP (PATTERN (insn), 0, 0));
+  rtx_sequence *insn_pat = as_a <rtx_sequence *> (PATTERN (insn));
+  rtx_insn *delay_insn = insn_pat->insn (0);
   bool annul_p = JUMP_P (delay_insn) && INSN_ANNULLED_BRANCH_P (delay_insn);
   int slot_number = 1;
-  int num_slots = XVECLEN (PATTERN (insn), 0);
-  rtx next_to_match = XVECEXP (PATTERN (insn), 0, slot_number);
+  int num_slots = insn_pat->len ();
+  rtx_insn *next_to_match = insn_pat->insn (slot_number);
   struct resources set, needed, modified;
   auto_vec<std::pair<rtx_insn *, bool>, 10> merged_insns;
   int flags;
@@ -1219,9 +1223,8 @@ try_merge_delay_insns (rtx_insn *insn, rtx_insn *thread)
      a kludge, but I don't see a better way.)  */
   if (! annul_p)
     for (int i = 1; i < num_slots; i++)
-      if (XVECEXP (PATTERN (insn), 0, i))
-	mark_referenced_resources (XVECEXP (PATTERN (insn), 0, i), &needed,
-				   true);
+      if (insn_pat->insn (i))
+	mark_referenced_resources (insn_pat->insn (i), &needed, true);
 
   for (trial = thread; !stop_search_p (trial, true); trial = next_trial)
     {
@@ -1257,7 +1260,7 @@ try_merge_delay_insns (rtx_insn *insn, rtx_insn *thread)
 		thread = next_active_insn (thread);
 
 	      delete_related_insns (trial);
-	      INSN_FROM_TARGET_P (next_to_match) = 0;
+	      set_insn_from_target (next_to_match, false);
 	    }
 	  else
 	    merged_insns.safe_push (std::pair<rtx_insn *, bool> (trial, false));
@@ -1265,7 +1268,7 @@ try_merge_delay_insns (rtx_insn *insn, rtx_insn *thread)
 	  if (++slot_number == num_slots)
 	    break;
 
-	  next_to_match = XVECEXP (PATTERN (insn), 0, slot_number);
+	  next_to_match = insn_pat->insn (slot_number);
 	}
 
       mark_set_resources (trial, &set, 0, MARK_SRC_DEST_CALL);
@@ -1274,14 +1277,14 @@ try_merge_delay_insns (rtx_insn *insn, rtx_insn *thread)
 
   /* See if we stopped on a filled insn.  If we did, try to see if its
      delay slots match.  */
+  rtx_sequence *pat;
   if (slot_number != num_slots
       && trial && NONJUMP_INSN_P (trial)
-      && GET_CODE (PATTERN (trial)) == SEQUENCE
-      && !(JUMP_P (XVECEXP (PATTERN (trial), 0, 0))
-           && INSN_ANNULLED_BRANCH_P (XVECEXP (PATTERN (trial), 0, 0))))
+      && (pat = dyn_cast <rtx_sequence *> (PATTERN (trial)))
+      && !(JUMP_P (pat->insn (0))
+	   && INSN_ANNULLED_BRANCH_P (pat->insn (0))))
     {
-      rtx_sequence *pat = as_a <rtx_sequence *> (PATTERN (trial));
-      rtx filled_insn = XVECEXP (pat, 0, 0);
+      rtx_insn *filled_insn = pat->insn (0);
 
       /* Account for resources set/needed by the filled insn.  */
       mark_set_resources (filled_insn, &set, 0, MARK_SRC_DEST_CALL);
@@ -1295,12 +1298,12 @@ try_merge_delay_insns (rtx_insn *insn, rtx_insn *thread)
 	  /* Account for resources set by the insn following NEXT_TO_MATCH
 	     inside INSN's delay list. */
 	  for (int j = 1; slot_number + j < num_slots; j++)
-	    mark_set_resources (XVECEXP (PATTERN (insn), 0, slot_number + j),
+	    mark_set_resources (insn_pat->insn (slot_number + j),
 				&modified, 0, MARK_SRC_DEST_CALL);
 	  /* Account for resources set by the insn before DTRIAL and inside
 	     TRIAL's delay list. */
 	  for (int j = 1; j < i; j++)
-	    mark_set_resources (XVECEXP (pat, 0, j),
+	    mark_set_resources (pat->insn (j),
 				&modified, 0, MARK_SRC_DEST_CALL);
 	  if (! insn_references_resource_p (dtrial, &set, true)
 	      && ! insn_sets_resource_p (dtrial, &set, true)
@@ -1321,7 +1324,7 @@ try_merge_delay_insns (rtx_insn *insn, rtx_insn *thread)
 		  new_rtx = delete_from_delay_slot (dtrial);
 	          if (thread->deleted ())
 		    thread = new_rtx;
-		  INSN_FROM_TARGET_P (next_to_match) = 0;
+		  set_insn_from_target (next_to_match, false);
 		}
 	      else
 		merged_insns.safe_push (std::pair<rtx_insn *, bool> (dtrial,
@@ -1330,7 +1333,7 @@ try_merge_delay_insns (rtx_insn *insn, rtx_insn *thread)
 	      if (++slot_number == num_slots)
 		break;
 
-	      next_to_match = XVECEXP (PATTERN (insn), 0, slot_number);
+	      next_to_match = insn_pat->insn (slot_number);
 	    }
 	  else
 	    {
@@ -1366,8 +1369,8 @@ try_merge_delay_insns (rtx_insn *insn, rtx_insn *thread)
 
       INSN_ANNULLED_BRANCH_P (delay_insn) = 0;
 
-      for (int i = 0; i < XVECLEN (PATTERN (insn), 0); i++)
-	INSN_FROM_TARGET_P (XVECEXP (PATTERN (insn), 0, i)) = 0;
+      for (int i = 0; i < insn_pat->len (); i++)
+	set_insn_from_target (insn_pat->insn (i), false);
     }
 }
 
@@ -1394,7 +1397,7 @@ static rtx_insn *
 redundant_insn (rtx_insn *insn, rtx_insn *target,
 		const vec<rtx_insn *> &delay_list)
 {
-  rtx target_main = target;
+  rtx_insn *target_main = target;
   rtx ipat = PATTERN (insn);
   rtx_insn *trial;
   rtx pat;
@@ -1475,8 +1478,11 @@ redundant_insn (rtx_insn *insn, rtx_insn *target,
   mark_referenced_resources (insn, &needed, true);
 
   /* If TARGET is a SEQUENCE, get the main insn.  */
-  if (NONJUMP_INSN_P (target) && GET_CODE (PATTERN (target)) == SEQUENCE)
-    target_main = XVECEXP (PATTERN (target), 0, 0);
+  rtx_sequence *target_seq = nullptr;
+  if (NONJUMP_INSN_P (target))
+    target_seq = dyn_cast <rtx_sequence *> (PATTERN (target));
+  if (target_seq)
+    target_main = target_seq->insn (0);
 
   if (resource_conflicts_p (&needed, &set)
       /* The insn requiring the delay may not set anything needed or set by
@@ -1499,10 +1505,9 @@ redundant_insn (rtx_insn *insn, rtx_insn *target,
     if (insn_sets_resource_p (temp, &needed, true))
       return 0;
 
-  if (NONJUMP_INSN_P (target) && GET_CODE (PATTERN (target)) == SEQUENCE)
-    for (i = 1; i < XVECLEN (PATTERN (target), 0); i++)
-      if (insn_sets_resource_p (XVECEXP (PATTERN (target), 0, i), &needed,
-				true))
+  if (target_seq)
+    for (i = 1; i < target_seq->len (); i++)
+      if (insn_sets_resource_p (target_seq->insn (i), &needed, true))
 	return 0;
 
   /* Scan backwards until we reach a label or an insn that uses something
@@ -1555,7 +1560,7 @@ redundant_insn (rtx_insn *insn, rtx_insn *target,
 		  && ! (annul_p && INSN_FROM_TARGET_P (candidate)))
 		{
 		  /* Show that this insn will be used in the sequel.  */
-		  INSN_FROM_TARGET_P (candidate) = 0;
+		  set_insn_from_target (candidate, false);
 		  return candidate;
 		}
 
@@ -1820,7 +1825,7 @@ fill_simple_delay_slots (bool non_jumps_p)
       if (insn == 0
 	  || insn->deleted ()
 	  || (NONJUMP_INSN_P (insn)
-	      && GET_CODE (PATTERN (insn)) == SEQUENCE)
+	      && is_a <rtx_sequence *> (PATTERN (insn)))
 	  || (JUMP_P (insn) && non_jumps_p)
 	  || (!JUMP_P (insn) && ! non_jumps_p))
 	continue;
@@ -2082,8 +2087,9 @@ fill_simple_delay_slots (bool non_jumps_p)
 
 	      /* If this already has filled delay slots, get the insn needing
 		 the delay slots.  */
-	      if (GET_CODE (pat) == SEQUENCE)
-		trial_delay = XVECEXP (pat, 0, 0);
+	      rtx_sequence *delay_seq = dyn_cast <rtx_sequence *> (pat);
+	      if (delay_seq)
+		trial_delay = delay_seq->insn (0);
 	      else
 		trial_delay = trial;
 
@@ -2092,7 +2098,7 @@ fill_simple_delay_slots (bool non_jumps_p)
 		break;
 
 	      /* See if we have a resource problem before we try to split.  */
-	      if (GET_CODE (pat) != SEQUENCE
+	      if (!delay_seq
 		  && ! insn_references_resource_p (trial, &set, true)
 		  && ! insn_sets_resource_p (trial, &set, true)
 		  && ! insn_sets_resource_p (trial, &needed, true)
@@ -2134,7 +2140,7 @@ fill_simple_delay_slots (bool non_jumps_p)
 	      && simplejump_p (trial)
 	      && (next_trial = next_active_insn (JUMP_LABEL_AS_INSN (trial))) != 0
 	      && ! (NONJUMP_INSN_P (next_trial)
-		    && GET_CODE (PATTERN (next_trial)) == SEQUENCE)
+		    && is_a <rtx_sequence *> (PATTERN (next_trial)))
 	      && !JUMP_P (next_trial)
 	      && ! insn_references_resource_p (next_trial, &set, true)
 	      && ! insn_sets_resource_p (next_trial, &set, true)
@@ -2507,7 +2513,7 @@ fill_slots_from_thread (rtx_jump_insn *insn, rtx condition,
 
 		  temp = own_thread ? trial : copy_delay_slot_insn (trial);
 		  if (thread_if_true)
-		    INSN_FROM_TARGET_P (temp) = 1;
+		    set_insn_from_target (temp, true);
 
 		  add_to_delay_list (temp, delay_list);
 
@@ -2598,11 +2604,11 @@ fill_slots_from_thread (rtx_jump_insn *insn, rtx condition,
   rtx thread_tail = new_thread;
   /* If we stopped on a branch insn that has delay slots, see if we can
      steal some of the insns in those slots.  */
+  rtx_sequence *sequence;
   if (trial && NONJUMP_INSN_P (trial)
-      && GET_CODE (PATTERN (trial)) == SEQUENCE
-      && JUMP_P (XVECEXP (PATTERN (trial), 0, 0)))
+      && (sequence = dyn_cast <rtx_sequence *> (PATTERN (trial)))
+      && JUMP_P (sequence->insn (0)))
     {
-      rtx_sequence *sequence = as_a <rtx_sequence *> (PATTERN (trial));
       /* If this is the `true' thread, we will want to follow the jump,
 	 so we can only do this if we have taken everything up to here.  */
       if (thread_if_true && trial == thread_tail)
@@ -2700,7 +2706,7 @@ fill_slots_from_thread (rtx_jump_insn *insn, rtx condition,
 
 	  ninsn = own_thread ? trial : copy_delay_slot_insn (trial);
 	  if (thread_if_true)
-	    INSN_FROM_TARGET_P (ninsn) = 1;
+	    set_insn_from_target (ninsn, true);
 
 	  add_to_delay_list (ninsn, delay_list);
 	  (*pslots_filled)++;
@@ -2741,7 +2747,7 @@ fill_slots_from_thread (rtx_jump_insn *insn, rtx condition,
 	{
 	  reorg_redirect_jump (insn, label);
 	  if (crossing)
-	    CROSSING_JUMP_P (insn) = 1;
+	    set_crossing_jump (insn, true);
 	}
     }
 }
@@ -2897,8 +2903,9 @@ delete_prior_computation (rtx note, rtx_insn *insn)
 
       /* If we reach a CALL which is not calling a const function
 	 or the callee pops the arguments, then give up.  */
-      if (CALL_P (our_prev)
-	  && (! RTL_CONST_CALL_P (our_prev)
+      auto call = dyn_cast<rtx_call_insn *> (our_prev);
+      if (call
+	  && (! RTL_CONST_CALL_P (call)
 	      || GET_CODE (pat) != SET || GET_CODE (SET_SRC (pat)) != CALL))
 	break;
 
@@ -3119,7 +3126,7 @@ relax_delay_slots (rtx_insn *first)
 	    {
 	      reorg_redirect_jump (jump_insn, target_label);
 	      if (crossing)
-		CROSSING_JUMP_P (jump_insn) = 1;
+		set_crossing_jump (jump_insn, true);
 	    }
 
 	  /* See if this jump conditionally branches around an unconditional
@@ -3191,10 +3198,9 @@ relax_delay_slots (rtx_insn *first)
 	}
 
       /* Now look only at cases where we have a filled delay slot.  */
-      if (!NONJUMP_INSN_P (insn) || GET_CODE (PATTERN (insn)) != SEQUENCE)
+      if (!NONJUMP_INSN_P (insn)
+	  || !(pat = dyn_cast <rtx_sequence *> (PATTERN (insn))))
 	continue;
-
-      pat = as_a <rtx_sequence *> (PATTERN (insn));
       delay_insn = pat->insn (0);
 
       /* See if the first insn in the delay slot is redundant with some
@@ -3238,8 +3244,8 @@ relax_delay_slots (rtx_insn *first)
 
 	     Clear the from target bit, since these insns are no longer
 	     in delay slots.  */
-	  for (i = 0; i < XVECLEN (pat, 0); i++)
-	    INSN_FROM_TARGET_P (XVECEXP (pat, 0, i)) = 0;
+	  for (i = 0; i < pat->len (); i++)
+	    set_insn_from_target (pat->insn (i), false);
 
 	  rtx_insn *prev = PREV_INSN (insn);
 	  delete_related_insns (insn);
@@ -3277,7 +3283,7 @@ relax_delay_slots (rtx_insn *first)
 	  reorg_redirect_jump (delay_jump_insn, trial);
 	  target_label = trial;
 	  if (crossing)
-	    CROSSING_JUMP_P (delay_jump_insn) = 1;
+	    set_crossing_jump (delay_jump_insn, true);
 	}
 
       /* If the first insn at TARGET_LABEL is redundant with a previous
@@ -3364,8 +3370,8 @@ relax_delay_slots (rtx_insn *first)
 
 	     Clear the from target bit, since these insns are no longer
 	     in delay slots.  */
-	  for (i = 0; i < XVECLEN (pat, 0); i++)
-	    INSN_FROM_TARGET_P (XVECEXP (pat, 0, i)) = 0;
+	  for (i = 0; i < pat->len (); i++)
+	    set_insn_from_target (pat->insn (i), false);
 
 	  rtx_insn *prev = PREV_INSN (insn);
 	  delete_related_insns (insn);
@@ -3384,7 +3390,7 @@ relax_delay_slots (rtx_insn *first)
       if (next && NONJUMP_INSN_P (next)
 	  && label_before_next_insn (next, insn) == target_label
 	  && simplejump_p (insn)
-	  && XVECLEN (pat, 0) == 2
+	  && pat->len () == 2
 	  && rtx_equal_p (PATTERN (next), PATTERN (pat->insn (1))))
 	{
 	  delete_related_insns (insn);
@@ -3427,10 +3433,10 @@ relax_delay_slots (rtx_insn *first)
 		  /* Must update the INSN_FROM_TARGET_P bits now that
 		     the branch is reversed, so that mark_target_live_regs
 		     will handle the delay slot insn correctly.  */
-		  for (int i = 1; i < XVECLEN (PATTERN (insn), 0); i++)
+		  for (int i = 1; i < pat->len (); i++)
 		    {
-		      rtx slot = XVECEXP (PATTERN (insn), 0, i);
-		      INSN_FROM_TARGET_P (slot) = ! INSN_FROM_TARGET_P (slot);
+		      rtx_insn *slot = pat->insn (i);
+		      set_insn_from_target (slot, ! INSN_FROM_TARGET_P (slot));
 		    }
 
 		  /* We have just removed a BARRIER, which means that the block
@@ -3514,10 +3520,9 @@ make_return_insns (rtx_insn *first)
       if (!NONJUMP_INSN_P (insn))
 	continue;
 
-      if (GET_CODE (PATTERN (insn)) != SEQUENCE)
+      rtx_sequence *pat = dyn_cast <rtx_sequence *> (PATTERN (insn));
+      if (!pat)
 	continue;
-
-      rtx_sequence *pat = as_a <rtx_sequence *> (PATTERN (insn));
 
       if (!jump_to_label_p (pat->insn (0)))
 	continue;
@@ -3554,7 +3559,7 @@ make_return_insns (rtx_insn *first)
 
       flags = get_jump_flags (jump_insn, JUMP_LABEL (jump_insn));
       slots = num_delay_slots (jump_insn);
-      if (slots >= XVECLEN (pat, 0) - 1)
+      if (slots >= pat->len () - 1)
 	{
 	  for (i = 1; i < XVECLEN (pat, 0); i++)
 	    if (! (
@@ -3662,7 +3667,7 @@ dbr_schedule (rtx_insn *first)
 
       if (JUMP_P (insn))
         INSN_ANNULLED_BRANCH_P (insn) = 0;
-      INSN_FROM_TARGET_P (insn) = 0;
+      set_insn_from_target (insn, false);
 
       if (num_delay_slots (insn) > 0)
 	obstack_ptr_grow (&unfilled_slots_obstack, insn);
@@ -3771,13 +3776,12 @@ dbr_schedule (rtx_insn *first)
 	      && GET_CODE (PATTERN (insn)) != USE
 	      && GET_CODE (PATTERN (insn)) != CLOBBER)
 	    {
-	      if (GET_CODE (PATTERN (insn)) == SEQUENCE)
+	      if (auto *seq = dyn_cast <rtx_sequence *> (PATTERN (insn)))
 		{
-                  rtx control;
-		  j = XVECLEN (PATTERN (insn), 0) - 1;
+		  rtx_insn *control = seq->insn (0);
+		  j = seq->len () - 1;
 		  if (j > MAX_DELAY_HISTOGRAM)
 		    j = MAX_DELAY_HISTOGRAM;
-                  control = XVECEXP (PATTERN (insn), 0, 0);
 		  if (JUMP_P (control) && INSN_ANNULLED_BRANCH_P (control))
 		    total_annul_slots[j]++;
 		  else

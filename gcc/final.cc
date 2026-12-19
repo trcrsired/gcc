@@ -84,6 +84,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "common/common-target.h"
 #include "diagnostic.h"
 #include "diagnostics/file-cache.h"
+#include "selftest.h"
 
 #include "dwarf2out.h"
 
@@ -267,7 +268,7 @@ int
 dbr_sequence_length (void)
 {
   if (final_sequence != 0)
-    return XVECLEN (final_sequence, 0) - 1;
+    return final_sequence->len () - 1;
   else
     return 0;
 }
@@ -1304,9 +1305,10 @@ shorten_branches (rtx_insn *first)
 	      continue;
 	    }
 
-	  if (NONJUMP_INSN_P (insn) && GET_CODE (PATTERN (insn)) == SEQUENCE)
+	  rtx_sequence *seqn;
+	  if (NONJUMP_INSN_P (insn)
+	      && (seqn = dyn_cast <rtx_sequence *> (PATTERN (insn))))
 	    {
-	      rtx_sequence *seqn = as_a <rtx_sequence *> (PATTERN (insn));
 	      int i;
 
 	      body = PATTERN (insn);
@@ -1540,7 +1542,7 @@ reemit_insn_block_notes (void)
 	}
       if (! this_block)
 	{
-	  if (INSN_LOCATION (insn) == UNKNOWN_LOCATION)
+	  if (insn->location () == UNKNOWN_LOCATION)
 	    continue;
 	  else
 	    this_block = DECL_INITIAL (cfun->decl);
@@ -2155,7 +2157,10 @@ final_scan_insn_1 (rtx_insn *insn, FILE *file, int optimize_p ATTRIBUTE_UNUSED,
   rtx_insn *next;
   rtx_jump_table_data *table;
 
-  insn_counter++;
+  /* Debug options can add or remove notes, so they must not affect the
+     numbers substituted for %=.  */
+  if (!NOTE_P (insn))
+    insn_counter++;
 
   /* Ignore deleted insns.  These can occur when we split insns (due to a
      template of "#") while not optimizing.  */
@@ -2542,7 +2547,8 @@ final_scan_insn_1 (rtx_insn *insn, FILE *file, int optimize_p ATTRIBUTE_UNUSED,
 		  {
 #ifdef ASM_OUTPUT_ADDR_VEC_ELT
 		    ASM_OUTPUT_ADDR_VEC_ELT
-		      (file, CODE_LABEL_NUMBER (XEXP (XVECEXP (body, 0, idx), 0)));
+		      (file, CODE_LABEL_NUMBER
+		       (label_ref_label (XVECEXP (body, 0, idx))));
 #else
 		    gcc_unreachable ();
 #endif
@@ -2553,8 +2559,9 @@ final_scan_insn_1 (rtx_insn *insn, FILE *file, int optimize_p ATTRIBUTE_UNUSED,
 		    ASM_OUTPUT_ADDR_DIFF_ELT
 		      (file,
 		       body,
-		       CODE_LABEL_NUMBER (XEXP (XVECEXP (body, 1, idx), 0)),
-		       CODE_LABEL_NUMBER (XEXP (XEXP (body, 0), 0)));
+		       CODE_LABEL_NUMBER
+		       (label_ref_label (XVECEXP (body, 1, idx))),
+		       CODE_LABEL_NUMBER (label_ref_label (XEXP (body, 0))));
 #else
 		    gcc_unreachable ();
 #endif
@@ -2700,6 +2707,9 @@ final_scan_insn_1 (rtx_insn *insn, FILE *file, int optimize_p ATTRIBUTE_UNUSED,
 #ifdef DBR_OUTPUT_SEQEND
 	    DBR_OUTPUT_SEQEND (file);
 #endif
+	    if (CALL_P (seq->insn (0))
+		&& !DECL_IGNORED_P (current_function_decl))
+	      debug_hooks->var_location (seq->insn (0));
 	    final_sequence = 0;
 
 	    /* If the insn requiring the delay slot was a CALL_INSN, the
@@ -2869,8 +2879,13 @@ final_scan_insn_1 (rtx_insn *insn, FILE *file, int optimize_p ATTRIBUTE_UNUSED,
 
 	/* Let the debug info back-end know about this call.  We do this only
 	   after the instruction has been emitted because labels that may be
-	   created to reference the call instruction must appear after it.  */
+	   created to reference the call instruction must appear after it.
+	   A call with filled delay slots is done after the delay slots,
+	   because the return address follows them.  */
 	if ((debug_variable_location_views || call_insn != NULL)
+	    && !(call_insn != NULL
+		 && final_sequence
+		 && insn == final_sequence->insn (0))
 	    && !DECL_IGNORED_P (current_function_decl))
 	  debug_hooks->var_location (insn);
 
@@ -2974,7 +2989,7 @@ compute_discriminator (location_t loc)
 int
 insn_discriminator (const rtx_insn *insn)
 {
-  return compute_discriminator (INSN_LOCATION (insn));
+  return compute_discriminator (insn->location ());
 }
 
 /* Return whether a source line note needs to be emitted before INSN.
@@ -3003,7 +3018,7 @@ notice_source_line (rtx_insn *insn, bool *is_stmt)
       discriminator = compute_discriminator (loc);
       force_source_line = true;
     }
-  else if (INSN_HAS_LOCATION (insn))
+  else if (insn->has_location ())
     {
       expanded_location xloc = insn_location (insn);
       filename = xloc.file;
@@ -3403,6 +3418,70 @@ do_assembler_dialects (const char *p, int *dialect)
 }
 #endif
 
+static rtx *current_modifier_operands;
+static const vec<unsigned long> *current_modifier_opnums;
+
+/* Return the Nth operand of the current multi-operand modifier.  */
+
+rtx
+output_operand_modifier_operand (int code, unsigned int n)
+{
+  if (code < PRINT_OPERAND_MODIFIER_BASE
+      || !current_modifier_opnums
+      || n >= current_modifier_opnums->length ())
+    return nullptr;
+  rtx x = current_modifier_operands[(*current_modifier_opnums)[n]];
+  if (x && GET_CODE (x) == SUBREG)
+    x = alter_subreg (&x, true);
+  if (x)
+    mark_symbol_refs_as_used (x);
+  return x;
+}
+
+/* Output OPERAND, which was parsed from a %[...] reference.  */
+
+static void
+output_bracketed_operand (bracketed_operand &operand, rtx *operands,
+			  int *oporder, char *opoutput, int &ops)
+{
+  if (this_is_asm_operands)
+    for (unsigned long opnum : operand.opnums)
+      if (opnum >= insn_noperands)
+	{
+	  output_operand_lossage ("operand number out of range");
+	  return;
+	}
+  unsigned long opnum = operand.opnums[0];
+  if (!operand.modifier.empty ())
+    {
+      int code = targetm.asm_out.print_operand_modifier
+	(operand.modifier, this_is_asm_operands != NULL);
+      if (code < PRINT_OPERAND_MODIFIER_BASE)
+	{
+	  output_operand_lossage ("invalid operand modifier '%.*s'",
+				  (int) operand.modifier.size (),
+				  operand.modifier.begin ());
+	  return;
+	}
+      rtx *saved_operands = current_modifier_operands;
+      const vec<unsigned long> *saved_opnums = current_modifier_opnums;
+      current_modifier_operands = operands;
+      current_modifier_opnums = &operand.opnums;
+      output_operand (operands[opnum], code);
+      current_modifier_operands = saved_operands;
+      current_modifier_opnums = saved_opnums;
+    }
+  else
+    output_operand (operands[opnum], 0);
+
+  for (unsigned long number : operand.opnums)
+    {
+      if (!opoutput[number])
+	oporder[ops++] = number;
+      opoutput[number] = 1;
+    }
+}
+
 /* Output text from TEMPLATE to the assembler output file,
    obeying %-directions to substitute operands taken from
    the vector OPERANDS.
@@ -3495,6 +3574,18 @@ output_asm_insn (const char *templ, rtx *operands)
 	  {
 	    p++;
 	    fprintf (asm_out_file, "%d", insn_counter);
+	  }
+	else if (*p == '[')
+	  {
+	    bracketed_operand operand;
+	    if (!parse_bracketed_operand (&p, operand))
+	      {
+		output_operand_lossage ("invalid %%[...] operand modifier");
+		break;
+	      }
+	    output_bracketed_operand (operand, operands, oporder, opoutput,
+				      ops);
+	    c = *p;
 	  }
 	/* % followed by a letter and some digits
 	   outputs an operand in a special way depending on the letter.
@@ -3611,9 +3702,10 @@ output_asm_label (rtx x)
 
   if (GET_CODE (x) == LABEL_REF)
     x = label_ref_label (x);
+  rtx_note *note = dyn_cast<rtx_note *> (x);
   if (LABEL_P (x)
-      || (NOTE_P (x)
-	  && NOTE_KIND (x) == NOTE_INSN_DELETED_LABEL))
+      || (note
+	  && NOTE_KIND (note) == NOTE_INSN_DELETED_LABEL))
     ASM_GENERATE_INTERNAL_LABEL (buf, "L", CODE_LABEL_NUMBER (x));
   else
     output_operand_lossage ("'%%l' operand isn't a label");
@@ -3789,7 +3881,9 @@ output_addr_const (FILE *file, rtx x)
       fprintf (file, "-");
       if ((CONST_INT_P (XEXP (x, 1)) && INTVAL (XEXP (x, 1)) >= 0)
 	  || GET_CODE (XEXP (x, 1)) == PC
-	  || GET_CODE (XEXP (x, 1)) == SYMBOL_REF)
+	  || GET_CODE (XEXP (x, 1)) == SYMBOL_REF
+	  || GET_CODE (XEXP (x, 1)) == LABEL_REF
+	  || GET_CODE (XEXP (x, 1)) == CODE_LABEL)
 	output_addr_const (file, XEXP (x, 1));
       else
 	{
@@ -4084,14 +4178,14 @@ leaf_function_p (void)
 
   for (insn = get_insns (); insn; insn = NEXT_INSN (insn))
     {
-      if (CALL_P (insn)
-	  && ! SIBLING_CALL_P (insn)
-	  && ! FAKE_CALL_P (insn))
+      rtx_call_insn *call = dyn_cast<rtx_call_insn *> (insn);
+      if (call && ! SIBLING_CALL_P (call) && ! FAKE_CALL_P (call))
 	return false;
+      rtx_sequence *seq;
       if (NONJUMP_INSN_P (insn)
-	  && GET_CODE (PATTERN (insn)) == SEQUENCE
-	  && CALL_P (XVECEXP (PATTERN (insn), 0, 0))
-	  && ! SIBLING_CALL_P (XVECEXP (PATTERN (insn), 0, 0)))
+	  && (seq = dyn_cast <rtx_sequence *> (PATTERN (insn)))
+	  && (call = dyn_cast<rtx_call_insn *> (seq->insn (0)))
+	  && ! SIBLING_CALL_P (call))
 	return false;
     }
 
@@ -4450,12 +4544,10 @@ rest_of_clean_state (void)
       SET_PREV_INSN (insn) = NULL;
 
       rtx_insn *call_insn = insn;
+      rtx_sequence *seq;
       if (NONJUMP_INSN_P (call_insn)
-	  && GET_CODE (PATTERN (call_insn)) == SEQUENCE)
-	{
-	  rtx_sequence *seq = as_a <rtx_sequence *> (PATTERN (call_insn));
-	  call_insn = seq->insn (0);
-	}
+	  && (seq = dyn_cast <rtx_sequence *> (PATTERN (call_insn))))
+	call_insn = seq->insn (0);
       if (CALL_P (call_insn))
 	{
 	  rtx note
@@ -4494,7 +4586,7 @@ rest_of_clean_state (void)
   post_ra_split_completed = false;
   epilogue_completed = 0;
 #ifdef STACK_REGS
-  regstack_completed = 0;
+  regstack_completed = false;
 #endif
 
   /* Clear out the insn_length contents now that they are no
@@ -4620,10 +4712,10 @@ collect_fn_hard_reg_usage (void)
       if (!NONDEBUG_INSN_P (insn))
 	continue;
 
-      if (CALL_P (insn)
-	  && !self_recursive_call_p (insn))
+      auto call = dyn_cast<rtx_call_insn *> (insn);
+      if (call && !self_recursive_call_p (call))
 	function_used_regs
-	  |= insn_callee_abi (insn).full_and_partial_reg_clobbers ();
+	  |= insn_callee_abi (call).full_and_partial_reg_clobbers ();
 
       find_all_hard_reg_sets (insn, &insn_used_regs, false);
       function_used_regs |= insn_used_regs;
@@ -4642,3 +4734,104 @@ collect_fn_hard_reg_usage (void)
 
   node->function_used_regs = function_used_regs;
 }
+
+#if CHECKING_P
+
+namespace selftest {
+
+static void
+test_parse_bracketed_operand ()
+{
+  const struct
+  {
+    const char *text;
+    const char *modifier;
+    unsigned long opnums[2];
+    unsigned int count;
+  } valid[] = {
+    { "[10]", "", { 10 }, 1 },
+    { "[fmt:11]", "fmt", { 11 }, 1 },
+    { "[gpr,zero:13]", "gpr,zero", { 13 }, 1 },
+    { "[fmt:13,14]", "fmt", { 13, 14 }, 2 },
+    { "[999999999999999999999999999999999999]", "", { ULONG_MAX }, 1 }
+  };
+  bracketed_operand operand;
+  for (const auto &test : valid)
+    {
+      const char *p = test.text;
+      ASSERT_TRUE (parse_bracketed_operand (&p, operand));
+      ASSERT_TRUE (operand.modifier == test.modifier);
+      ASSERT_EQ (test.count, operand.opnums.length ());
+      for (unsigned int i = 0; i < test.count; ++i)
+	ASSERT_EQ (test.opnums[i], operand.opnums[i]);
+      ASSERT_EQ ('\0', *p);
+    }
+  const char *invalid[] = {
+    "[fmt]12", "[fmt:1,]", "[fmt]", "[fmt:]", "[]0", "[0,1]",
+    "[fmt:12x]", "[fmt:1", "[:1]", "[,fmt:1]", "[fmt,:1]", "[fmt,,part:1]"
+  };
+  for (const char *text : invalid)
+    {
+      const char *p = text;
+      ASSERT_FALSE (parse_bracketed_operand (&p, operand));
+    }
+}
+
+/* The same syntax must be understood by the operand reference scanner.  */
+
+static void
+test_referenced_operands ()
+{
+  const struct
+  {
+    const char *text;
+    unsigned int mask;
+  } tests[] = {
+    { "%[0] %[fmt:1,2]", 7 },
+    { "%%[0] %%[fmt:1,2]", 0 },
+    { "%[1]0 %2", 6 },
+    { "%0 %a1 %cc2", 7 },
+    { "%[fmt:2,2] %[99]", 4 },
+    { "%[fmt:1,]", 0 },
+    { "%", 0 }
+  };
+  for (const auto &test : tests)
+    {
+      bool used[3];
+      get_referenced_operands (test.text, used, 3);
+      for (unsigned int i = 0; i < 3; ++i)
+	ASSERT_EQ ((test.mask & (1U << i)) != 0, used[i]);
+    }
+}
+
+static void
+test_output_operand_modifier_operand ()
+{
+  rtx operands[] = { GEN_INT (10), gen_rtx_REG (QImode, 0) };
+  auto_vec<unsigned long, 2> opnums;
+  opnums.safe_push (1);
+  opnums.safe_push (0);
+  current_modifier_operands = operands;
+  current_modifier_opnums = &opnums;
+  rtx x = output_operand_modifier_operand (PRINT_OPERAND_MODIFIER_BASE, 0);
+  ASSERT_TRUE (REG_P (x));
+  ASSERT_EQ (QImode, GET_MODE (x));
+  ASSERT_EQ (operands[0], output_operand_modifier_operand
+	     (PRINT_OPERAND_MODIFIER_BASE, 1));
+  ASSERT_EQ (nullptr, output_operand_modifier_operand
+	     (PRINT_OPERAND_MODIFIER_BASE, 2));
+  current_modifier_operands = nullptr;
+  current_modifier_opnums = nullptr;
+}
+
+void
+final_cc_tests ()
+{
+  test_parse_bracketed_operand ();
+  test_referenced_operands ();
+  test_output_operand_modifier_operand ();
+}
+
+} // namespace selftest
+
+#endif /* CHECKING_P */

@@ -434,6 +434,7 @@ enum class LOOK_want
 
   ANY_REACHABLE = 1 << 5,  /* Include reachable module declarations not
 			      normally visible to name lookup.  */
+  KEEP_USING = 1 << 6,	   /* Don't strip USING_DECLs.  */
 
   TYPE_NAMESPACE = TYPE | NAMESPACE,  /* Either NAMESPACE or TYPE.  */
 };
@@ -492,9 +493,9 @@ extern void do_namespace_alias (location_t, tree, tree);
 extern tree do_class_using_decl (tree, tree);
 extern tree lookup_arg_dependent (tree, tree, vec<tree, va_gc> *,
 				  bool tentative = false);
-extern tree search_anon_aggr (tree, tree, bool = false);
-extern tree get_class_binding_direct (tree, tree, bool want_type = false);
-extern tree get_class_binding (tree, tree, bool want_type = false);
+extern tree get_class_binding_direct (tree, tree,
+				      LOOK_want want = LOOK_want::NORMAL);
+extern tree get_class_binding (tree, tree, LOOK_want want = LOOK_want::NORMAL);
 extern tree *find_member_slot (tree klass, tree name);
 extern tree *add_member_slot (tree klass, tree name);
 extern void resort_type_member_vec (void *, void *,

@@ -2058,6 +2058,25 @@ validate_proto_after_old_defn (tree newdecl, tree newtype, tree oldtype)
 #undef END_OF_ARGLIST
 }
 
+/* Return true if DECL is a definition: it has an initializer or body,
+   or is an alias or weakref.  C23 makes it clear that thread-local
+   declarations without extern are definitions, not tentative
+   definitions, whether or not they have initializers.  The wording
+   before C23 was unclear; literally it would have made uninitialized
+   thread-local declarations into tentative definitions only if they
+   also used static, but without saying explicitly whether or not other
+   cases count as definitions at all.  */
+
+static bool
+c_decl_defined_p (tree decl)
+{
+  return (DECL_INITIAL (decl)
+	  || lookup_attribute ("alias", DECL_ATTRIBUTES (decl))
+	  || (flag_isoc23
+	      && VAR_P (decl)
+	      && C_DECL_THREAD_LOCAL_DEF_P (decl)));
+}
+
 /* Subroutine of diagnose_mismatched_decls.  Report the location of DECL,
    first in a pair of mismatched declarations, using the diagnostic
    function DIAG.  */
@@ -2068,7 +2087,7 @@ locate_old_decl (tree decl)
       && fndecl_built_in_p (decl)
       && !C_DECL_DECLARED_BUILTIN (decl))
     ;
-  else if (DECL_INITIAL (decl))
+  else if (c_decl_defined_p (decl))
     inform (input_location,
 	    "previous definition of %q+D with type %qT",
 	    decl, TREE_TYPE (decl));
@@ -2320,13 +2339,15 @@ diagnose_mismatched_decls (tree newdecl, tree olddecl,
 	}
       else
 	{
-	  int new_quals = TYPE_QUALS (newtype);
-	  int old_quals = TYPE_QUALS (oldtype);
+	  auto new_quals = TYPE_QUALS (newtype);
+	  auto old_quals = TYPE_QUALS (oldtype);
 
 	  if (new_quals != old_quals)
 	    {
-	      addr_space_t new_addr = DECODE_QUAL_ADDR_SPACE (new_quals);
-	      addr_space_t old_addr = DECODE_QUAL_ADDR_SPACE (old_quals);
+	      addr_space_t new_addr, old_addr;
+	      cv_qualifier new_cv, old_cv;
+	      std::tie (new_cv, new_addr) = new_quals.split ();
+	      std::tie (old_cv, old_addr) = old_quals.split ();
 	      if (new_addr != old_addr)
 		{
 		  if (ADDR_SPACE_GENERIC_P (new_addr))
@@ -2345,8 +2366,7 @@ diagnose_mismatched_decls (tree newdecl, tree olddecl,
 			   newdecl);
 		}
 
-	      if (CLEAR_QUAL_ADDR_SPACE (new_quals)
-		  != CLEAR_QUAL_ADDR_SPACE (old_quals))
+	      if (new_cv != old_cv)
 		error ("conflicting type qualifiers for %q+D", newdecl);
 	    }
 	  else
@@ -2558,6 +2578,14 @@ diagnose_mismatched_decls (tree newdecl, tree olddecl,
 				 "follows static declaration", newdecl);
 	    }
 	}
+      else if (DECL_CONTEXT (newdecl) && !DECL_CONTEXT (olddecl))
+	{
+	  auto_diagnostic_group d;
+	  error ("declaration of %q+D with no linkage follows "
+		 "extern declaration", newdecl);
+	  locate_old_decl (olddecl);
+	  return false;
+	}
 
       /* Make sure gnu_inline attribute is either not present, or
 	 present on all inline decls.  */
@@ -2607,20 +2635,8 @@ diagnose_mismatched_decls (tree newdecl, tree olddecl,
 	  return false;
 	}
 
-      /* Multiple initialized definitions are not allowed (6.9p3,5).
-	 For this purpose, C23 makes it clear that thread-local
-	 declarations without extern are definitions, not tentative
-	 definitions, whether or not they have initializers.  The
-	 wording before C23 was unclear; literally it would have made
-	 uninitialized thread-local declarations into tentative
-	 definitions only if they also used static, but without saying
-	 explicitly whether or not other cases count as
-	 definitions at all.  */
-      if ((DECL_INITIAL (newdecl) && DECL_INITIAL (olddecl))
-	  || (flag_isoc23
-	      && DECL_THREAD_LOCAL_P (newdecl)
-	      && !DECL_EXTERNAL (newdecl)
-	      && !DECL_EXTERNAL (olddecl)))
+      /* Multiple definitions are not allowed (6.9p3,5).  */
+      if (c_decl_defined_p (newdecl) && c_decl_defined_p (olddecl))
 	{
 	  auto_diagnostic_group d;
 	  error ("redefinition of %q+D", newdecl);
@@ -2760,7 +2776,7 @@ diagnose_mismatched_decls (tree newdecl, tree olddecl,
 	   && TREE_ASM_WRITTEN (olddecl) && !TREE_ASM_WRITTEN (newdecl))
       /* Don't warn about a variable definition following a declaration.  */
       && !(VAR_P (newdecl)
-	   && DECL_INITIAL (newdecl) && !DECL_INITIAL (olddecl)))
+	   && c_decl_defined_p (newdecl) && !c_decl_defined_p (olddecl)))
     {
       warned = warning (OPT_Wredundant_decls, "redundant redeclaration of %q+D",
 			newdecl);
@@ -2934,7 +2950,7 @@ merge_decls (tree newdecl, tree olddecl, tree newtype, tree oldtype)
 	   && !DECL_IN_SYSTEM_HEADER (olddecl))
     DECL_SOURCE_LOCATION (olddecl) = DECL_SOURCE_LOCATION (newdecl);
   else if ((DECL_INITIAL (newdecl) == NULL_TREE
-	    && DECL_INITIAL (olddecl) != NULL_TREE)
+	    && c_decl_defined_p (olddecl))
 	   || (old_is_prototype && !new_is_prototype
 	       && !C_DECL_BUILTIN_PROTOTYPE (olddecl)))
     DECL_SOURCE_LOCATION (newdecl) = DECL_SOURCE_LOCATION (olddecl);
@@ -2955,6 +2971,8 @@ merge_decls (tree newdecl, tree olddecl, tree newtype, tree oldtype)
   /* Merge the threadprivate attribute.  */
   if (VAR_P (olddecl) && C_DECL_THREADPRIVATE_P (olddecl))
     C_DECL_THREADPRIVATE_P (newdecl) = 1;
+  if (VAR_P (olddecl) && C_DECL_THREAD_LOCAL_DEF_P (olddecl))
+    C_DECL_THREAD_LOCAL_DEF_P (newdecl) = 1;
 
   if (HAS_DECL_ASSEMBLER_NAME_P (olddecl))
     {
@@ -3131,6 +3149,8 @@ merge_decls (tree newdecl, tree olddecl, tree newtype, tree oldtype)
 	  DECL_INITIAL (newdecl) = DECL_INITIAL (olddecl);
 	  DECL_STRUCT_FUNCTION (newdecl) = DECL_STRUCT_FUNCTION (olddecl);
 	  DECL_SAVED_TREE (newdecl) = DECL_SAVED_TREE (olddecl);
+	  DECL_STATIC_CHAIN (newdecl) = DECL_STATIC_CHAIN (olddecl);
+	  C_FUNC_NONLOCAL_CONTEXT (newdecl) = C_FUNC_NONLOCAL_CONTEXT (olddecl);
 	  DECL_ARGUMENTS (newdecl) = copy_list (DECL_ARGUMENTS (olddecl));
 	  for (t = DECL_ARGUMENTS (newdecl); t ; t = DECL_CHAIN (t))
 	    DECL_CONTEXT (t) = newdecl;
@@ -3140,6 +3160,10 @@ merge_decls (tree newdecl, tree olddecl, tree newtype, tree oldtype)
 	    DECL_ABSTRACT_ORIGIN (newdecl)
 	      = DECL_ABSTRACT_ORIGIN (olddecl);
 	}
+      else
+	/* If a new definition needs a static chain, the old one must too.  */
+	gcc_assert (!DECL_STATIC_CHAIN (newdecl)
+		    || DECL_STATIC_CHAIN (olddecl));
     }
 
   /* Merge the USED information.  */
@@ -3186,7 +3210,8 @@ merge_decls (tree newdecl, tree olddecl, tree newtype, tree oldtype)
 		  tree_code_size (TREE_CODE (olddecl)) - sizeof (struct tree_decl_common));
 	  olddecl->decl_with_vis.symtab_node = snode;
 
-	  if ((DECL_EXTERNAL (olddecl)
+	  if ((TREE_CODE (olddecl) == FUNCTION_DECL
+	       || DECL_EXTERNAL (olddecl)
 	       || TREE_PUBLIC (olddecl)
 	       || TREE_STATIC (olddecl))
 	      && DECL_SECTION_NAME (newdecl) != NULL)
@@ -3197,7 +3222,13 @@ merge_decls (tree newdecl, tree olddecl, tree newtype, tree oldtype)
 		extern int __thread x;
 	     as we'll lose the "local-exec" model.  */
 	  if (VAR_P (olddecl) && DECL_THREAD_LOCAL_P (newdecl))
-	    set_decl_tls_model (olddecl, DECL_TLS_MODEL (newdecl));
+	    {
+	      set_decl_tls_model (olddecl, DECL_TLS_MODEL (newdecl));
+	      /* NEWDECL's model was chosen for NEWDECL alone, which may not
+		 have been weak until merge_weak.  */
+	      if (DECL_WEAK (olddecl))
+		weak_decl_tls_model (olddecl);
+	    }
 	  break;
 	}
 
@@ -5444,14 +5475,13 @@ shadow_tag_warned (const struct c_declspecs *declspecs, int warned)
    bits.  SPECS represents declaration specifiers that the grammar
    only permits to contain type qualifiers and attributes.  */
 
-int
+qualifier_set
 quals_from_declspecs (const struct c_declspecs *specs)
 {
-  int quals = ((specs->const_p ? TYPE_QUAL_CONST : 0)
-	       | (specs->volatile_p ? TYPE_QUAL_VOLATILE : 0)
-	       | (specs->restrict_p ? TYPE_QUAL_RESTRICT : 0)
-	       | (specs->atomic_p ? TYPE_QUAL_ATOMIC : 0)
-	       | (ENCODE_QUAL_ADDR_SPACE (specs->address_space)));
+  auto cv_quals = cv_qualifier ((specs->const_p ? TYPE_QUAL_CONST : 0)
+				| (specs->volatile_p ? TYPE_QUAL_VOLATILE : 0)
+				| (specs->restrict_p ? TYPE_QUAL_RESTRICT : 0)
+				| (specs->atomic_p ? TYPE_QUAL_ATOMIC : 0));
   gcc_assert (!specs->type
 	      && !specs->decl_attr
 	      && specs->typespec_word == cts_none
@@ -5469,7 +5499,7 @@ quals_from_declspecs (const struct c_declspecs *specs)
 	      && !specs->inline_p
 	      && !specs->noreturn_p
 	      && !specs->thread_p);
-  return quals;
+  return {cv_quals, specs->address_space};
 }
 
 /* Construct an array declarator.  LOC is the location of the
@@ -5501,7 +5531,7 @@ build_array_declarator (location_t loc,
   else
     {
       declarator->u.array.attrs = NULL_TREE;
-      declarator->u.array.quals = 0;
+      declarator->u.array.quals = qualifier_set {};
     }
   declarator->u.array.static_p = static_p;
   declarator->u.array.vla_unspec_p = vla_unspec_p;
@@ -5815,6 +5845,13 @@ start_decl (struct c_declarator *declarator, struct c_declspecs *declspecs,
   if (expr && !current_scope->parm_flag)
     add_stmt (fold_convert (void_type_node, expr));
 
+  /* Mark a forward declaration of a nested function as requiring
+     a static chain (see start_function).  */
+  if (TREE_CODE (decl) == FUNCTION_DECL
+      && declspecs->storage_class == csc_auto
+      && current_function_decl != NULL_TREE)
+    DECL_STATIC_CHAIN (decl) = 1;
+
   if (TREE_CODE (decl) != FUNCTION_DECL && MAIN_NAME_P (DECL_NAME (decl))
       && TREE_PUBLIC (decl))
     warning (OPT_Wmain, "%q+D is usually a function", decl);
@@ -5988,7 +6025,7 @@ diagnose_uninitialized_cst_member (tree decl, tree type)
 	continue;
       field_type = strip_array_types (TREE_TYPE (field));
 
-      if (TYPE_QUALS (field_type) & TYPE_QUAL_CONST)
+      if (TYPE_QUALS (field_type).has (TYPE_QUAL_CONST))
       	{
 	  auto_diagnostic_group d;
 	  if (warning_at (DECL_SOURCE_LOCATION (decl), OPT_Wc___compat,
@@ -6255,7 +6292,7 @@ finish_decl (tree decl, location_t init_loc, tree init,
 	  /* In conjunction with an ASMSPEC, the `register'
 	     keyword indicates that we should place the variable
 	     in a particular register.  */
-	  if (asmspec && C_DECL_REGISTER (decl))
+	  if (asmspec && VAR_P (decl) && C_DECL_REGISTER (decl))
 	    {
 	      DECL_HARD_REGISTER (decl) = 1;
 	      /* This cannot be done for a structure with volatile
@@ -6288,7 +6325,7 @@ finish_decl (tree decl, location_t init_loc, tree init,
 	}
 
 
-      if (!DECL_FILE_SCOPE_P (decl))
+      if (VAR_P (decl) && !DECL_FILE_SCOPE_P (decl))
 	{
 	  /* Recompute the RTL of a local array now
 	     if it used to be an incomplete type.  */
@@ -6884,14 +6921,14 @@ grokdeclarator (const struct c_declarator *declarator,
   int restrictp;
   int volatilep;
   int atomicp;
-  int type_quals = TYPE_UNQUALIFIED;
+  qualifier_set type_quals {};
   tree name = NULL_TREE;
   bool funcdef_flag = false;
   bool funcdef_syntax = false;
   bool size_varies = false;
   bool size_error = false;
   tree decl_attr = declspecs->decl_attr;
-  int array_ptr_quals = TYPE_UNQUALIFIED;
+  qualifier_set array_ptr_quals {};
   tree array_ptr_attrs = NULL_TREE;
   bool array_parm_static = false;
   bool array_parm_vla_unspec_p = false;
@@ -7103,11 +7140,11 @@ grokdeclarator (const struct c_declarator *declarator,
       orig_qual_type = type;
       type = c_build_qualified_type (type, TYPE_UNQUALIFIED);
     }
-  type_quals = ((constp ? TYPE_QUAL_CONST : 0)
-		| (restrictp ? TYPE_QUAL_RESTRICT : 0)
-		| (volatilep ? TYPE_QUAL_VOLATILE : 0)
-		| (atomicp ? TYPE_QUAL_ATOMIC : 0)
-		| ENCODE_QUAL_ADDR_SPACE (address_space));
+  type_quals = {(constp ? TYPE_QUAL_CONST : TYPE_UNQUALIFIED)
+		| (restrictp ? TYPE_QUAL_RESTRICT : TYPE_UNQUALIFIED)
+		| (volatilep ? TYPE_QUAL_VOLATILE : TYPE_UNQUALIFIED)
+		| (atomicp ? TYPE_QUAL_ATOMIC : TYPE_UNQUALIFIED),
+		address_space};
   if (type_quals != TYPE_QUALS (element_type))
     orig_qual_type = NULL_TREE;
 
@@ -7117,6 +7154,14 @@ grokdeclarator (const struct c_declarator *declarator,
      actually applying it to an element of that array.  */
   if (declspecs->atomic_p && TREE_CODE (type) == ARRAY_TYPE)
     error_at (loc, "%<_Atomic%>-qualified array type");
+
+  if (funcdef_flag
+      && storage_class == csc_extern
+      && current_scope != file_scope)
+    {
+      error_at (loc, "nested function %qE declared %<extern%>", name);
+      storage_class = csc_none;
+    }
 
   /* Warn about storage classes that are invalid for certain
      kinds of declarations (parameters, typenames, etc.).  */
@@ -7210,17 +7255,12 @@ grokdeclarator (const struct c_declarator *declarator,
 	pedwarn (input_location, OPT_Wpedantic,
 		 "file-scope declaration of %qE specifies %<register%>", name);
     }
-  else
+  else if (threadp && storage_class == csc_none)
     {
-      if (storage_class == csc_extern && funcdef_flag)
-	error_at (loc, "nested function %qE declared %<extern%>", name);
-      else if (threadp && storage_class == csc_none)
-	{
-	  error_at (loc, "function-scope %qE implicitly auto and declared "
-		    "%qs", name,
-		    declspecs->thread_gnu_p ? "__thread" : "_Thread_local");
-	  threadp = false;
-	}
+      error_at (loc, "function-scope %qE implicitly auto and declared "
+		"%qs", name,
+		declspecs->thread_gnu_p ? "__thread" : "_Thread_local");
+      threadp = false;
     }
 
   /* Now figure out the structure of the declarator proper.
@@ -7586,10 +7626,10 @@ grokdeclarator (const struct c_declarator *declarator,
 	       modify the shared type, so we gcc_assert (itype)
 	       below.  */
 	      {
-		addr_space_t as = DECODE_QUAL_ADDR_SPACE (type_quals);
+		addr_space_t as = type_quals.addr_space ();
 		if (!ADDR_SPACE_GENERIC_P (as) && as != TYPE_ADDR_SPACE (type))
 		  type = c_build_qualified_type (type,
-						 ENCODE_QUAL_ADDR_SPACE (as));
+						 {TYPE_UNQUALIFIED, as});
 		if (array_parm_vla_unspec_p)
 		  type = c_build_array_type_unspecified (type);
 		/* The GCC extension for zero-length arrays differs from
@@ -7716,11 +7756,11 @@ grokdeclarator (const struct c_declarator *declarator,
 		   actually removed from the return type when
 		   determining the function type.  For C23, _Atomic is
 		   removed as well.  */
-		int quals_used = type_quals;
+		auto quals_used = type_quals;
 		if (flag_isoc23)
-		  quals_used = 0;
+		  quals_used = qualifier_set {};
 		else if (flag_isoc11)
-		  quals_used &= TYPE_QUAL_ATOMIC;
+		  quals_used = quals_used.intersect (TYPE_QUAL_ATOMIC);
 		if (quals_used && VOID_TYPE_P (type) && really_funcdef)
 		  pedwarn (specs_loc, 0,
 			   "function definition has qualified void "
@@ -7734,7 +7774,7 @@ grokdeclarator (const struct c_declarator *declarator,
 		   DR#423 resolution is not entirely clear about
 		   this.  */
 		if (flag_isoc11
-		    && (type_quals & TYPE_QUAL_RESTRICT)
+		    && (type_quals.has (TYPE_QUAL_RESTRICT))
 		    && (!POINTER_TYPE_P (type)
 			|| !C_TYPE_OBJECT_OR_INCOMPLETE_P (TREE_TYPE (type))))
 		  error_at (loc, "invalid use of %<restrict%>");
@@ -7772,12 +7812,12 @@ grokdeclarator (const struct c_declarator *declarator,
 	  {
 	    /* Merge any constancy or volatility into the target type
 	       for the pointer.  */
-	    if ((type_quals & TYPE_QUAL_ATOMIC)
+	    if (type_quals.has (TYPE_QUAL_ATOMIC)
 		&& TREE_CODE (type) == FUNCTION_TYPE)
 	      {
 		error_at (loc,
 			  "%<_Atomic%>-qualified function type");
-		type_quals &= ~TYPE_QUAL_ATOMIC;
+		type_quals = type_quals.without (TYPE_QUAL_ATOMIC);
 	      }
 	    else if (pedantic && TREE_CODE (type) == FUNCTION_TYPE
 		     && type_quals)
@@ -7827,7 +7867,7 @@ grokdeclarator (const struct c_declarator *declarator,
 
   /* Warn about address space used for things other than static memory or
      pointers.  */
-  address_space = DECODE_QUAL_ADDR_SPACE (type_quals);
+  address_space = type_quals.addr_space ();
   if (!ADDR_SPACE_GENERIC_P (address_space))
     {
       if (decl_context == NORMAL)
@@ -7885,13 +7925,13 @@ grokdeclarator (const struct c_declarator *declarator,
       /* C11 makes it implementation-defined (6.7.2.1#5) whether
 	 atomic types are permitted for bit-fields; we have no code to
 	 make bit-field accesses atomic, so disallow them.  */
-      if (type_quals & TYPE_QUAL_ATOMIC)
+      if (type_quals.has (TYPE_QUAL_ATOMIC))
 	{
 	  if (name)
 	    error_at (loc, "bit-field %qE has atomic type", name);
 	  else
 	    error_at (loc, "bit-field has atomic type");
-	  type_quals &= ~TYPE_QUAL_ATOMIC;
+	  type_quals = type_quals.without (TYPE_QUAL_ATOMIC);
 	}
     }
 
@@ -7940,12 +7980,12 @@ grokdeclarator (const struct c_declarator *declarator,
   if (storage_class == csc_typedef)
     {
       tree decl;
-      if ((type_quals & TYPE_QUAL_ATOMIC)
+      if ((type_quals.has (TYPE_QUAL_ATOMIC))
 	  && TREE_CODE (type) == FUNCTION_TYPE)
 	{
 	  error_at (loc,
 		    "%<_Atomic%>-qualified function type");
-	  type_quals &= ~TYPE_QUAL_ATOMIC;
+	  type_quals = type_quals.without (TYPE_QUAL_ATOMIC);
 	}
       else if (pedantic && TREE_CODE (type) == FUNCTION_TYPE
 	       && type_quals)
@@ -7994,12 +8034,12 @@ grokdeclarator (const struct c_declarator *declarator,
 	 and fields.  */
       gcc_assert (storage_class == csc_none && !threadp
 		  && !declspecs->inline_p && !declspecs->noreturn_p);
-      if ((type_quals & TYPE_QUAL_ATOMIC)
+      if (type_quals.has (TYPE_QUAL_ATOMIC)
 	  && TREE_CODE (type) == FUNCTION_TYPE)
 	{
 	  error_at (loc,
 		    "%<_Atomic%>-qualified function type");
-	  type_quals &= ~TYPE_QUAL_ATOMIC;
+	  type_quals = type_quals.without (TYPE_QUAL_ATOMIC);
 	}
       else if (pedantic && TREE_CODE (type) == FUNCTION_TYPE
 	       && type_quals)
@@ -8093,11 +8133,11 @@ grokdeclarator (const struct c_declarator *declarator,
 	  }
 	else if (TREE_CODE (type) == FUNCTION_TYPE)
 	  {
-	    if (type_quals & TYPE_QUAL_ATOMIC)
+	    if (type_quals.has (TYPE_QUAL_ATOMIC))
 	      {
 		error_at (loc,
 			  "%<_Atomic%>-qualified function type");
-		type_quals &= ~TYPE_QUAL_ATOMIC;
+		type_quals = type_quals.without (TYPE_QUAL_ATOMIC);
 	      }
 	    else if (type_quals)
 	      pedwarn (loc, OPT_Wpedantic,
@@ -8214,11 +8254,11 @@ grokdeclarator (const struct c_declarator *declarator,
 			   FUNCTION_DECL, declarator->u.id.id, type);
 	decl = build_decl_attribute_variant (decl, decl_attr);
 
-	if (type_quals & TYPE_QUAL_ATOMIC)
+	if (type_quals.has (TYPE_QUAL_ATOMIC))
 	  {
 	    error_at (loc,
 		      "%<_Atomic%>-qualified function type");
-	    type_quals &= ~TYPE_QUAL_ATOMIC;
+	    type_quals = type_quals.without (TYPE_QUAL_ATOMIC);
 	  }
 	else if (pedantic && type_quals && !DECL_IN_SYSTEM_HEADER (decl))
 	  pedwarn (loc, OPT_Wpedantic,
@@ -8317,8 +8357,8 @@ grokdeclarator (const struct c_declarator *declarator,
 	    if (c_type_variably_modified_p (type))
 	      error_at (loc, "%<constexpr%> object has variably modified "
 			"type");
-	    if (type_quals
-		& (TYPE_QUAL_VOLATILE | TYPE_QUAL_RESTRICT | TYPE_QUAL_ATOMIC))
+	    if (type_quals.has
+		(TYPE_QUAL_VOLATILE | TYPE_QUAL_RESTRICT | TYPE_QUAL_ATOMIC))
 	      error_at (loc, "invalid qualifiers for %<constexpr%> object");
 	    else
 	      {
@@ -8392,7 +8432,10 @@ grokdeclarator (const struct c_declarator *declarator,
 	// warnings due to lack of thread storage duration.  It will
 	// be updated by c_decl_attributes later.
 	if (threadp)
-	  set_decl_tls_model (decl, TLS_MODEL_REAL);
+	  {
+	    set_decl_tls_model (decl, TLS_MODEL_REAL);
+	    C_DECL_THREAD_LOCAL_DEF_P (decl) = storage_class != csc_extern;
+	  }
       }
 
     if ((storage_class == csc_extern
@@ -9727,7 +9770,7 @@ finish_struct (location_t loc, tree t, tree fieldlist, tree attributes,
       /* Any field that is volatile, restrict-qualified or atomic
 	 means the type cannot be used for a constexpr object.  */
       if (TYPE_QUALS (t1)
-	  & (TYPE_QUAL_VOLATILE | TYPE_QUAL_RESTRICT | TYPE_QUAL_ATOMIC))
+	  .has (TYPE_QUAL_VOLATILE | TYPE_QUAL_RESTRICT | TYPE_QUAL_ATOMIC))
 	C_TYPE_FIELDS_NON_CONSTEXPR (t) = 1;
       else if (RECORD_OR_UNION_TYPE_P (t1) && C_TYPE_FIELDS_NON_CONSTEXPR (t1))
 	    C_TYPE_FIELDS_NON_CONSTEXPR (t) = 1;
@@ -10650,12 +10693,15 @@ build_enumerator (location_t decl_loc, location_t loc,
     }
   else
     {
+      tree tmp = value;
+
       /* In a redeclaration the type can already be the enumeral type.  */
       if (TREE_CODE (TREE_TYPE (value)) == ENUMERAL_TYPE)
-	value = convert (ENUM_UNDERLYING_TYPE (TREE_TYPE (value)), value);
+	tmp = convert (ENUM_UNDERLYING_TYPE (TREE_TYPE (tmp)), tmp);
+
       the_enum->enum_next_value
 	= build_binary_op (EXPR_LOC_OR_LOC (value, input_location),
-			   PLUS_EXPR, value, integer_one_node, false);
+			   PLUS_EXPR, tmp, integer_one_node, false);
     }
   the_enum->enum_overflow = tree_int_cst_lt (the_enum->enum_next_value, value);
   if (the_enum->enum_overflow
@@ -10804,6 +10850,12 @@ start_function (struct c_declspecs *declspecs, struct c_declarator *declarator,
      Make sure the size expression is evaluated at this point.  */
   if (expr && !current_scope->parm_flag)
     add_stmt (fold_convert (void_type_node, expr));
+
+  /* Mark nested functions as needing a static chain initially.
+     The flag is cleared at the end of the function if no static
+     chain is needed.  */
+  if (current_function_decl != NULL_TREE)
+    DECL_STATIC_CHAIN (decl1) = 1;
 
   loc = DECL_SOURCE_LOCATION (decl1);
 
@@ -11576,6 +11628,10 @@ finish_function (location_t end_loc)
   if (c_dialect_objc ())
     objc_finish_function ();
 
+  /* Clear the static chain for nested functions that do not need one.  */
+  if (!C_FUNC_NONLOCAL_CONTEXT (fndecl))
+    DECL_STATIC_CHAIN (fndecl) = 0;
+
   if (DECL_INITIAL (fndecl) && DECL_INITIAL (fndecl) != error_mark_node)
     BLOCK_SUPERCONTEXT (DECL_INITIAL (fndecl)) = fndecl;
 
@@ -11949,6 +12005,8 @@ names_builtin_p (const char *name)
   switch (C_RID_CODE (id))
     {
     case RID_BUILTIN_ASSOC_BARRIER:
+    case RID_BUILTIN_BITCOMPRESSG:
+    case RID_BUILTIN_BITEXPANDG:
     case RID_BUILTIN_BITREVERSEG:
     case RID_BUILTIN_BSWAPG:
     case RID_BUILTIN_CLMULG:
@@ -12065,7 +12123,7 @@ make_pointer_declarator (struct c_declspecs *type_quals_attrs,
 			 struct c_declarator *target)
 {
   tree attrs;
-  int quals = 0;
+  qualifier_set quals {};
   struct c_declarator *itarget = target;
   struct c_declarator *ret = XOBNEW (&parser_obstack, struct c_declarator);
   if (type_quals_attrs)

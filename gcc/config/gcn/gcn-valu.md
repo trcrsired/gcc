@@ -559,14 +559,23 @@
 	  offset = XEXP (offset, 0);
 	if (CONST_VECTOR_P (offset))
 	  offset = CONST_VECTOR_ELT (offset, 0);
-	if (!REG_P (addr) || !CONST_INT_P (offset))
+	/* LDS addresses are 32-bit.  */
+	bool ds_p = GET_MODE (addr) == <VnSI>mode;
+	if (!REG_P (addr) || !CONST_INT_P (offset)
+	    || (ds_p && !IN_RANGE (INTVAL (offset), 0, 65535)))
 	  {
-	    addr = force_reg (<VnDI>mode, addr);
+	    addr = force_reg (ds_p ? <VnSI>mode : <VnDI>mode,
+			      XEXP (operands[1], 0));
 	    offset = const0_rtx;
 	  }
-	emit_insn (gen_load<mode>_exec (operands[0], addr, offset,
-					GEN_INT (MEM_ADDR_SPACE (operands[1])),
-					operands[2], operands[3]));
+	if (ds_p)
+	  emit_insn (gen_load<mode>_exec_ds (operands[0], addr, offset,
+					     GEN_INT (MEM_ADDR_SPACE (operands[1])),
+					     operands[2], operands[3]));
+	else
+	  emit_insn (gen_load<mode>_exec (operands[0], addr, offset,
+					  GEN_INT (MEM_ADDR_SPACE (operands[1])),
+					  operands[2], operands[3]));
 	DONE;
       }
   })
@@ -686,8 +695,25 @@
   [&v ,v,i,Pm,U0,e ;flat ,12,*    ,on ] ^
   [^a ,v,i,Pm,U0,e ;flat ,12,cdna2,off] ^
   [&^a,v,i,Pm,U0,e ;flat ,12,cdna2,on ] ^
-  [v  ,v,i,Pl,U0,e ;ds   ,12,*    ,*  ] ds_read%b0\t%0, %1 offset:%2\;s_waitcnt\tlgkmcnt(0)
   })
+
+;; The same for LDS, which has 32-bit addresses.
+
+(define_insn "load<mode>_exec_ds"
+  [(set (match_operand:V_MOV 0 "register_operand"		     "=v")
+	(vec_merge:V_MOV
+	  (unspec:V_MOV [
+	    (plus:<VnSI> (match_operand:<VnSI> 1 "register_operand"  " v")
+			 (match_operand:SI 2 "immediate_operand"     " i"))
+	    (match_operand:SI 3 "immediate_operand"		     "Pl")
+	    (mem:BLK (const_int 0))]
+	    UNSPEC_MASKLOAD)
+	  (match_operand:V_MOV 4 "general_or_unspec_operand"	     "U0")
+	  (match_operand:DI 5 "gcn_exec_operand"		     " e")))]
+  ""
+  "ds_read%b0\t%0, %1 offset:%2\;s_waitcnt\tlgkmcnt(0)"
+  [(set_attr "type" "ds")
+   (set_attr "length" "12")])
 
 ; A SGPR-base load looks like:
 ;   <load> v, Sv
@@ -1271,7 +1297,7 @@
   [(set (match_operand:V_noHI 0 "register_operand"    "=v")
 	(unspec:V_noHI
 	  [(match_operand:V_noHI 1 "register_operand" " v")]
-	  UNSPEC_MOV_DPP_DISTRIBUTE_EVEN))]
+	  UNSPEC_MOV_DPP_DISTRIBUTE_ODD))]
   ""
   {
     return gcn_expand_dpp_distribute_odd_insn (<MODE>mode, "v_mov_b32",
@@ -2487,23 +2513,33 @@
 
 (define_code_iterator addsub [plus minus])
 (define_code_attr addsub_as [(plus "a") (minus "s")])
+(define_code_attr cml_negop2 [(plus "") (minus "_negop2")])
+(define_code_attr cml_even [(plus "sub") (minus "add")])
+(define_code_attr cml_odd [(plus "add") (minus "sub")])
 
+;; cmla: op0 = op3 + op1 * op2
+;; cmls: op0 = op3 - op1 * op2
 (define_expand "cml<addsub_as><mode>4"
   [(set (match_operand:V_FP 0 "register_operand"      "=&v")
 	(addsub:V_FP
+	  (match_operand:V_FP 3 "register_operand"    "v")
 	  (unspec:V_FP
 	    [(match_operand:V_FP 1 "register_operand" "v")
 	     (match_operand:V_FP 2 "register_operand" "v")]
-	    UNSPEC_CMUL)
-	  (match_operand:V_FP 3 "register_operand"    "v")))]
+	    UNSPEC_CMUL)))]
   ""
   {
+    // operands[1]                                                  a   b
+    // operands[2]                                                  c   d
+    // operands[3]                                                  e   f
     rtx a = gen_reg_rtx (<MODE>mode);
     emit_insn (gen_dpp_distribute_even<mode> (a, operands[1]));    // a   a
 
     rtx t1 = gen_reg_rtx (<MODE>mode);
-    emit_insn (gen_fm<addsub_as><mode>4 (t1, a, operands[2], operands[3]));
-                                                                   // a*c a*d
+    emit_insn (gen_fma<mode>4<cml_negop2> (t1, a, operands[2],
+					   operands[3]));
+					     // cmla: e+a*c f+a*d
+					     // cmls: e-a*c f-a*d
 
     rtx b = gen_reg_rtx (<MODE>mode);
     emit_insn (gen_dpp_distribute_odd<mode> (b, operands[1]));     // b   b
@@ -2517,12 +2553,16 @@
     rtx even = gen_rtx_REG (DImode, EXEC_REG);
     emit_move_insn (even, get_exec (0x5555555555555555UL));
     rtx dest = operands[0];
-    emit_insn (gen_sub<mode>3_exec (dest, t1, t2_perm,
-                                    gcn_gen_undef (<MODE>mode), even));
+    emit_insn (gen_<cml_even><mode>3_exec (dest, t1, t2_perm,
+					   gcn_gen_undef (<MODE>mode), even));
+					     // cmla: e+a*c-b*d
+					     // cmls: e-a*c+b*d
 
     rtx odd = gen_rtx_REG (DImode, EXEC_REG);
     emit_move_insn (odd, get_exec (0xaaaaaaaaaaaaaaaaUL));
-    emit_insn (gen_add<mode>3_exec (dest, t1, t2_perm, dest, odd));
+    emit_insn (gen_<cml_odd><mode>3_exec (dest, t1, t2_perm, dest, odd));
+					     // cmla: f+a*d+b*c
+					     // cmls: f-a*d-b*c
 
     DONE;
   })
@@ -2987,7 +3027,7 @@
     DONE;
   })
 
-(define_insn_and_split "one_cmpl<mode>2<exec>"
+(define_insn_and_split "one_cmpl<mode>2"
   [(set (match_operand:V_DI 0 "register_operand"  "=   v")
         (not:V_DI
           (match_operand:V_DI 1 "gcn_alu_operand" "vSvDB")))]
@@ -3001,6 +3041,43 @@
     operands[4] = gcn_operand_part (<VnDI>mode, operands[0], 1);
     operands[5] = gcn_operand_part (<VnDI>mode, operands[1], 0);
     operands[6] = gcn_operand_part (<VnDI>mode, operands[1], 1);
+  }
+  [(set_attr "type" "mult")])
+
+; This can't use the <exec> substitution: define_subst does not apply to the
+; split part of a define_insn_and_split.
+(define_insn_and_split "one_cmpl<mode>2_exec"
+  [(set (match_operand:V_DI 0 "register_operand"		 "=   v")
+	(vec_merge:V_DI
+	  (not:V_DI
+	    (match_operand:V_DI 1 "gcn_alu_operand"		 "vSvDB"))
+	  (match_operand:V_DI 2 "gcn_register_or_unspec_operand" "   U0")
+	  (match_operand:DI 3 "gcn_exec_reg_operand"		 "    e")))]
+  ""
+  "#"
+  "reload_completed"
+  [(const_int 0)]
+  {
+    rtx out_lo = gcn_operand_part (<MODE>mode, operands[0], 0);
+    rtx out_hi = gcn_operand_part (<MODE>mode, operands[0], 1);
+    rtx in_lo = gcn_operand_part (<MODE>mode, operands[1], 0);
+    rtx in_hi = gcn_operand_part (<MODE>mode, operands[1], 1);
+    rtx exec = operands[3];
+
+    rtx old_lo, old_hi;
+    if (GET_CODE (operands[2]) == UNSPEC)
+      {
+	old_lo = old_hi = gcn_gen_undef (<VnSI>mode);
+      }
+    else
+      {
+	old_lo = gcn_operand_part (<MODE>mode, operands[2], 0);
+	old_hi = gcn_operand_part (<MODE>mode, operands[2], 1);
+      }
+
+    emit_insn (gen_one_cmpl<vnsi>2_exec (out_lo, in_lo, old_lo, exec));
+    emit_insn (gen_one_cmpl<vnsi>2_exec (out_hi, in_hi, old_hi, exec));
+    DONE;
   }
   [(set_attr "type" "mult")])
 
@@ -3169,7 +3246,7 @@
 
 ; These FP unops have f64, f32 and f16 versions.
 (define_int_iterator MATH_UNOP_1OR2REG
-  [UNSPEC_FLOOR UNSPEC_CEIL])
+  [UNSPEC_FLOOR UNSPEC_CEIL UNSPEC_TRUNC])
 
 ; These FP unops only have f16/f32 versions.
 (define_int_iterator MATH_UNOP_1REG
@@ -3181,6 +3258,7 @@
 (define_int_attr math_unop
   [(UNSPEC_FLOOR "floor")
    (UNSPEC_CEIL "ceil")
+   (UNSPEC_TRUNC "btrunc")
    (UNSPEC_EXP2 "exp2")
    (UNSPEC_LOG2 "log2")
    (UNSPEC_SIN "sin")
@@ -3189,6 +3267,7 @@
 (define_int_attr math_unop_insn
   [(UNSPEC_FLOOR "floor")
    (UNSPEC_CEIL "ceil")
+   (UNSPEC_TRUNC "trunc")
    (UNSPEC_EXP2 "exp")
    (UNSPEC_LOG2 "log")
    (UNSPEC_SIN "sin")
@@ -3640,6 +3719,35 @@
   "v_cvt<cvt_operands>\t%0, %1"
   [(set_attr "type" "vop1")
    (set_attr "length" "8")])
+
+(define_code_iterator fix_op [fix unsigned_fix])
+
+(define_expand "<cvt_name>dfdi2"
+  [(set (match_operand:DI 0 "register_operand")
+	(fix_op:DI
+	  (match_operand:DF 1 "register_operand")))]
+  ""
+  {
+    rtx t = gen_reg_rtx (DFmode);
+    rtx s = gen_reg_rtx (DFmode);
+    rtx hi_f = gen_reg_rtx (DFmode);
+    rtx h = gen_reg_rtx (DFmode);
+    rtx lo_f = gen_reg_rtx (DFmode);
+    rtx hi = gen_reg_rtx (SImode);
+    rtx lo = gen_reg_rtx (SImode);
+    emit_insn (gen_btruncdf2 (t, operands[1]));
+    emit_insn (gen_ldexpdf3 (s, t, force_reg (SImode, GEN_INT (-32))));
+    emit_insn (gen_floordf2 (hi_f, s));
+    emit_insn (gen_ldexpdf3 (h, hi_f, GEN_INT (32)));
+    emit_insn (gen_subdf3 (lo_f, t, h));
+    emit_insn (gen_<cvt_name>dfsi2 (hi, hi_f));
+    emit_insn (gen_fixuns_truncdfsi2 (lo, lo_f));
+
+    emit_clobber (operands[0]);
+    emit_move_insn (gen_lowpart (SImode, operands[0]), lo);
+    emit_move_insn (gen_highpart (SImode, operands[0]), hi);
+    DONE;
+  })
 
 ;; }}}
 ;; {{{ Int/int conversions

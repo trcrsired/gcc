@@ -45,7 +45,9 @@
 #include "dbgcnt.h"
 #include "shrink-wrap.h"
 #include "rtl-iter.h"
+#include "rtlanal.h"
 #include "ifcvt.h"
+#include "selftest.h"
 
 /* The number of instructions this pass may make run unconditionally in place
    of a branch.  The conditional-execution path uses it as the number of insns
@@ -91,6 +93,11 @@ static int num_true_changes;
    pass may find further opportunities in what it left behind.  Every
    successful conversion sets it, not only the conditional-execution one.  */
 static bool ifcvt_changed_p;
+
+/* For each block, indexed by block index, the index of the header of the
+   innermost loop containing it at the start of this pass, or 0 for a block
+   outside every loop.  */
+static vec<int> bb_loop_headers;
 
 /* Forward references.  */
 static bool noce_operand_ok (const_rtx);
@@ -812,47 +819,62 @@ noce_reversed_cond_code (noce_if_info *if_info)
   return code;
 }
 
-/* A register definition and its dependency level.  */
-
-struct noce_parallel_cost_node
-{
-  rtx dest;
-  unsigned int level;
-};
-
 /* Return true if INSN is a unit-cost register SET supported by the parallel
-   cost model.  Store the SET in *SET.  */
+   cost model when optimizing for SPEED_P.  */
 
 static bool
-noce_parallel_costed_insn_p (rtx_insn *insn, bool speed_p, rtx *set)
+noce_parallel_costed_insn_p (rtx_insn *insn, bool speed_p)
 {
-  *set = single_set (insn);
-  if (!*set)
+  rtx set = single_set (insn);
+  if (!set || multiple_sets (insn))
     return false;
 
-  rtx dest = SET_DEST (*set);
-  rtx src = SET_SRC (*set);
+  rtx dest = SET_DEST (set);
+  rtx pat = PATTERN (insn);
 
   return (REG_P (dest)
-	  && !contains_mem_rtx_p (src)
-	  && !side_effects_p (src)
-	  && !may_trap_p (src)
-	  && set_rtx_cost (*set, speed_p) == COSTS_N_INSNS (1));
+	  && !contains_mem_rtx_p (pat)
+	  && !side_effects_p (pat)
+	  && !may_trap_p (pat)
+	  && set_rtx_cost (set, speed_p) == COSTS_N_INSNS (1));
 }
 
-/* Return the dependency level for an instruction reading SRC.  A use of a
-   register defined at level N requires level N + 1.  */
+/* Map from a register number to the dependency level at which the current
+   value of the register is available.  */
 
-static unsigned int
-noce_dependency_level (const vec<noce_parallel_cost_node> &defs, rtx src)
+typedef hash_map<int_hash<unsigned int, -1U>, unsigned int> noce_ready_map;
+
+/* Store in *LEVEL the dependency level of the instruction that PROPERTIES
+   describes, using the register availability in READY, then update READY
+   for its definitions.  Return false, leaving READY unchanged, if PROPERTIES
+   has a non-register reference, otherwise return true.  The caller must
+   check that every register the instruction sets is set as a whole.  */
+
+static bool
+noce_dependency_level (noce_ready_map &ready,
+		       const vec_rtx_properties &properties,
+		       unsigned int *level)
 {
-  unsigned int level = 0;
+  *level = 0;
+  for (auto ref : properties.refs ())
+    {
+      if (!ref.is_reg ())
+	return false;
+      if (ref.is_read ())
+	if (unsigned int *time = ready.get (ref.regno))
+	  *level = MAX (*level, *time);
+    }
 
-  for (unsigned int i = 0; i < defs.length (); ++i)
-    if (reg_overlap_mentioned_p (defs[i].dest, src))
-      level = MAX (level, defs[i].level + 1);
-
-  return level;
+  /* Read all inputs before recording the definitions.  A SET of a register
+     defines every register number it covers, and a clobber produces no
+     value.  */
+  for (auto ref : properties.refs ())
+    if (ref.is_write () && !ref.is_clobber ())
+      {
+	gcc_checking_assert (!ref.in_subreg ());
+	ready.put (ref.regno, *level + 1);
+      }
+  return true;
 }
 
 /* Estimate the cost of SEQ using the target issue rate.  Unit-cost register
@@ -871,7 +893,7 @@ noce_dependency_level (const vec<noce_parallel_cost_node> &defs, rtx src)
      0.2 < ratio <= 0.4   0.91 percent
      0.0 < ratio <= 0.2   0.00 percent.  */
 
-static unsigned int
+unsigned int
 noce_parallel_seq_cost (rtx_insn *seq, bool speed_p)
 {
   unsigned int serial_cost = seq_cost (seq, speed_p);
@@ -881,28 +903,29 @@ noce_parallel_seq_cost (rtx_insn *seq, bool speed_p)
 
   unsigned int issue_rate = MAX (targetm.sched.issue_rate (), 1);
 
-  /* Track prior definitions and instruction counts per dependency level.  */
-  auto_vec<noce_parallel_cost_node> defs;
+  /* Track register availability and instruction counts per level.  */
+  noce_ready_map ready;
   auto_vec<unsigned int> insns_per_level;
 
   for (rtx_insn *insn = seq; insn; insn = NEXT_INSN (insn))
     {
-      rtx set;
-
       if (!NONDEBUG_INSN_P (insn))
 	continue;
 
-      if (!noce_parallel_costed_insn_p (insn, speed_p, &set))
+      if (!noce_parallel_costed_insn_p (insn, speed_p))
 	return serial_cost;
 
-      unsigned int level = noce_dependency_level (defs, SET_SRC (set));
+      vec_rtx_properties properties;
+      properties.add_insn (insn, false);
+      if (properties.has_asm)
+	return serial_cost;
 
+      unsigned int level;
+      if (!noce_dependency_level (ready, properties, &level))
+	return serial_cost;
       if (insns_per_level.length () <= level)
 	insns_per_level.safe_grow_cleared (level + 1, true);
       ++insns_per_level[level];
-
-      noce_parallel_cost_node node = { SET_DEST (set), level };
-      defs.safe_push (node);
     }
 
   unsigned int parallel_cost = 0;
@@ -1331,7 +1354,7 @@ noce_commit_sequence (noce_if_info *if_info, rtx_insn *seq,
     return false;
 
   emit_insn_before_setloc (seq, if_info->jump,
-			   INSN_LOCATION (if_info->insn_a));
+			   if_info->insn_a->location ());
   if_info->transform_name = name;
   return true;
 }
@@ -1381,7 +1404,7 @@ noce_try_move (noce_if_info *if_info)
 	    return false;
 
 	  emit_insn_before_setloc (seq, if_info->jump,
-				   INSN_LOCATION (if_info->insn_a));
+				   if_info->insn_a->location ());
 	}
       if_info->transform_name = "noce_try_move";
       return true;
@@ -1409,13 +1432,13 @@ noce_splat_to_const (machine_mode mode, rtx temp, HOST_WIDE_INT val,
   rtx shift_right = gen_rtx_LSHIFTRT (mode, temp, GEN_INT (rshift_count));
   bool speed_p = optimize_insn_for_speed_p ();
 
-  if (exact_log2 (val + 1) >= 0
+  if (exact_log2 (val + HOST_WIDE_INT_1U) >= 0
       && (rtx_cost (shift_right, mode, SET, 1, speed_p)
 	  < rtx_cost (and_form, mode, SET, 1, speed_p)))
     return expand_simple_binop (mode, LSHIFTRT, temp, GEN_INT (rshift_count),
 				target, false, OPTAB_WIDEN);
 
-  if (exact_log2 (~val + 1) >= 0
+  if (exact_log2 (~val + HOST_WIDE_INT_1U) >= 0
       && (rtx_cost (shift_left, mode, SET, 1, speed_p)
 	  < rtx_cost (and_form, mode, SET, 1, speed_p)))
     return expand_simple_binop (mode, ASHIFT, temp, GEN_INT (ctz_hwi (val)),
@@ -3142,7 +3165,7 @@ noce_try_minmax (noce_if_info *if_info)
   if (!seq)
     return false;
 
-  emit_insn_before_setloc (seq, if_info->jump, INSN_LOCATION (if_info->insn_a));
+  emit_insn_before_setloc (seq, if_info->jump, if_info->insn_a->location ());
   if_info->cond = cond;
   if_info->cond_earliest = earliest;
   if_info->rev_cond = NULL_RTX;
@@ -3311,7 +3334,7 @@ noce_try_abs (noce_if_info *if_info)
   if (!seq)
     return false;
 
-  emit_insn_before_setloc (seq, if_info->jump, INSN_LOCATION (if_info->insn_a));
+  emit_insn_before_setloc (seq, if_info->jump, if_info->insn_a->location ());
   if_info->cond = cond;
   if_info->cond_earliest = earliest;
   if_info->rev_cond = NULL_RTX;
@@ -3486,6 +3509,7 @@ noce_try_cond_arith (noce_if_info *if_info)
   rtx_insn *seq;
   rtx_code op;
   machine_mode mode = GET_MODE (if_info->x);
+  rtx a_val = if_info->a;
 
   /* Scalar integral modes are only supported here.
      Could support scalar floating point but that
@@ -3494,10 +3518,32 @@ noce_try_cond_arith (noce_if_info *if_info)
   if (!SCALAR_INT_MODE_P (mode))
     return false;
 
+  /* Even if the block is not simple it can have
+     an extraneous copy which can be traced back to
+     the definition and the value of 'a' can be
+     computed and copied from there.  For this we
+     require that there are exactly 2 non debug
+     non note insns in then_bb one a copy and the other
+     its definition.  We also check the pattern of
+     def matches def_set so as to not drop a clobber.  */
   if (!noce_simple_bbs (if_info))
-    return false;
+    {
+      rtx_insn *def = prev_nonnote_nondebug_insn_bb (if_info->insn_a);
+      rtx def_set = def ? single_set (def) : NULL_RTX;
 
-  a = copy_rtx (if_info->a);
+	if (!def_set
+	    || !REG_P (SET_DEST (def_set))
+	    || !rtx_equal_p (SET_DEST (def_set), if_info->a)
+	    || PATTERN (def) != def_set
+	    || first_active_insn (if_info->then_bb) != def
+	    || (if_info->else_bb && !if_info->else_simple)
+	    || !REG_P (if_info->orig_x))
+	  return false;
+
+      a_val = SET_SRC (def_set);
+    }
+
+  a = copy_rtx (a_val);
   b = copy_rtx (if_info->b);
   rtx a_arith = noce_cond_arith_operation (a);
   rtx b_arith = noce_cond_arith_operation (b);
@@ -3774,7 +3820,7 @@ noce_try_bitop (noce_if_info *if_info)
 	return false;
 
       emit_insn_before_setloc (seq, if_info->jump,
-			       INSN_LOCATION (if_info->insn_a));
+			       if_info->insn_a->location ());
     }
   if_info->transform_name = "noce_try_bitop";
   return true;
@@ -4078,8 +4124,10 @@ noce_finish_if_conversion (noce_if_info *if_info)
    IF_INFO contains the useful information about the block structure and
    jump instructions.  For an IF-THEN-ELSE-JOIN, first evaluate the else
    arm's sets into temporaries and retain their final values for the
-   conditional moves.  Return true if the replacement is valid and profitable
-   and its CFG changes have been committed, otherwise return false.  */
+   conditional moves.  If either arm sets a condition code or contains a
+   conditional select, also evaluate the then arm's sets into temporaries
+   first.  Return true if the replacement is valid and profitable and its
+   CFG changes have been committed, otherwise return false.  */
 
 static bool
 noce_convert_multiple_sets (noce_if_info *if_info)
@@ -4101,7 +4149,7 @@ noce_convert_multiple_sets (noce_if_info *if_info)
   gcc_assert (!insn_info.is_empty ());
   unsigned then_count = insn_info.length ();
   location_t sequence_location
-    = INSN_LOCATION (insn_info.last ()->unmodified_insn);
+    = insn_info.last ()->unmodified_insn->location ();
 
   auto_delete_vec<noce_multiple_sets_info> else_insn_info;
   auto_vec<unsigned> else_only_indices;
@@ -4257,11 +4305,132 @@ noce_seq_clobbers_cc_cmp_p (rtx_insn *seq, rtx cc_cmp, rtx rev_cc_cmp)
   return false;
 }
 
+/* Return true if BB needs its computations emitted before the outer
+   conditional moves, to preserve comparisons used within the block.  */
+
+static bool
+noce_multiple_sets_precompute_p (basic_block bb)
+{
+  rtx_insn *insn;
+  FOR_BB_INSNS (bb, insn)
+    if (active_insn_p (insn))
+      {
+	/* bb_ok_for_noce_convert_multiple_sets only accepts single sets.  */
+	rtx set = single_set (insn);
+	gcc_checking_assert (set);
+
+	if (GET_MODE_CLASS (GET_MODE (SET_DEST (set))) == MODE_CC
+	    || GET_CODE (SET_SRC (set)) == IF_THEN_ELSE)
+	  return true;
+      }
+  return false;
+}
+
+/* Emit the sets of BB ahead of the conditional moves and record in
+   INSN_INFO the register that holds each value.  DESTS holds the pseudo
+   registers that either arm sets, which include all registers that the
+   conditional moves assign.  If COPY_SETS, copy each set in order, so that
+   condition-code definitions stay ahead of their users, and use a source
+   pseudo outside DESTS in place of a copy.  Otherwise expand each value
+   into a new pseudo.  Return false if the instructions emitted so far
+   change a hard register that is live on entry to BB, or if COPY_SETS and
+   a set in BB is part of a PARALLEL.  */
+
+static bool
+noce_emit_multiple_sets (basic_block bb,
+			 auto_delete_vec<noce_multiple_sets_info> &insn_info,
+			 const_bitmap dests, bool copy_sets)
+{
+  int count = 0;
+  HARD_REG_SET modified;
+  CLEAR_HARD_REG_SET (modified);
+  for (rtx_insn *insn = get_insns (); insn; insn = NEXT_INSN (insn))
+    note_stores (insn, record_hard_reg_sets, &modified);
+
+  hard_reg_set_iterator hrsi;
+  unsigned regno;
+  EXECUTE_IF_SET_IN_HARD_REG_SET (modified, 0, regno, hrsi)
+    if (bitmap_bit_p (df_get_live_in (bb), regno))
+      return false;
+
+  rtx_insn *insn;
+  FOR_BB_INSNS (bb, insn)
+    {
+      if (!active_insn_p (insn))
+	continue;
+
+      /* bb_ok_for_noce_convert_multiple_sets only accepts single sets.  */
+      rtx set = single_set (insn);
+      gcc_checking_assert (set);
+
+      rtx target = SET_DEST (set);
+      rtx value = copy_rtx (SET_SRC (set));
+      bool cc_p = GET_MODE_CLASS (GET_MODE (target)) == MODE_CC;
+      /* The rewiring below replaces the destinations of BB one at a time,
+	 so no temporary may be one of them.  */
+      gcc_checking_assert (cc_p
+			   ? HARD_REGISTER_P (target)
+			   : bitmap_bit_p (dests, REGNO (target)));
+
+      if (cc_p)
+	{
+	  auto_bitmap seen;
+	  for (int i = count - 1; i >= 0; --i)
+	    if (bitmap_set_bit (seen, REGNO (insn_info[i]->target)))
+	      value = simplify_replace_rtx (value, insn_info[i]->target,
+					    insn_info[i]->temporary);
+	}
+      else
+	{
+	  int i, ii;
+	  FOR_EACH_VEC_ELT (insn_info[count]->rewired_src, i, ii)
+	    value = simplify_replace_rtx (value, insn_info[ii]->target,
+					  insn_info[ii]->temporary);
+	}
+
+      /* Copying only the SET would drop the rest of a PARALLEL.  */
+      if (copy_sets && GET_CODE (PATTERN (insn)) != SET)
+	return false;
+
+      /* A value that no arm and no conditional move changes needs no
+	 copy.  */
+      if (copy_sets && !cc_p && REG_P (value) && !HARD_REGISTER_P (value)
+	  && !bitmap_bit_p (dests, REGNO (value)))
+	{
+	  insn_info[count++]->temporary = value;
+	  continue;
+	}
+
+      rtx temporary;
+      location_t saved_location = curr_insn_location ();
+      set_curr_insn_location (insn->location ());
+      if (copy_sets)
+	{
+	  temporary = cc_p ? target : gen_reg_rtx (GET_MODE (target));
+	  emit_insn (gen_rtx_SET (temporary, value));
+	}
+      else
+	temporary = copy_to_mode_reg (GET_MODE (target), value);
+      set_curr_insn_location (saved_location);
+      if (!cc_p)
+	{
+	  gcc_checking_assert (rtx_equal_p (target, insn_info[count]->target));
+	  insn_info[count++]->temporary = temporary;
+	}
+    }
+  return true;
+}
+
 /* Try to emit the multiple-set conversion described by IF_INFO, selecting on
    the already decoded jump condition COND.  INSN_INFO holds THEN_COUNT
    then-arm entries followed by entries for the else-only definitions recorded
    in ELSE_ONLY_INDICES.  For a diamond, evaluate ELSE_INSN_INFO first and
-   retain its final values for the conditional moves.
+   retain its final values for the conditional moves.  If either arm sets a
+   condition code or contains a conditional select, also evaluate the then
+   arm first, and if that changes the condition code that the jump tests,
+   emit the comparison at IF_INFO->cond_earliest again when it cannot trap
+   and its inputs are unchanged.  Whenever the condition code changes and
+   is not restored this way, compare COND for each move.
 
    LAST_NEEDS_COMPARISON is -1 on the first attempt.  Record in it the last set
    that needs a temporary to preserve the comparison, then use that boundary
@@ -4292,67 +4461,83 @@ noce_convert_multiple_sets_1 (noce_if_info *if_info, rtx cond,
   bool second_try = *last_needs_comparison != -1;
   *use_cond_earliest = false;
 
-  /* For an IF-THEN-ELSE-JOIN, emit the else block's computations first into
-     fresh temporaries.  This leaves the incoming register values available to
-     the then arm.  The conditional moves below select the then or else
-     values.  */
-  if (if_info->else_bb)
+  bool then_copy = noce_multiple_sets_precompute_p (if_info->then_bb);
+  bool else_copy = (if_info->else_bb
+		    && noce_multiple_sets_precompute_p (if_info->else_bb));
+  bool precompute = then_copy || else_copy;
+  bool recreated_comparison = false;
+  if (if_info->else_bb || precompute)
     {
-      int else_count = 0;
-      rtx_insn *before_else = get_last_insn ();
-      location_t saved_location = curr_insn_location ();
-      rtx_insn *else_insn;
-      FOR_BB_INSNS (if_info->else_bb, else_insn)
+      auto_bitmap dests;
+      for (const noce_multiple_sets_info *info : insn_info)
+	bitmap_set_bit (dests, REGNO (info->target));
+      for (const noce_multiple_sets_info *info : else_insn_info)
+	bitmap_set_bit (dests, REGNO (info->target));
+
+      if ((if_info->else_bb
+	   && !noce_emit_multiple_sets (if_info->else_bb, else_insn_info,
+					dests, else_copy))
+	  || (precompute
+	      && !noce_emit_multiple_sets (if_info->then_bb, insn_info,
+					   dests, then_copy)))
 	{
-	  if (!active_insn_p (else_insn))
-	    continue;
-
-	  noce_multiple_sets_info *info = else_insn_info[else_count];
-	  rtx set = single_set (else_insn);
-	  gcc_checking_assert (set && REG_P (SET_DEST (set))
-			       && !HARD_REGISTER_P (SET_DEST (set)));
-
-	  rtx target = SET_DEST (set);
-	  rtx value = copy_rtx (SET_SRC (set));
-	  int i, ii;
-	  FOR_EACH_VEC_ELT (info->rewired_src, i, ii)
-	    value = simplify_replace_rtx (value,
-					  else_insn_info[ii]->target,
-					  else_insn_info[ii]->temporary);
-
-	  set_curr_insn_location (INSN_LOCATION (else_insn));
-	  rtx temporary = copy_to_mode_reg (GET_MODE (target), value);
-
-	  info->temporary = temporary;
-	  else_count++;
+	  end_sequence ();
+	  return false;
 	}
 
-      set_curr_insn_location (saved_location);
-
-      gcc_checking_assert (else_count == (int) else_insn_info.length ());
-
-      /* These insns run ahead of the conditional moves.  If they change a
-	 register the comparison reads we cannot reuse it, so bail.  If they
-	 only clobber the condition code, drop the shared compare so that every
-	 move re-materializes its own.  */
-
-      rtx_insn *first_else
-	= before_else ? NEXT_INSN (before_else) : get_insns ();
-      for (rtx_insn *ei = first_else; ei; ei = NEXT_INSN (ei))
+      /* If these instructions change CC, emit the outer comparison again
+	 after them, provided that it is a single comparison that cannot trap
+	 and that its inputs are unchanged.  Only do this when they include
+	 the then arm.  Otherwise the conditional moves compute the then
+	 values and can change CC again.  */
+      bool clobbered_cc = false;
+      rtx compare = PATTERN (if_info->cond_earliest);
+      bool can_recreate = (precompute
+			   && cc_cmp
+			   && GET_CODE (compare) == SET
+			   && GET_CODE (SET_SRC (compare)) == COMPARE
+			   && noce_operand_ok (SET_SRC (compare))
+			   && reg_overlap_mentioned_p (SET_DEST (compare),
+						       cc_cmp));
+      for (rtx_insn *insn = get_insns (); insn; insn = NEXT_INSN (insn))
 	{
-	  if (modified_in_p (cond, ei))
+	  if (modified_in_p (cond, insn))
 	    {
 	      end_sequence ();
 	      return false;
 	    }
+	  if (can_recreate && modified_in_p (SET_SRC (compare), insn))
+	    can_recreate = false;
 	  if (cc_cmp
-	      && (modified_in_p (cc_cmp, ei)
-		  || (rev_cc_cmp && modified_in_p (rev_cc_cmp, ei))))
+	      && (modified_in_p (cc_cmp, insn)
+		  || (rev_cc_cmp && modified_in_p (rev_cc_cmp, insn))))
+	    clobbered_cc = true;
+	}
+      if (clobbered_cc)
+	{
+	  if (can_recreate)
+	    {
+	      rtx_insn *copy = emit_insn (copy_rtx (compare));
+	      copy->set_location (if_info->cond_earliest->location ());
+	      recreated_comparison = true;
+	    }
+	  else
 	    {
 	      cc_cmp = NULL_RTX;
 	      rev_cc_cmp = NULL_RTX;
 	    }
 	}
+    }
+
+  /* Record the last set of each register in the then arm.  */
+  auto_sbitmap last_set (then_count);
+  bitmap_clear (last_set);
+  if (precompute)
+    {
+      auto_bitmap seen;
+      for (int i = then_count - 1; i >= 0; --i)
+	if (bitmap_set_bit (seen, REGNO (insn_info[i]->target)))
+	  bitmap_set_bit (last_set, i);
     }
 
   for (count = 0; count < (int) insn_info.length (); ++count)
@@ -4367,14 +4552,31 @@ noce_convert_multiple_sets_1 (noce_if_info *if_info, rtx cond,
       rtx new_val;
       rtx old_val;
 
+      /* With the then arm evaluated above, a set needs a conditional move
+	 only if it is the last set of a register that is live after the
+	 block.  */
+      if (precompute
+	  && (unsigned) count < then_count
+	  && (!info->need_cmov || !bitmap_bit_p (last_set, count)))
+	{
+	  info->temporary = target;
+	  continue;
+	}
+
       if ((unsigned) count < then_count)
 	{
-	  new_val = SET_SRC (set);
-
-	  int i, ii;
-	  FOR_EACH_VEC_ELT (info->rewired_src, i, ii)
-	    new_val = simplify_replace_rtx (new_val, insn_info[ii]->target,
-					    insn_info[ii]->temporary);
+	  /* INFO still holds the value of the then arm computed above.  Only
+	     the end of this iteration overwrites it.  */
+	  if (precompute)
+	    new_val = info->temporary;
+	  else
+	    {
+	      new_val = SET_SRC (set);
+	      int i, ii;
+	      FOR_EACH_VEC_ELT (info->rewired_src, i, ii)
+		new_val = simplify_replace_rtx (new_val, insn_info[ii]->target,
+						insn_info[ii]->temporary);
+	    }
 
 	  old_val = target;
 
@@ -4547,7 +4749,8 @@ noce_convert_multiple_sets_1 (noce_if_info *if_info, rtx cond,
 	  temp_dest = temp_dest2;
 	  if (!second_try && read_comparison)
 	    *last_needs_comparison = count;
-	  *use_cond_earliest = true;
+	  if (!recreated_comparison)
+	    *use_cond_earliest = true;
 	}
       else
 	{
@@ -4594,9 +4797,10 @@ noce_convert_multiple_sets_1 (noce_if_info *if_info, rtx cond,
   return true;
 }
 
-/* Fill INSN_INFO with one entry per active insn in BB.  Find local swap-style
-   idioms and mark the first insn (1) that is only a temporary as not needing
-   a conditional move, as it is going to be dead afterwards anyway.
+/* Fill INSN_INFO with one entry per pseudo-register definition in BB.
+   Find local swap-style idioms and mark the first insn (1) that is only a
+   temporary as not needing a conditional move, since its value is dead
+   after the block.
 
      (1) int tmp = a;
 	 a = b;
@@ -4641,15 +4845,17 @@ init_noce_multiple_sets_info (basic_block bb,
       if (!active_insn_p (insn))
 	continue;
 
-      noce_multiple_sets_info *info = new noce_multiple_sets_info;
-      info->temporary = NULL_RTX;
-      insn_info.safe_push (info);
-
       rtx set = single_set (insn);
       gcc_checking_assert (set);
 
       rtx src = SET_SRC (set);
       rtx dest = SET_DEST (set);
+      if (GET_MODE_CLASS (GET_MODE (dest)) == MODE_CC)
+	continue;
+
+      noce_multiple_sets_info *info = new noce_multiple_sets_info;
+      info->temporary = NULL_RTX;
+      insn_info.safe_push (info);
 
       gcc_checking_assert (REG_P (dest) && !HARD_REGISTER_P (dest));
       info->target = dest;
@@ -4673,9 +4879,12 @@ init_noce_multiple_sets_info (basic_block bb,
 
 /* Return true iff basic block TEST_BB is suitable for conversion to a
    series of conditional moves.  Unless REQUIRE_MULTIPLE is false, also check
-   that we have more than one set (other routines can handle a single set
-   better than we would).  A diamond arm may have a single set.
-   Require no more than PARAM_MAX_RTL_IF_CONVERSION_INSNS sets.  While going
+   that we have more than one set, counting condition-code sets (other
+   routines can handle a single set better than we would, but they reject a
+   block that sets the condition codes).  A diamond arm may have a single set.
+   Require a set that is not a condition-code set and no more than
+   PARAM_MAX_RTL_IF_CONVERSION_INSNS sets, and accept condition-code sets and
+   conditional selects only if TEST_BB is optimized for speed.  While going
    through the insns, store the sum of their potential costs in COST.  On
    success, if LIVE_OUT_DESTS is nonnull, record the distinct pseudo
    destinations that are live out of
@@ -4699,9 +4908,8 @@ bb_ok_for_noce_convert_multiple_sets (basic_block test_bb, unsigned *cost,
     bitmap_clear (live_out_dests);
   if (has_non_simple_src)
     *has_non_simple_src = false;
-  bitmap bb_live_out = NULL;
-  if (live_out_dests)
-    bb_live_out = df_get_live_out (test_bb);
+  bitmap bb_live_out = df_get_live_out (test_bb);
+  unsigned outputs = 0;
 
   FOR_BB_INSNS (test_bb, insn)
     {
@@ -4720,26 +4928,47 @@ bb_ok_for_noce_convert_multiple_sets (basic_block test_bb, unsigned *cost,
       if (has_non_simple_src && !noce_simple_cmove_operand_p (src))
 	*has_non_simple_src = true;
 
-      /* Dependency rewiring is keyed by register number, so restrict
-	 destinations to pseudos.  Hard-register definitions can overlap
-	 without having the same mode.  Do not handle anything involving
-	 memory loads/stores since it might violate data-race-freedom
-	 guarantees.  Make sure we can force SRC to a register as that may
-	 be needed in try_emit_cmove_seq.  */
-      if (!REG_P (dest) || HARD_REGISTER_P (dest)
-	  || contains_mem_rtx_p (src)
-	  || !noce_can_force_operand (src))
+      bool cc_p = REG_P (dest) && GET_MODE_CLASS (GET_MODE (dest)) == MODE_CC;
+      bool select_p = GET_CODE (src) == IF_THEN_ELSE;
+
+      /* An arm with either of these is evaluated in full before the
+	 conditional moves.  That keeps every instruction of the arm and adds
+	 a conditional move for each output, so it cannot make the code
+	 smaller.  Only do it when optimizing for speed.  */
+      if ((cc_p || select_p) && !speed_p)
 	return false;
+
+      /* Dependency rewiring is keyed by register number, so restrict
+	 destinations to pseudos, apart from hard condition-code registers,
+	 which are copied without renaming.  Do not handle anything involving
+	 memory loads/stores since it might violate data-race-freedom
+	 guarantees.  Copy condition-code sets and conditional selects as they
+	 are.  Make sure we can force any other SRC to a register as that may
+	 be needed in try_emit_cmove_seq.  */
+      if (!REG_P (dest) || (HARD_REGISTER_P (dest) && !cc_p)
+	  || (cc_p && !HARD_REGISTER_P (dest))
+	  || contains_mem_rtx_p (src)
+	  || ((cc_p || select_p) && GET_CODE (PATTERN (insn)) != SET)
+	  || (!cc_p && !select_p && !noce_can_force_operand (src)))
+	return false;
+
+      if (cc_p)
+	for (unsigned regno = REGNO (dest); regno < END_REGNO (dest); ++regno)
+	  if (bitmap_bit_p (bb_live_out, regno))
+	    return false;
 
       /* Destination and source must be appropriate.  */
       if (!noce_operand_ok (dest) || !noce_operand_ok (src))
 	return false;
 
       /* We must be able to conditionally move in this mode.  */
-      if (!can_conditionally_move_p (GET_MODE (dest)))
+      if (!cc_p && !can_conditionally_move_p (GET_MODE (dest)))
 	return false;
 
-      if (bb_live_out && bitmap_bit_p (bb_live_out, REGNO (dest)))
+      if (!cc_p)
+	outputs++;
+      if (live_out_dests && !cc_p
+	  && bitmap_bit_p (bb_live_out, REGNO (dest)))
 	bitmap_set_bit (live_out_dests, REGNO (dest));
 
       potential_cost += insn_cost (insn, speed_p);
@@ -4751,12 +4980,13 @@ bb_ok_for_noce_convert_multiple_sets (basic_block test_bb, unsigned *cost,
 
   /* If we would only put out one conditional move, the other strategies
      this pass tries are better optimized and will be more appropriate, so
-     require more than one set unless REQUIRE_MULTIPLE is false.  A diamond
-     arm may have one set.
+     require more than one set unless REQUIRE_MULTIPLE is false.  Those
+     strategies reject an arm that sets a condition code, so such sets count
+     here.  A diamond arm may have one set.
      Some targets want to strictly limit the number of conditional moves
      that are emitted, they set this through PARAM, we need to respect
      that.  */
-  bool ok = count >= (require_multiple ? 2u : 1u) && count <= param;
+  bool ok = outputs && count >= (require_multiple ? 2u : 1u) && count <= param;
   if (ok && insn_count)
     *insn_count = count;
   return ok;
@@ -5135,7 +5365,7 @@ noce_process_if_block (noce_if_info *if_info)
       unshare_all_rtl_in_chain (seq);
       end_sequence ();
 
-      emit_insn_before_setloc (seq, BB_END (test_bb), INSN_LOCATION (insn_a));
+      emit_insn_before_setloc (seq, BB_END (test_bb), insn_a->location ());
     }
 
   /* The original THEN and ELSE blocks may now be removed and the test block
@@ -5389,7 +5619,7 @@ cond_move_process_if_block (noce_if_info *if_info)
       loc_insn = first_active_insn (else_bb);
       gcc_assert (loc_insn);
     }
-  emit_insn_before_setloc (seq, jump, INSN_LOCATION (loc_insn));
+  emit_insn_before_setloc (seq, jump, loc_insn->location ());
 
   noce_finish_if_conversion (if_info);
 
@@ -5514,6 +5744,15 @@ noce_find_if_block (basic_block test_bb, edge then_edge, edge else_edge,
   if_info.jump = jump;
   if_info.then_else_reversed = then_else_reversed;
   if_info.speed_p = speed_p;
+  /* Blocks created during this pass have no entry and count as outside
+     every loop.  */
+  if ((unsigned) test_bb->index < bb_loop_headers.length ()
+      && bb_loop_headers[test_bb->index])
+    {
+      if_info.loop_header
+	= BASIC_BLOCK_FOR_FN (cfun, bb_loop_headers[test_bb->index]);
+      gcc_checking_assert (if_info.loop_header);
+    }
   if_info.max_seq_cost
     = targetm.max_noce_ifcvt_seq_cost (then_edge);
   /* We'll add in the cost of THEN_BB and ELSE_BB later, when we check
@@ -6119,7 +6358,7 @@ find_cond_trap (basic_block test_bb, edge then_edge, edge else_edge)
     return false;
 
   /* Emit the new insns before cond_earliest.  */
-  emit_insn_before_setloc (seq, cond_earliest, INSN_LOCATION (trap));
+  emit_insn_before_setloc (seq, cond_earliest, trap->location ());
 
   /* Delete the trap block if possible.  */
   remove_edge (trap_bb == then_bb ? then_edge : else_edge);
@@ -6377,6 +6616,10 @@ find_if_case_1 (basic_block test_bb, edge then_edge, edge else_edge)
      block we removed.  */
   if (new_bb)
     {
+      /* NEW_BB takes the index, and so the bb_loop_headers entry, of
+	 THEN_BB.  That entry is only read for a block that ends in a
+	 conditional jump.  */
+      gcc_checking_assert (single_succ_p (new_bb));
       df_bb_replace (then_bb_index, new_bb);
       /* This should have been done above via force_nonfallthru_and_redirect
          (possibly called from redirect_edge_and_branch_force).  */
@@ -6810,6 +7053,10 @@ if_convert (ifcvt_phase phase)
 
   loop_optimizer_init (AVOID_CFG_MODIFICATIONS);
   mark_loop_exit_edges ();
+  bb_loop_headers.safe_grow_cleared (last_basic_block_for_fn (cfun), true);
+  FOR_EACH_BB_FN (bb, cfun)
+    if (bb_loop_depth (bb) != 0)
+      bb_loop_headers[bb->index] = bb->loop_father->header->index;
   loop_optimizer_finalize ();
   free_dominance_info (CDI_DOMINATORS);
 
@@ -6850,6 +7097,8 @@ if_convert (ifcvt_phase phase)
     fprintf (dump_file, "\n\n========== no more changes\n");
 
   free_dominance_info (CDI_POST_DOMINATORS);
+
+  bb_loop_headers.release ();
 
   if (dump_file)
     fflush (dump_file);
@@ -7015,3 +7264,157 @@ make_pass_if_after_reload (gcc::context *ctxt)
   return new pass_rtl_ifcvt (ctxt, pass_data_if_after_reload,
 			     IFCVT_AFTER_RELOAD);
 }
+
+#if CHECKING_P
+
+namespace selftest {
+
+/* Return the dependency level of PAT and update READY.  */
+
+static unsigned int
+test_noce_level (noce_ready_map &ready, rtx pat)
+{
+  vec_rtx_properties properties;
+  properties.add_pattern (pat);
+  unsigned int level;
+  ASSERT_TRUE (noce_dependency_level (ready, properties, &level));
+  return level;
+}
+
+/* Check read-before-write handling and replacement of complete definitions.  */
+
+static void
+test_noce_pseudo_dependencies ()
+{
+  noce_ready_map ready;
+  rtx a = gen_raw_REG (SImode, LAST_VIRTUAL_REGISTER + 1);
+  rtx b = gen_raw_REG (SImode, LAST_VIRTUAL_REGISTER + 2);
+  rtx increment = gen_rtx_SET (a, gen_rtx_PLUS (SImode, a, const1_rtx));
+
+  ASSERT_EQ (0U, test_noce_level (ready, gen_rtx_SET (a, const0_rtx)));
+  ASSERT_EQ (1U, test_noce_level (ready, increment));
+  ASSERT_EQ (2U, test_noce_level (ready, increment));
+  ASSERT_EQ (0U, test_noce_level (ready, gen_rtx_SET (a, const0_rtx)));
+  ASSERT_EQ (1U, test_noce_level (ready, gen_rtx_SET (b, a)));
+}
+
+/* Check references outside the SET and rejection before updating READY.  */
+
+static void
+test_noce_parallel_references ()
+{
+  noce_ready_map ready;
+  rtx a = gen_raw_REG (SImode, LAST_VIRTUAL_REGISTER + 1);
+  rtx b = gen_raw_REG (SImode, LAST_VIRTUAL_REGISTER + 2);
+  rtx c = gen_raw_REG (SImode, LAST_VIRTUAL_REGISTER + 3);
+  ready.put (REGNO (a), 4);
+  ready.put (REGNO (c), 7);
+  rtx pat = gen_rtx_PARALLEL (VOIDmode,
+			      gen_rtvec (3, gen_rtx_SET (b, const0_rtx),
+					 gen_rtx_USE (VOIDmode, a),
+					 gen_rtx_CLOBBER (VOIDmode, c)));
+  ASSERT_EQ (4U, test_noce_level (ready, pat));
+  ASSERT_EQ (5U, *ready.get (REGNO (b)));
+  ASSERT_EQ (7U, *ready.get (REGNO (c)));
+
+  rtx addr = gen_raw_REG (Pmode, LAST_VIRTUAL_REGISTER + 4);
+  vec_rtx_properties properties;
+  properties.add_pattern (gen_rtx_SET (b, gen_rtx_MEM (SImode, addr)));
+  unsigned int level;
+  ASSERT_FALSE (noce_dependency_level (ready, properties, &level));
+  ASSERT_EQ (5U, *ready.get (REGNO (b)));
+}
+
+/* Check that each register number of a hard register that spans several is
+   tracked on its own.  */
+
+static void
+test_noce_hard_register_dependencies ()
+{
+  for (unsigned int regno = 0; regno < FIRST_PSEUDO_REGISTER; ++regno)
+    {
+      if (!targetm.hard_regno_mode_ok (regno, TImode)
+	  || !targetm.hard_regno_mode_ok (regno, QImode))
+	continue;
+      rtx wide = gen_raw_REG (TImode, regno);
+      unsigned int end = END_REGNO (wide);
+      if (end > FIRST_PSEUDO_REGISTER || end <= regno + 1
+	  || (regno <= STACK_POINTER_REGNUM && STACK_POINTER_REGNUM < end))
+	continue;
+
+      noce_ready_map ready;
+      ready.put (end - 1, 4);
+      ASSERT_EQ (0U, test_noce_level (ready, gen_rtx_SET (wide, const0_rtx)));
+      for (unsigned int i = regno; i < end; ++i)
+	ASSERT_EQ (1U, *ready.get (i));
+      rtx dest = gen_raw_REG (TImode, LAST_VIRTUAL_REGISTER + 1);
+      ASSERT_EQ (1U, test_noce_level (ready, gen_rtx_SET (dest, wide)));
+
+      ready.put (end - 1, 6);
+      rtx narrow = gen_raw_REG (QImode, regno);
+      ASSERT_EQ (0U, test_noce_level (ready, gen_rtx_SET (narrow, const0_rtx)));
+      ASSERT_EQ (6U, test_noce_level (ready, gen_rtx_SET (dest, wide)));
+      return;
+    }
+}
+
+/* Check full-pattern rejection before target costing.  */
+
+static void
+test_noce_parallel_cost_gates ()
+{
+  rtx a = gen_raw_REG (SImode, LAST_VIRTUAL_REGISTER + 1);
+  rtx b = gen_raw_REG (SImode, LAST_VIRTUAL_REGISTER + 2);
+  rtx set = gen_rtx_SET (a, const0_rtx);
+  ASSERT_FALSE (side_effects_p (set));
+  rtx pat = gen_rtx_PARALLEL (VOIDmode,
+			      gen_rtvec (2, set, gen_rtx_USE (VOIDmode, b)));
+  if (set_rtx_cost (set, true) == COSTS_N_INSNS (1))
+    {
+      ASSERT_TRUE (noce_parallel_costed_insn_p (make_insn_raw (set), true));
+      ASSERT_TRUE (noce_parallel_costed_insn_p (make_insn_raw (pat), true));
+    }
+
+  /* A partial write is not a unit-cost set.  The lowpart of a narrower mode
+     does not sit at offset zero on a big-endian target, and a target need not
+     accept the subreg at all, so ask before building it.  */
+  poly_uint64 byte = subreg_lowpart_offset (QImode, SImode);
+  if (validate_subreg (QImode, SImode, a, byte))
+    {
+      rtx partial = gen_rtx_SUBREG (QImode, a, byte);
+      rtx_insn *part_insn = make_insn_raw (gen_rtx_SET (partial, const0_rtx));
+      ASSERT_FALSE (noce_parallel_costed_insn_p (part_insn, true));
+    }
+
+  pat = gen_rtx_PARALLEL (VOIDmode,
+			  gen_rtvec (2, set, gen_rtx_SET (b, const0_rtx)));
+  rtx_insn *insn = make_insn_raw (pat);
+  add_reg_note (insn, REG_UNUSED, b);
+  ASSERT_TRUE (multiple_sets (insn));
+  ASSERT_FALSE (noce_parallel_costed_insn_p (insn, true));
+
+  rtx addr = gen_raw_REG (Pmode, LAST_VIRTUAL_REGISTER + 3);
+  rtx mem_use = gen_rtx_USE (VOIDmode, gen_rtx_MEM (SImode, addr));
+  pat = gen_rtx_PARALLEL (VOIDmode, gen_rtvec (2, set, mem_use));
+  ASSERT_FALSE (noce_parallel_costed_insn_p (make_insn_raw (pat), true));
+
+  rtx vol = gen_rtx_UNSPEC_VOLATILE (SImode, gen_rtvec (1, b), 0);
+  pat = gen_rtx_PARALLEL (VOIDmode,
+			  gen_rtvec (2, set, gen_rtx_USE (VOIDmode, vol)));
+  ASSERT_FALSE (noce_parallel_costed_insn_p (make_insn_raw (pat), true));
+}
+
+/* Run the selftests in this file.  */
+
+void
+ifcvt_cc_tests ()
+{
+  test_noce_pseudo_dependencies ();
+  test_noce_parallel_references ();
+  test_noce_hard_register_dependencies ();
+  test_noce_parallel_cost_gates ();
+}
+
+} // namespace selftest
+
+#endif /* CHECKING_P.  */

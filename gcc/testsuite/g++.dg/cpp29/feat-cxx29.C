@@ -481,8 +481,8 @@
 
 #ifndef __cpp_consteval
 #  error "__cpp_consteval"
-#elif __cpp_consteval != 202211L
-#  error "__cpp_consteval != 202211L"
+#elif __cpp_consteval != 202606L
+#  error "__cpp_consteval != 202606L"
 #endif
 
 #ifndef __cpp_concepts
@@ -669,4 +669,18 @@
 #  endif
 #else
 #  error "__has_cpp_attribute"
+#endif
+
+// C++29 features:
+
+#ifndef __cpp_0o_octals
+#  error "__cpp_0o_octals"
+#elif __cpp_0o_octals != 202611
+#  error "__cpp_0o_octals != 202611"
+#endif
+
+#ifndef __cpp_break_label
+#  error "__cpp_break_label"
+#elif __cpp_break_label != 202611
+#  error "__cpp_break_label != 202611"
 #endif

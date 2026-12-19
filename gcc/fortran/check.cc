@@ -118,6 +118,9 @@ boz_args_check(gfc_expr *i, gfc_expr *j)
 static bool
 is_boz_constant (gfc_expr *a)
 {
+  if (a->expr_type != EXPR_CONSTANT && a->ts.type == BT_BOZ)
+    gfc_simplify_expr (a, 0);
+
   if (a->expr_type != EXPR_CONSTANT)
     {
       gfc_error ("Invalid use of BOZ literal constant at %L", &a->where);
@@ -1027,6 +1030,15 @@ same_type_check (gfc_expr *e, int n, gfc_expr *f, int m, bool assoc = false)
 	fts = &f->symtree->n.sym->ts;
     }
 
+  /* Prevent same-type-checks to succeed for Hollerith.  */
+  if (ets->type == BT_HOLLERITH && fts->type == BT_HOLLERITH)
+    {
+      gfc_error ("Arguments of %qs intrinsic at %L and %L cannot both be "
+		 "Hollerith constants", gfc_current_intrinsic,
+		 &e->where, &f->where);
+      return false;
+    }
+
   if (gfc_compare_types (ets, fts))
     return true;
 
@@ -1134,6 +1146,21 @@ check_minrange4 (gfc_expr *e, int n)
 
   gfc_error ("%qs argument of %qs intrinsic at %L must have "
 	     "a decimal exponent range of at least four",
+	     gfc_current_intrinsic_arg[n]->name,
+	     gfc_current_intrinsic, &e->where);
+  return false;
+}
+
+
+/* Check if an argument is not a coindexed variable.  */
+
+static bool
+check_not_coindexed (gfc_expr *e, int n)
+{
+  if (!gfc_is_coindexed (e))
+    return true;
+
+  gfc_error ("%qs argument of %qs intrinsic at %L shall not be coindexed",
 	     gfc_current_intrinsic_arg[n]->name,
 	     gfc_current_intrinsic, &e->where);
   return false;
@@ -1610,6 +1637,19 @@ gfc_check_x_yd (gfc_expr *x, gfc_expr *y)
     return false;
 
   return true;
+}
+
+static bool
+gfc_invalid_hollerith_arg (gfc_expr *x)
+{
+  if (x->ts.type == BT_HOLLERITH)
+    {
+      gfc_error ("Hollerith constant at %L is not permitted as "
+		 "actual argument to %qs intrinsic function", &x->where,
+		 gfc_current_intrinsic);
+      return true;
+    }
+  return false;
 }
 
 bool
@@ -2812,6 +2852,9 @@ gfc_check_cshift (gfc_expr *array, gfc_expr *shift, gfc_expr *dim)
   if (!array_check (array, 0))
     return false;
 
+  if (gfc_invalid_hollerith_arg (array))
+    return false;
+
   if (!type_check (shift, 1, BT_INTEGER))
     return false;
 
@@ -3119,6 +3162,9 @@ gfc_check_eoshift (gfc_expr *array, gfc_expr *shift, gfc_expr *boundary,
   int d;
 
   if (!array_check (array, 0))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (array))
     return false;
 
   if (!type_check (shift, 1, BT_INTEGER))
@@ -4671,6 +4717,10 @@ gfc_check_merge (gfc_expr *tsource, gfc_expr *fsource, gfc_expr *mask)
   if (gfc_invalid_null_arg (fsource))
     return false;
 
+  if (gfc_invalid_hollerith_arg (tsource)
+      || gfc_invalid_hollerith_arg (fsource))
+    return false;
+
   if (!same_type_check (tsource, 0, fsource, 1))
     return false;
 
@@ -4764,11 +4814,42 @@ gfc_check_move_alloc (gfc_expr *from, gfc_expr *to, gfc_expr *stat,
   struct sync_stat sync_stat = {stat, errmsg};
 
   if ((stat || errmsg)
-      && !gfc_notify_std (GFC_STD_F2008, "STAT= or ERRMSG= at %L not supported",
-			  &to->where))
+      && !gfc_notify_std (GFC_STD_F2018, "STAT= or ERRMSG= argument at %L",
+			  stat ? &stat->where : &errmsg->where))
     return false;
 
-  gfc_resolve_sync_stat (&sync_stat);
+  if (stat)
+    {
+      if (!type_check (stat, 2, BT_INTEGER) || !scalar_check (stat, 2))
+	return false;
+      if (!check_minrange4 (stat, 2))
+	return false;
+      if (!variable_check (stat, 2, false))
+	return false;
+      if (!check_not_coindexed (stat, 2))
+	return false;
+      if (!gfc_check_vardef_context (stat, false, false, false,
+				     "argument 'STAT' with INTENT(OUT)"))
+	return false;
+    }
+
+  if (errmsg)
+    {
+      if (!type_check (errmsg, 3, BT_CHARACTER) || !scalar_check (errmsg, 3))
+	return false;
+      if (!kind_value_check (errmsg, 3, gfc_default_character_kind))
+	return false;
+      if (!variable_check (errmsg, 3, false))
+	return false;
+      if (!check_not_coindexed (errmsg, 3))
+	return false;
+      if (!gfc_check_vardef_context (errmsg, false, false, false,
+				     "argument 'ERRMSG' with INTENT(INOUT)"))
+	return false;
+    }
+
+  if (!gfc_resolve_sync_stat (&sync_stat))
+    return false;
 
   if (!variable_check (from, 0, false))
     return false;
@@ -5008,6 +5089,9 @@ bool
 gfc_check_pack (gfc_expr *array, gfc_expr *mask, gfc_expr *vector)
 {
   if (!array_check (array, 0))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (array))
     return false;
 
   if (!type_check (mask, 1, BT_LOGICAL))
@@ -5361,6 +5445,9 @@ gfc_check_reshape (gfc_expr *source, gfc_expr *shape,
   bool shape_is_const;
 
   if (!array_check (source, 0))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (source))
     return false;
 
   if (!rank_check (shape, 1, 1))
@@ -5897,6 +5984,12 @@ is_c_interoperable (gfc_expr *expr, const char **msg, bool c_loc, bool c_f_ptr)
   if (expr->ts.type == BT_BOZ)
     {
       *msg = _("BOZ literal constant");
+      return false;
+    }
+
+  if (expr->ts.type == BT_HOLLERITH)
+    {
+      *msg = _("Hollerith constant");
       return false;
     }
 
@@ -6591,6 +6684,9 @@ bool
 gfc_check_spread (gfc_expr *source, gfc_expr *dim, gfc_expr *ncopies)
 {
   if (gfc_invalid_null_arg (source))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (source))
     return false;
 
   if (source->rank >= GFC_MAX_DIMENSIONS)
@@ -7349,6 +7445,9 @@ gfc_check_unpack (gfc_expr *vector, gfc_expr *mask, gfc_expr *field)
   mpz_t vector_size;
 
   if (!rank_check (vector, 0, 1))
+    return false;
+
+  if (gfc_invalid_hollerith_arg (vector))
     return false;
 
   if (!array_check (mask, 1))
