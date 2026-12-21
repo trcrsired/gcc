@@ -15009,9 +15009,17 @@ package body Sem_Util is
                while Present (F) loop
                   exit Parent_Loop when No (A);
 
+                  --  Controlling actuals of a dispatching call are heavily
+                  --  massaged, so we may end up with several copies of them.
+
                   if A = Prev
                     or else (Nkind (Prev) = N_Parameter_Association
                               and then A = Explicit_Actual_Parameter (Prev))
+                    or else (Is_Controlling_Actual (A)
+                              and then Is_Entity_Name (A)
+                              and then Is_Entity_Name (Prev)
+                              and then Entity (A) = Entity (Prev)
+                              and then Sloc (A) = Sloc (Prev))
                   then
                      if Is_Aliased (F) then
                         exit;
@@ -23219,8 +23227,8 @@ package body Sem_Util is
       --    Obj := new ...'(new Coextension ...);
 
       if Nkind (Context_Nod) = N_Assignment_Statement then
-         Is_Dynamic := Nkind (Expression (Context_Nod)) in
-                         N_Allocator | N_Qualified_Expression;
+         Is_Dynamic := Nkind (Root_Nod) in N_Allocator
+                                         | N_Qualified_Expression;
 
       --  An allocator that appears within the expression of a simple return
       --  statement is treated as a potentially dynamic coextension when the
@@ -23230,8 +23238,9 @@ package body Sem_Util is
       --    return new ...'(new Coextension ...);
 
       elsif Nkind (Context_Nod) = N_Simple_Return_Statement then
-         Is_Dynamic := Nkind (Expression (Context_Nod)) in
-                         N_Aggregate | N_Allocator | N_Qualified_Expression;
+         Is_Dynamic := Nkind (Root_Nod) in N_Aggregate
+                                         | N_Allocator
+                                         | N_Qualified_Expression;
 
       --  An alloctor that appears within the initialization expression of an
       --  object declaration is considered a potentially dynamic coextension

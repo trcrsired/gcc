@@ -1,3 +1,175 @@
+2026-12-20  Jerry DeLisle  <jvdelisle@gcc.gnu.org>
+
+	PR fortran/128761
+	* gfortran.dg/allocate_with_source_35.f90: New test.
+	* gfortran.dg/allocate_with_source_36.f90: New test.
+	* gfortran.dg/asan/class_result_12.f90: New test.
+	* gfortran.dg/asan/class_result_13.f90: New test.
+	* gfortran.dg/class_dummy_12.f90: New test.
+	* gfortran.dg/class_dummy_13.f90: New test.
+	* gfortran.dg/class_dummy_14.f90: New test.
+	* gfortran.dg/class_elemental_2.f90: New test.
+	* gfortran.dg/class_elemental_3.f90: New test.
+	* gfortran.dg/class_result_11.f90: New test.
+	* gfortran.dg/select_type_54.f90: New test.
+	* gfortran.dg/select_type_55.f90: New test.
+	* gfortran.dg/select_type_56.f90: New test.
+	* gfortran.dg/select_type_57.f90: New test.
+
+2026-12-20  Dominic P  <gcc@gcc.dp11.uk>
+
+	* gcc.dg/torture/alias-ptr-compare-1.c: New test.
+	* gcc.dg/lto/alias-preempt-1_0.c: New test.
+	* gcc.dg/lto/alias-preempt-1_1.c: New file.
+	* gcc.dg/lto/alias-preempt-1_2.c: New file.
+
+2026-12-20  Dominic P  <gcc@gcc.dp11.uk>
+
+	PR rtl-optimization/128055
+	* gcc.dg/torture/alias-size-1.c: New test.
+	* gcc.dg/torture/alias-weak-1.c: New test.
+	* gcc.dg/torture/alias-weak-1b.c: New file.
+	* gcc.dg/torture/alias-weakref-7.c: New test.
+	* gcc.dg/torture/alias-weakref-7b.c: New file.
+
+2026-12-20  Dominic P  <gcc@gcc.dp11.uk>
+
+	* gcc.dg/torture/alias-weak-2.c: New test.
+	* gcc.dg/torture/alias-weak-2b.c: New file.
+
+2026-12-20  Dominic P  <gcc@gcc.dp11.uk>
+
+	PR tree-optimization/129280
+	* gcc.dg/torture/pr129280.c: New test.
+	* gcc.dg/torture/pr129280-2.c: New test.
+	* gcc.dg/torture/pr129280-3.c: New test.
+	* gcc.dg/torture/pr129280-4.c: New test.
+	* gcc.dg/torture/pr129280-5.c: New test.
+	* gcc.dg/tree-ssa/pr129280.c: New test.
+
+2026-12-20  Dominic P  <gcc@gcc.dp11.uk>
+
+	PR tree-optimization/129388
+	* gcc.dg/torture/crc-bitfield-1.c: New test.
+	* gcc.dg/torture/crc-bitint-4.c: New test.
+	* gcc.dg/torture/crc-bitint-5.c: New test.
+	* gcc.target/aarch64/crc-bitint-4-pmul.c: New test.
+	* gcc.target/avr/torture/crc-int24-1.c: New test.
+	* gcc.target/i386/crc-bitint-4-pclmul.c: New test.
+	* gcc.target/msp430/crc-int20-1.c: New test.
+
+2026-12-20  Dominic P  <gcc@gcc.dp11.uk>
+
+	* gcc.target/aarch64/neon/scalar_const_args.c: New test.
+	* gcc.target/aarch64/neon/scalar_const_args_2.c: New test.
+
+2026-12-20  Jan Hubicka  <hubicka@ucw.cz>
+
+	PR ipa/127171
+	* gcc.dg/ipa/fnsummary-15.c: New test.
+	Assited by: Google Carbon
+
+2026-12-20  Uros Bizjak  <ubizjak@gmail.com>
+
+	PR target/114621
+	* gcc.target/i386/pr114621-1.c: New test.
+	* gcc.target/i386/pr114621-2.c: Ditto.
+
+2026-12-20  Uros Bizjak  <ubizjak@gmail.com>
+
+	PR target/129668
+	* gcc.target/i386/pr129668-1.c: New test.
+	* gcc.target/i386/pr129668-2.c: Ditto.
+
+2026-12-20  Eric Botcazou  <ebotcazou@adacore.com>
+
+	* gnat.dg/coext1.adb: New test.
+
+2026-12-20  Reshma Roy  <Reshma.Roy@amd.com>
+
+	PR tree-optimization/126880
+	* gcc.dg/pr126880.c: New test.
+
+2026-12-19  Suvarchal Kumar Cheedela  <suvarchal.cheedela@awi.de>
+	    Jerry DeLisle  <jvdelisle@gcc.gnu.org>
+
+	PR fortran/128722
+	* gfortran.dg/pointer_array_io_1.f90: New test.
+	* gfortran.dg/pointer_array_io_2.f90: New test.
+	* gfortran.dg/pointer_array_io_3.f90: New test.
+
+2026-12-19  Paul Thomas  <pault@gcc.gnu.org>
+	    Claude Haiku 5.5  <noreply@anthropic.com>
+
+	PR fortran/82173
+	* gfortran.dg/pdt_coarray_c825_1.f90: New test.
+	* gfortran.dg/pdt_coarray_c825_2.f90: New test.
+	* gfortran.dg/pdt_coarray_c826_1.f90: New test.
+	* gfortran.dg/coarray_select_type_c525_1.f90: New test.
+	* gfortran.dg/coarray_data_c826_1.f90: New test.
+	* gfortran.dg/coarray_alloc_var_c825_1.f90: New test.
+	* gfortran.dg/coarray_alloc_var_c525_f2018.f90: New test.
+	* gfortran.dg/coarray_25.f90: Expect the C826 error.
+	* gfortran.dg/coarray_38.f90: Likewise.
+	* gfortran.dg/coarray_39.f90: Likewise.
+	* gfortran.dg/coarray_4.f90: Likewise.
+	* gfortran.dg/coarray_lock_4.f90: Likewise.
+	* gfortran.dg/goacc/coindexed-1.f90: Likewise.
+	* gfortran.dg/coarray_poly_9.f90: Give the objects SAVE.
+	* gfortran.dg/coarray_lib_realloc_1.f90: Give the objects SAVE and use
+	an explicit DEALLOCATE for the deregistration check.
+
+2026-12-19  Harald Anlauf  <anlauf@gmx.de>
+
+	PR fortran/129583
+	* gfortran.dg/arithmetic_overflow_1.f90: Adjust options, patterns.
+	* gfortran.dg/boz_1.f90: Likewise.
+	* gfortran.dg/boz_3.f90: Likewise.
+	* gfortran.dg/boz_4.f90: Likewise.
+	* gfortran.dg/boz_5.f90: Likewise.
+	* gfortran.dg/dec_structure_6.f90: Likewise.
+	* gfortran.dg/enum_3.f90: Likewise.
+	* gfortran.dg/ibits.f90: Likewise.
+	* gfortran.dg/nan_4.f90: Likewise.
+	* gfortran.dg/pr58027.f90: Likewise.
+	* gfortran.dg/pr92019.f90: Likewise.
+	* gfortran.dg/pr93604.f90: Likewise.
+	* gfortran.dg/boz_16.f90: New test.
+	* gfortran.dg/boz_17.f90: New test.
+	* gfortran.dg/do_concurrent_typespec_7.f90: New test.
+
+2026-12-19  Kyrylo Tkachov  <ktkachov@nvidia.com>
+
+	PR tree-optimization/127292
+	* gcc.dg/tree-ssa/pr127292-1.c: New test.
+	* gcc.dg/torture/pr127292-2.c: New test.
+	* gcc.dg/torture/pr127292-3.c: New test.
+
+2026-12-19  Kyrylo Tkachov  <ktkachov@nvidia.com>
+
+	PR target/129113
+	* gcc.target/aarch64/noce-loop-carried-4.c: Expect a CSEL.
+	* gcc.target/aarch64/pr123017_8.c (multi): Use a longer dependency
+	chain.
+	* gcc.target/aarch64/noce-loop-carried-6.c: New test.
+	* gcc.target/aarch64/noce-loop-carried-7.c: New test.
+	* gcc.target/aarch64/noce-loop-carried-8.c: New test.
+
+2026-12-19  Jakub Jelinek  <jakub@redhat.com>
+
+	PR c++/127456
+	* g++.dg/cpp2a/spaceship-synth18.C: New test.
+
+2026-12-19  Dominic P  <gcc@gcc.dp11.uk>
+
+	* gcc.dg/rtl/aarch64/fold-mem-offsets-1.c: New test.
+	* gcc.dg/torture/fold-mem-offsets-1.c: New test.
+
+2026-12-19  Jerry DeLisle  <jvdelisle@gcc.gnu.org>
+
+	PR fortran/129678
+	* gfortran.dg/target_dummy_span_5.f90: New test.
+
 2026-12-18  Jason Merrill  <jason@redhat.com>
 
 	PR c++/129101

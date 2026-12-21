@@ -7087,16 +7087,18 @@ package body Exp_Util is
          Op := Node (Prim);
 
          --  We can retrieve primitive operations by name if it is an internal
-         --  name. For equality, we must check that both of its operands have
-         --  the same type, to avoid confusion with user-defined equalities,
-         --  which may have an asymmetric signature. For controlled operations,
-         --  we check that the primitive is a procedure with a single In Out
-         --  parameter of a non-access type.
+         --  name. For equality, we must check that both operands have the same
+         --  type and that it returns Boolean, in order to avoid confusion with
+         --  user-defined "=" operators that may have an asymmetric signature.
+         --  For controlled operations, we must check that the primitive is a
+         --  procedure with a single In Out parameter of a non-access type.
 
          exit when Chars (Op) = Name
            and then
              (Name /= Name_Op_Eq
-               or else Etype (First_Formal (Op)) = Etype (Last_Formal (Op)))
+               or else
+                 (Etype (First_Formal (Op)) = Etype (Last_Formal (Op))
+                   and then Base_Type (Etype (Op)) = Standard_Boolean))
            and then
              (not Controlled_Op
                or else
@@ -12916,11 +12918,11 @@ package body Exp_Util is
       Scope_Suppress.Suppress := (others => True);
 
       --  If this is a side-effect-free attribute reference whose expressions
-      --  are also side-effect-free and whose prefix is not a name, remove the
-      --  side effects of the prefix. A copy of the prefix is required in this
-      --  case and it is better not to make an additional one for the attribute
-      --  itself, because the return type of many of them is universal integer,
-      --  which is a very large type for a temporary.
+      --  are also side-effect-free and whose prefix is neither a name nor a
+      --  type reference, then remove the side effects from the prefix. A copy
+      --  of the prefix is required in this case and it is better not to make
+      --  an additional one for the attribute itself, since the return type of
+      --  many of them is universal_integer, which is a very large type.
       --  The prefix of an attribute reference Reduce may be syntactically an
       --  aggregate, but will be expanded into a loop, so no need to remove
       --  side effects.
@@ -12931,6 +12933,8 @@ package body Exp_Util is
         and then (Attribute_Name (Exp) /= Name_Reduce
                    or else Nkind (Prefix (Exp)) /= N_Aggregate)
         and then not Is_Name_Reference (Prefix (Exp))
+        and then not (Is_Entity_Name (Prefix (Exp))
+                       and then Is_Type (Entity (Prefix (Exp))))
       then
          Remove_Side_Effects
            (Exp                => Prefix (Exp),
